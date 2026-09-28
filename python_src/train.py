@@ -2808,7 +2808,17 @@ def train(cfg: Config = None):
             print(f"⚠️  {ram_latest} есть, но в {cfg.checkpoint_dir} нет ни одного "
                   f"чекпоинта — считаю его чужим и начинаю с нуля\n")
         if found:
-            _latest = max(found, key=os.path.getmtime)
+            # По номеру итерации, а не по дате файла: облегчённые копии старых
+            # итераций (без оптимизатора) получают свежую дату при перезаписи и
+            # выигрывали выбор — обучение откатывалось на них, теряя Adam и EMA.
+            def _rank(p):
+                try:
+                    c = torch.load(p, map_location="cpu", weights_only=False, mmap=True)
+                    return (int(c.get("iteration", -1)), "optimizer" in c,
+                            os.path.getmtime(p))
+                except Exception:
+                    return (-1, False, 0.0)
+            _latest = max(found, key=_rank)
     if os.path.exists(_latest) or ckpts:
         path = _latest if os.path.exists(_latest) else os.path.join(cfg.checkpoint_dir, ckpts[-1])
         ckpt = torch.load(path, map_location=device, weights_only=False)
