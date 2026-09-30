@@ -893,6 +893,7 @@ class Config:
     # 0.85 = "probability of losing > 85%" → resign.
     resign_wdl_threshold: float = 0.85
     resign_wdl_early: float = 0.95    # stricter on early iterations
+    lr_restarts: bool = False
     # Resign playthrough (LC0 tournament.cc:388): fraction of games where resign is DISABLED.
     # Without this:
     #   1) No threshold calibration — false-positives (winning/drawn position, resigned) go undetected
@@ -2229,8 +2230,9 @@ def generate_games(net: nn.Module, cfg: Config, device: torch.device, iteration:
         # партии дешевле отложить — в следующей итерации они доиграются в полном
         # пуле. Это и есть та часть, ради которой очередь вообще заведена:
         # долив слотов держит пул полным, пока новые партии не кончились.
-        if (park_tail and started >= cfg.games_per_iter and not _PARKED_GAMES
-                and not to_park):
+        # Очередь не проверяем: после исчерпания бюджета _take её не трогает, а
+        # проверка мешала второй группе отложить свой хвост.
+        if park_tail and started >= cfg.games_per_iter and not to_park:
             still_live = [i for i in range(lo, hi) if live[i] and i not in freed]
             if 0 < len(still_live) <= max(1, (hi - lo) // 2):
                 for i in still_live:
@@ -2653,7 +2655,8 @@ def train(cfg: Config = None):
         """
 
         def __init__(self, optimizer, warmup_iters, T_0, T_mult, eta_min, base_lr,
-                     cosine_on=None):
+                     cosine_on=None, restarts=False):
+            self.restarts = restarts
             self.warmup_iters = warmup_iters
             self.base_lr = base_lr
             self.optimizer = optimizer
@@ -2677,6 +2680,12 @@ def train(cfg: Config = None):
             if self._iter <= self.warmup_iters:
                 self._apply(self._iter / self.warmup_iters)
             else:
+                # Без рестартов lr остаётся на дне: рестарт на iter754 (×20 к lr)
+                # испортил policy так же, как на iter157.
+                if not self.restarts and self.cosine.T_cur + 1 >= self.cosine.T_i:
+                    self._apply(self.cosine.eta_min / self._cosine_base)
+                    self._last_lr = [self.optimizer.param_groups[0]['lr']]
+                    return
                 self.cosine.step()
                 self._apply(self.cosine.get_last_lr()[0] / self._cosine_base)
             self._last_lr = [self.optimizer.param_groups[0]['lr']]
@@ -2701,6 +2710,7 @@ def train(cfg: Config = None):
             eta_min=cfg.learning_rate * 0.05,
             base_lr=cfg.learning_rate,
             cosine_on=inner,
+            restarts=cfg.lr_restarts,
         )
 
     scheduler = make_scheduler(optimizer)
@@ -2819,6 +2829,10 @@ def train(cfg: Config = None):
                 except Exception:
                     return (-1, False, 0.0)
             _latest = max(found, key=_rank)
+            # Проигравшая копия в ОЗУ иначе вернулась бы при следующем запуске
+            # и перетёрла бы откат или конвертацию диска в обработчике сигнала.
+            if os.path.exists(ram_latest) and _latest != ram_latest:
+                os.replace(ram_latest, ram_latest + ".stale")
     if os.path.exists(_latest) or ckpts:
         path = _latest if os.path.exists(_latest) else os.path.join(cfg.checkpoint_dir, ckpts[-1])
         ckpt = torch.load(path, map_location=device, weights_only=False)
@@ -2884,6 +2898,9 @@ def train(cfg: Config = None):
                 print("🔄 EMA сброшен на текущие веса (--reset-ema)")
             else:
                 try:
+                    # Заново с загруженных весов: ключи, которых нет в тени чекпоинта
+                    # (новая голова), иначе остались бы случайными.
+                    ema = ModelEMA(net, decay=cfg.ema_decay)
                     ema.load_state_dict(ckpt["ema"])
                     print("✅ EMA загружен")
                 except Exception as e:
@@ -3463,6 +3480,8 @@ if __name__ == "__main__":
                         help="Сдача, если P(проигрыша) выше этого. Срабатывает "
                              "раньше порога по Q: при D≈0 значение 0.85 равно "
                              "Q < -0.70 (default: 0.85)")
+    parser.add_argument("--lr-restarts", action="store_true",
+                        help="Тёплые рестарты косинуса (раньше были всегда)")
     parser.add_argument("--resign-wdl-early", type=float, default=0.95,
                         help="То же на ранних итерациях (default: 0.95)")
     parser.add_argument("--resign-threshold-early", type=float, default=-0.99,
@@ -3651,6 +3670,7 @@ if __name__ == "__main__":
         resign_threshold_early=args.resign_threshold_early,
         resign_wdl_threshold=args.resign_wdl_threshold,
         resign_wdl_early=args.resign_wdl_early,
+        lr_restarts=args.lr_restarts,
         resign_warmup_iters=args.resign_warmup_iters,
         resign_consec=args.resign_consec,
         resign_min_move=args.resign_min_move,

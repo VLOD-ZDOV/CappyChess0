@@ -984,13 +984,23 @@ mod tests {
         assert_eq!(mcts.position_history, vec![start_hash, other_hash],
             "the engine's game history must be carried into the tree");
 
-        // A non-root node landing on `other` repeats it: 1 from game history +
-        // itself = 2 → 2-fold, the search must score the line as a draw.
+        // A non-root node landing on `other` repeats it once from the game
+        // before the root: by the rules that is not a draw yet (lc0 too).
         let mut m = mcts;
         let child = m.arena.add(MctsNode::new(1 << 10, 0.5, 1, Some(m.root)));
         assert_eq!(m.rep_count_at_leaf(child, &other), 2);
-        assert!(m.is_repetition_at_leaf(child, &other),
-            "a line returning to a position already played must count as 2-fold");
+        assert!(!m.is_repetition_at_leaf(child, &other),
+            "a single repeat of a pre-root position is not a draw");
+        // A third occurrence is.
+        let mut m3 = SingleMcts::new_with_history(
+            start.clone(), vec![start.clone()], vec![other_hash, start_hash, other_hash]);
+        let c3 = m3.arena.add(MctsNode::new(1 << 10, 0.5, 1, Some(m3.root)));
+        assert!(m3.is_repetition_at_leaf(c3, &other));
+        // A repeat of the root itself inside the tree is a 2-fold draw.
+        let c1 = m.arena.add(MctsNode::new(1 << 10, 0.5, 1, Some(m.root)));
+        let c2 = m.arena.add(MctsNode::new(2 << 10, 0.5, 1, Some(c1)));
+        assert!(m.is_repetition_at_leaf(c2, &start),
+            "returning to the root inside the search is a 2-fold draw");
 
         // ...but a root that already repeated once is NOT a terminal draw: it
         // still has to expand and produce a move (3-fold is `is_over`'s job).
@@ -2050,8 +2060,21 @@ impl SingleMcts {
     /// `position_history` is carried into the tree, a root that already repeated
     /// once would otherwise expand as a terminal draw — no children, empty
     /// policy, no move to play. A genuine 3-fold root is handled by `is_over()`.
+    ///
+    /// Двукратный повтор — ничья, только если прошлое вхождение в самом дереве
+    /// (корень или ниже), как у lc0 (depth >= PliesSincePrevRepetition). Повтор
+    /// позиции из партии до корня требует настоящего третьего раза: иначе поиск
+    /// видел ничью в любом возврате к старой позиции.
     fn is_repetition_at_leaf(&self, leaf_idx: usize, leaf_board: &Board) -> bool {
-        leaf_idx != self.root && self.rep_count_at_leaf(leaf_idx, leaf_board) >= 2
+        if leaf_idx == self.root { return false; }
+        let h = compute_board_hash(leaf_board);
+        let mut cur = leaf_idx;
+        while let Some(p) = self.arena.get(cur).parent {
+            if self.arena.get(p).position_hash == h { return true; }
+            if p == self.root { break; }
+            cur = p;
+        }
+        self.rep_count_at_leaf(leaf_idx, leaf_board) >= 3
     }
 
     // board is passed externally (already reconstructed via board_at or stored in pending_boards)
@@ -2331,7 +2354,10 @@ impl SingleMcts {
         };
         // Если ничего не доказано — вернуть -1 и не вмешиваться: иначе подмена
         // затёрла бы выборку с температурой в дебюте.
-        if !root.children.iter().any(|&ci| rank(self.arena.get(ci)) != 1) { return -1; }
+        // Доказанный проигрыш одного из ходов — тоже не повод: вмешиваемся, только
+        // если есть доказанный выигрыш или проиграно всё.
+        let rs: Vec<u8> = root.children.iter().map(|&ci| rank(self.arena.get(ci))).collect();
+        if !rs.contains(&2) && !rs.iter().all(|&r| r == 0) { return -1; }
         let mut best: Option<usize> = None;
         for &ci in &root.children {
             let b = match best { Some(b) => b, None => { best = Some(ci); continue } };
