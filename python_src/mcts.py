@@ -38,18 +38,13 @@ except (ImportError, AttributeError):
 def _bucket_size(n: int, step: int, pow2: bool = True) -> int:
     """Round n up to a stable batch shape.
 
-    pow2=True  (torch.compile path): coarse buckets instead of strict powers
-               of two. Power-of-two padding kept Dynamo happy, but on large
-               partially-finished self-play batches it could nearly double the
-               GPU work (e.g. 2100 leaves → 4096). Coarse 512-ish buckets keep
-               compile shapes bounded while wasting much less compute.
-    pow2=False (eager path): next multiple of `step` only. Measured GPU
-               throughput is *linear* in batch size (≈0.115 ms/leaf for the
-               384×15+4 net), so power-of-two padding is pure wasted
-               compute — up to ~1.8x on an under-filled call (e.g. 2100→4096).
-               A fine grid keeps padding waste ≤ step/n while cudnn.benchmark
-               autotune of each new shape is a one-time ~1-forward cost that
-               amortizes to seconds over a full iteration."""
+    pow2=True  (torch.compile path): multiples of `step` up to
+               max(16*step, 512), multiples of that above. Strict powers of
+               two could nearly double GPU work on big partial batches
+               (2100 leaves → 4096); this keeps compile shapes bounded.
+    pow2=False (eager path): next multiple of `step`. GPU throughput is
+               linear in batch size (≈0.115 ms/leaf for the 384×15+4 net), so
+               power-of-two padding is pure waste (up to ~1.8x)."""
     if pow2:
         if n <= step:
             return step
@@ -68,40 +63,33 @@ except ImportError as exc:  # the search tree lives in Rust — there is no fall
         "capablanca_engine not found. Build it with: maturin develop --release"
     ) from exc
 
-# Import network constants — all sizes/reshapes must derive from these,
-# so the wrapper can never drift from the architecture it is feeding.
+# All sizes/reshapes derive from the network's constants.
 from model import CapablancaNet, POLICY_SIZE
 INPUT_PLANES = CapablancaNet.INPUT_PLANES   # 139 (8 history × 17 + 3 meta)
 BOARD_H = CapablancaNet.BOARD_H              # 8
 BOARD_W = CapablancaNet.BOARD_W              # 10
 FLAT_SIZE = INPUT_PLANES * BOARD_H * BOARD_W # 11120
 
-# parallel_sims is the number of leaves collected per NN call. The binding
-# constraint is NOT this number on its own but the count of *sequential* PUCT
-# rounds a search gets: ceil(simulations / parallel_sims). Virtual loss pushes
-# the leaves of one round onto different children, so with too few rounds the
-# visits spread flat across the root and the policy target degenerates to
-# uniform. On a 10x8 board (~41 legal moves) `simulations 100 / parallel 32` is
-# 4 rounds — about 2.3 visits per root move, i.e. no target at all;
-# `--fast-simulations 50` at parallel 32 is 2 rounds and is *literally* uniform.
+# parallel_sims = leaves per NN call per tree. What matters is the number of
+# *sequential* PUCT rounds: ceil(simulations / parallel_sims). Virtual loss
+# spreads one round's leaves over different children, so with few rounds the
+# root visits go flat and the policy target degenerates to uniform. With ~41
+# legal moves, `simulations 100 / parallel 32` is 4 rounds (~2.4 visits per
+# root move); `--fast-simulations 50` at parallel 32 is 2 rounds, literally
+# uniform. Keep simulations / parallel_sims >= 12.
 #
-# Keep simulations / parallel_sims >= 12.
-#
-# The old comment here claimed "low (<16) under-utilizes GPU". Measured on this
-# machine that is false: 128 games x 8 parallel = 1024 leaves per call already
-# saturates the card and runs marginally FASTER than 4096 (the total leaf count
-# per search is identical either way — only the batch size changes). See
-# docs/experiments/policy_target_collapse.md.
+# Low parallel_sims does not starve the GPU: 128 games x 8 parallel = 1024
+# leaves per call already saturate the card (marginally faster than 4096).
+# See docs/experiments/policy_target_collapse.md.
 #
 # Lowered 32 -> 8 on 2026-09-08 after a 40-iteration A/B from a common
 # checkpoint: 300 games, parallel 8 scored 69.8% at a parallel-32 match search
 # and 76.0% at a parallel-8 one (+146 / +200 Elo).
 PARALLEL_SIMS = 8
 
-# LC0 transposition cache: same position is evaluated by NN only once.
-# Useful for: transpositions in MCTS, repeated roots between games, tree reuse.
-# Key — bytes view of tensor (FLAT_SIZE float32 ≈ 44KB with history planes). Hash bytes is fast (cityhash in CPython).
-# 50K entries × ~30KB per entry (tensor+policy+q+d) ≈ 1.5GB — set higher if needed.
+# NN cache: a position is evaluated once. Key is the board hash passed in, or
+# else the raw tensor bytes (FLAT_SIZE float32 ≈ 44KB). An entry holds the
+# policy (POLICY_SIZE float32 ≈ 28KB) plus q/d/m: 50K entries ≈ 1.4GB.
 NN_CACHE_DEFAULT_MAX = 50_000
 
 
@@ -120,14 +108,12 @@ class UltraFastMCTS:
                  contempt: float = 0.0, rep_search_perslot: bool = False,
                  rust_c_puct: float = None, trt_inference: bool = False,
                  rust_fpu: float = None, policy_temp: float = 1.0):
-        # compile_mode: None (no compile), 'default', 'reduce-overhead', 'max-autotune'.
-        # 'default' — safest, ~15-25% speedup, minimal warmup.
-        # 'reduce-overhead' — uses CUDA graphs, up to 50% speedup, but recompiles on shape change.
-        # 'max-autotune' — best speedup, but 1-2 minute warmup.
+        # compile_mode: None, 'default', 'reduce-overhead', 'max-autotune'.
+        # 'reduce-overhead' (CUDA graphs) crashes on Blackwell — do not use.
         #
-        # bf16_weights: True → creates BF16 copy of weights for inference. Training net stays FP32.
-        # ~1.5-2x speedup vs autocast(bf16) — no FP32→BF16 cast on every weight read.
-        # VRAM: extra BF16 copy (~½ of FP32 size; for 128ch×10 this is ~6 MB).
+        # bf16_weights: separate BF16 copy of the weights for inference, the
+        # training net stays FP32. ~1.5-2x vs autocast(bf16): no FP32→BF16
+        # cast on every weight read.
         # trt_inference: инференс через TensorRT вместо torch.compile. Замер
         # 14.09 на 47M/384ch — 1.40x на батче 96, лучший ход совпадает в 100%
         # позиций, оценка расходится на 0.0008. Движок собирается под свежие
@@ -146,16 +132,15 @@ class UltraFastMCTS:
         self.c_puct = c_puct
         self.batch_size = batch_size
         self.add_dirichlet = add_dirichlet
-        # Contempt: 0.0 = standard play. > 0 → avoid draws, < 0 → welcome them.
-        # Applied by RustMCTS.set_contempt on every per-game tree right after creation.
+        # Contempt: > 0 avoids draws, < 0 welcomes them (see new_tree).
         self.contempt = float(contempt)
         # Per-slot repetition planes during search (match training encoding).
         self._rep_search_perslot = bool(rep_search_perslot)
-        # Base CPuct for the Rust selection. None = leave the engine's own
-        # default (lc0's 1.745). `self.c_puct` above is a different thing — it
-        # belongs to the Python-side search the GUI uses, and never reached Rust.
+        # Base CPuct for the Rust selection. None = engine default (1.745).
+        # `self.c_puct` is separate: only the GUI's Python-side search uses it,
+        # it never reaches Rust.
         self._rust_c_puct = None if rust_c_puct is None else float(rust_c_puct)
-        # Насколько поиск пессимистичен к непосещённым ходам. Умолчание движка
+        # FPU reduction (пессимизм к непосещённым ходам). Умолчание движка
         # 0.33 размазывает посещения: замер 15.09 — после 400 симуляций верхний
         # ход держит 14% из 28, и поиск уходит от ходов, которые политика
         # (корреляция +0.71 с глубокой оценкой движка) считает лучшими.
@@ -169,9 +154,8 @@ class UltraFastMCTS:
             print(f"⚠️  parallel_sims={self._parallel_sims} > 64: PUCT exploration "
                   f"может ломаться из-за насыщения virtual_loss. Рекомендуется 16-64.")
 
-        # torch.compile: compiles forward into an optimized CUDA graph.
-        # On Blackwell with BF16 gives +15-50% raw inference speedup. Applied on top of
-        # BF16 copy (if bf16_weights=True) or the original net.
+        # torch.compile on top of the BF16 copy (if any) or the original net;
+        # +15-50% raw inference speed on Blackwell with BF16.
         self._compile_mode = None if self._trt else compile_mode
         # При TensorRT компиляция бессмысленна: граф всё равно будет заменён
         # готовым движком, а прогрев торча стоит минуту на итерацию.
@@ -184,19 +168,14 @@ class UltraFastMCTS:
             except Exception as e:
                 print(f"⚠️  torch.compile failed: {e}. Откат на eager mode.")
 
-        # Pinned memory + BF16 cast both make sense only when there's a GPU to
-        # ship the data to. On CPU pin_memory=True raises RuntimeError, and
-        # passing BF16 input into FP32 weights raises a dtype-mismatch — that
-        # used to make `--device cpu` unusable. With CUDA: BF16 pinned buffer,
-        # H2D copies are half the bytes. Without CUDA: plain FP32 buffer.
+        # Pinned BF16 (FP16 for TRT) buffer only with CUDA: on CPU pin_memory
+        # raises and BF16 input into FP32 weights is a dtype mismatch.
         self._has_cuda = torch.cuda.is_available()
         MAX_LEAVES = max(8192, batch_size * self._parallel_sims * 2)
         if self._has_cuda:
-            # NCHW (contiguous), NOT channels_last: the inference net is
-            # GroupNorm-heavy and runs fastest with NCHW weights (measured —
-            # channels_last is ~10-15% slower, see experiments/perf/). A NCHW
-            # pinned buffer also makes the per-step copy a plain contiguous memcpy
-            # instead of a strided layout-convert (measured 1.1-1.3x faster H2D).
+            # NCHW, NOT channels_last: GroupNorm-heavy net, channels_last is
+            # ~10-15% slower (see experiments/perf/); NCHW also makes the H2D
+            # copy a plain memcpy (measured 1.1-1.3x faster).
             self.pinned_buf = torch.empty(
                 (MAX_LEAVES, INPUT_PLANES, BOARD_H, BOARD_W),
                 pin_memory=True,
@@ -218,18 +197,19 @@ class UltraFastMCTS:
             self.net = TRTNet(self.net, self.device, max_batch=trt_max)
         self.net.eval()
 
-        # NN transposition cache. Enabled ONLY for inference (gui/play),
-        # usually disabled for self-play — branches are more unique + cache grows.
+        # NN cache: for play (play_timed, ONNX engine); off in self-play and
+        # the GUI search path — positions rarely repeat and the cache grows.
         self.nn_cache_enabled = nn_cache
         self.nn_cache_max = nn_cache_max
         self.nn_cache: "OrderedDict[bytes, tuple]" = OrderedDict() if nn_cache else None
         self._cache_hits = 0
         self._cache_misses = 0
 
-        # KLD-early-exit (Lc0 smart pruning).
-        # After every kld_check_every parallel steps, check KL(prev_visits || curr_visits)
-        # for all live games. If max KL < threshold AND visits >= min_frac*total → break.
-        # threshold=0 disables the feature.
+        # KLD early exit (Lc0 smart pruning). After every kld_check_every steps
+        # (once min_frac of the steps are done) the max KL between visit
+        # distributions over all live games, divided by the sims added per
+        # check, is compared to kld_threshold; below it → stop.
+        # threshold=0 disables it.
         self.kld_threshold = float(kld_threshold)
         self.kld_check_every = max(1, int(kld_check_every))
         self.kld_min_sims_frac = float(kld_min_sims_frac)
@@ -326,9 +306,8 @@ class UltraFastMCTS:
         """Leaves → padded device tensor. buf — pinned staging buffer to use
         (default: the shared one). Returns (x, n)."""
         n = tensors.shape[0]
-        # Pad to a stable bucket so torch.compile sees a bounded set of input
-        # shapes. In eager mode the GPU is compute-bound and throughput is
-        # linear in batch size, so pad only to the next multiple of `ps`.
+        # Pad to a bucket (see _bucket_size): bounded shapes for torch.compile,
+        # minimal padding in eager mode.
         ps = self._parallel_sims
         target = _bucket_size(n, ps, pow2=self._compile_mode is not None)
         n_pad = target - n
@@ -339,19 +318,17 @@ class UltraFastMCTS:
             buf = self.pinned_buf
         if target <= buf.shape[0]:
             b = buf[:target]
-            # copy_(fp32) casts to buf's dtype (BF16 on CUDA, FP32 on CPU).
+            # copy_(fp32) casts to buf's dtype (BF16/FP16 on CUDA, FP32 on CPU).
             b[:n].copy_(torch.from_numpy(arr))
             if n_pad > 0:
-                # Padding rows are discarded after inference: duplicate existing
-                # rows in place instead of np.concatenate on every step.
+                # Padding rows are discarded: duplicate existing rows in place.
                 filled = n
                 while filled < target:
                     take = min(filled, target - filled)
                     b[filled:filled + take].copy_(b[:take])
                     filled += take
             return b.to(self.device, non_blocking=True), n
-        # Pinned buffer exceeded. Match the buffer dtype so we never feed BF16
-        # into FP32 weights on CPU.
+        # Pinned buffer exceeded: same dtype rule as the buffer.
         if n_pad > 0:
             pad_idx = np.arange(n_pad) % n
             arr = np.concatenate([arr, arr[pad_idx]], axis=0)
@@ -381,8 +358,8 @@ class UltraFastMCTS:
             logits, values = out
             mlh_raw = None
 
-        # nan_to_num on the GPU instead of `.isnan().any()` guards: those forced
-        # a device→host sync on every batch. zeros → uniform softmax / neutral value.
+        # nan_to_num on the GPU: `.isnan().any()` guards forced a device→host
+        # sync per batch. Zeros → uniform softmax / neutral value.
         logits_f = torch.nan_to_num(logits.float(), nan=0.0, posinf=0.0, neginf=0.0)
         values_f = torch.nan_to_num(values.float(), nan=0.0, posinf=0.0, neginf=0.0)
 
@@ -423,8 +400,7 @@ class UltraFastMCTS:
         return policies[:n], q_values[:n], d_values[:n], m_values[:n]
 
     def _can_async(self) -> bool:
-        # Кэш позиций и TensorRT идут прежним синхронным путём: кэшу нужен
-        # ответ сразу, а про поток исполнения движка TRT мы ничего не знаем.
+        # Кэшу нужен ответ сразу; про поток исполнения TRT-движка ничего не известно.
         return self._has_cuda and not self._trt and not self.nn_cache_enabled
 
     @torch.no_grad()
@@ -473,10 +449,8 @@ class UltraFastMCTS:
     def raw_policies(self, engines: List) -> np.ndarray:
         """Политика сети БЕЗ поиска — один прогон на позицию.
 
-        Нужна, чтобы столкнуть «ход интуиции» с «ходом поиска» в матче: вопрос
-        «улучшает ли поиск политику в середине партии» нельзя решить внешним
-        арбитром (у движка в этом варианте классическая оценка, слабая как раз
-        в тихих позициях), зато его можно решить очками."""
+        Для матча «ход интуиции» против «хода поиска»: внешним арбитром это не
+        решить (классическая оценка FSF слаба в тихих позициях), только очками."""
         arr = np.ascontiguousarray(
             np.stack([np.asarray(e.get_board_tensor(), dtype=np.float32)
                       for e in engines]))
@@ -493,8 +467,7 @@ class UltraFastMCTS:
                               None if seed is None else int(seed))
         if self.contempt != 0.0:
             rust_mcts.set_contempt(self.contempt)
-        # add_dirichlet=False (eval / FSF / lagged) must actually disable root
-        # noise in Rust — the flag used to be silently ignored.
+        # add_dirichlet=False (eval / FSF / lagged) must disable root noise in Rust.
         if not self.add_dirichlet:
             rust_mcts.set_add_dirichlet(False)
         if self._rep_search_perslot:
@@ -521,10 +494,9 @@ class UltraFastMCTS:
         следующий next() дождётся ответа, разнесёт его и поставит новую пачку.
         У каждого одновременно живого генератора должен быть свой slot.
 
-        Inference is applied *immediately* after its own collect_leaves: the
-        old "double-buffered" variant deferred the apply by one step, but
-        collect_leaves clears Rust's `pending`, so the deferred apply wrote the
-        previous batch's NN outputs onto the new leaves."""
+        Выводы применяются сразу после своего collect_leaves: отложенное
+        применение не работало, collect_leaves сбрасывает `pending` в Rust, и
+        выводы прошлой пачки попадали на новые листья."""
         parallel = self._parallel_sims
         steps = max(1, (simulations + parallel - 1) // parallel)
         kld_enabled = self.kld_threshold > 0.0

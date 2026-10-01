@@ -1,7 +1,8 @@
 # model.py — Neural network for Capablanca Chess (10×8 board)
 # Architecture: AlphaZero-style residual network
 # Input:  (batch, 139, 8, 10)  — 139 feature planes (8 history × 17 + 3 meta)
-# Output: policy (batch, 7000), wdl (batch, 3)  — Win/Draw/Loss logits
+# Output: policy (batch, 7000), wdl (batch, 3) Win/Draw/Loss logits, plus
+#         optional moves-left (batch, 1) and future-move (batch, 7000) heads
 
 import torch
 import torch.nn as nn
@@ -9,28 +10,24 @@ import torch.nn.functional as F
 
 # Policy vector layout (must match Rust engine):
 #   0..6400        : from_sq * 80 + to_sq  (normal moves)
-#   6400..6880     : promotions (6 types × 80 to-squares)
-POLICY_SIZE = 7000  # FIX: was 6880 — max promotion index = 6400+99*6+5 = 6999
+#   6400..7000     : promotions, 6400 + (from_file*10 + to_file)*6 + piece
+POLICY_SIZE = 7000  # was 6880; max promotion index = 6400+99*6+5 = 6999
 
-# Number of channels in the policy/future head bottleneck before the final Linear.
-# Determines the rank of the mapping to the 7000-dim policy. 8 → low-rank, 32 → sufficient.
+# Bottleneck channels of the dense policy/future head before the final Linear;
+# sets the rank of the map to 7000 logits (8 was too low-rank).
 POLICY_HEAD_CHANNELS = 32
 
 
 def _gn_groups(channels: int) -> int:
-    """GroupNorm: 8 channels per group (standard heuristic).
-    GroupNorm has no running stats → works correctly at batch=1 (MCTS inference)
-    and does not accumulate stale statistics when the data distribution shifts (curriculum).
-    Weights (weight/bias) are shape-compatible with BatchNorm checkpoints — strict=False loads correctly.
-    """
+    """GroupNorm with 8 channels per group. No running stats, so batch=1 MCTS
+    inference and a shifting data distribution are safe. weight/bias are
+    shape-compatible with BatchNorm checkpoints (strict=False loads)."""
     return max(1, channels // 8)
 
 
 class ConvBnRelu(nn.Module):
     """Conv → GroupNorm → Mish.
-    Mish (LC0 BT3+, Misra 2019): f(x) = x * tanh(softplus(x)).
-    Smooth and self-gated — more stable than ReLU in deep stacks (~10-30 Elo for free).
-    """
+    Mish (LC0 BT3+): x * tanh(softplus(x))."""
     def __init__(self, in_ch, out_ch, kernel=3, padding=1):
         super().__init__()
         self.net = nn.Sequential(
@@ -46,18 +43,10 @@ class ConvBnRelu(nn.Module):
 class RelativePositionBias(nn.Module):
     """2D learnable position bias over board geometry (Swin/T5-style).
 
-    Alternative to Smolgen from LC0 BT3+. Idea: a knight move is ALWAYS a delta (±1,±2)
-    or (±2,±1) regardless of where the piece stands. We learn one parameter for each
-    offset (Δrank, Δfile) and apply it to all square pairs with the same offset.
-
-    For an 8×10 board:
-      Δrank ∈ [-7, +7] = 15 values
-      Δfile ∈ [-9, +9] = 19 values
-    Total: heads × 15 × 19 = 2280 parameters (vs 1.7M in Smolgen).
-
-    Speed: one table lookup instead of 4 GEMMs. Wall-clock impact ~2-3%.
-    Geometric baseline: from the first step the network understands that a "knight move"
-    is a specific offset, not a random pair of squares.
+    One learnable bias per (Δrank, Δfile) offset, shared by all square pairs
+    with that offset (a knight move is always the same delta). Δrank has 15
+    values, Δfile 19: heads × 285 = 2280 parameters at 8 heads. Cheap
+    alternative to Smolgen, which is position-dependent.
     """
     def __init__(self, heads: int, board_h: int = 8, board_w: int = 10):
         super().__init__()
@@ -66,8 +55,7 @@ class RelativePositionBias(nn.Module):
         self.board_w = board_w
         n_dr = 2 * board_h - 1   # 15
         n_df = 2 * board_w - 1   # 19
-        # Zero initialization → at start the transformer behaves like plain MHA,
-        # then gradually learns geometric biases.
+        # Zero init: starts as plain MHA.
         self.bias_table = nn.Parameter(torch.zeros(heads, n_dr * n_df))
 
         # Precomputed index map (n_sq, n_sq) for O(1) lookup at forward time.
@@ -83,8 +71,7 @@ class RelativePositionBias(nn.Module):
         self.register_buffer("relative_indices", indices)
 
     def forward(self) -> torch.Tensor:
-        # (heads, n_sq, n_sq) — broadcast over the batch in attention.
-        # Index lookup: bias_table[:, indices] dims (heads, n_sq, n_sq)
+        # (heads, n_sq, n_sq), broadcast over the batch in attention.
         return self.bias_table[:, self.relative_indices]
 
 
@@ -94,8 +81,7 @@ class Smolgen(nn.Module):
     RPB adds the same bias for a given square offset no matter what stands on
     the board. Smolgen squeezes the whole position into a short vector and
     generates per-head biases from it, so an open position and a closed one can
-    attend differently. lc0 reports it plays "as if 50% larger" for ~10% of the
-    throughput.
+    attend differently.
 
     The expensive part — the projection to all n_sq² square pairs — is SHARED
     between blocks (one weight for the whole net); only the small compress/dense
@@ -127,16 +113,11 @@ class Smolgen(nn.Module):
 class MultiHeadAttentionRPB(nn.Module):
     """MHA with Relative Position Bias (no Smolgen). Pre-LN style.
 
-    `qkv_bias=False` matches the BT5 finding: dropping QKV biases gives
-    ~10% faster training and ~5% faster inference with no quality loss.
-    Default True for backward compatibility with existing checkpoints —
-    new training runs should set it to False.
+    `qkv_bias=False` (BT5): ~5% faster inference, no quality loss. Default
+    True so existing checkpoints load; the flag is --no-qkv-bias.
 
     `qk_norm=True` normalises Q and K over the head dimension before the dot
-    product (Gemma 2 / Chameleon / ViT-22B). Attention logits grow like
-    |q|·|k|, so at a high learning rate they can saturate the softmax into a
-    near one-hot the gradient cannot recover from. Costs two head_dim-sized
-    vectors and is what lets the stack tolerate the larger LR.
+    product, so attention logits cannot saturate the softmax at a high LR.
     """
     def __init__(self, d_model: int, heads: int = 8,
                  board_h: int = 8, board_w: int = 10,
@@ -158,7 +139,8 @@ class MultiHeadAttentionRPB(nn.Module):
             self.k_norm = _make_norm(self.head_dim, use_rmsnorm=True)
         self.value_residual = value_residual
         if value_residual:
-            # One scalar per block, through a sigmoid → mixing weight in (0, 1).
+            # One scalar per block, through a sigmoid → mixing weight in (0, 1);
+            # zeros → starts at 0.5.
             self.value_res_lambda = nn.Parameter(torch.zeros(1))
 
     def forward(self, x: torch.Tensor, v_first: torch.Tensor = None):
@@ -171,15 +153,12 @@ class MultiHeadAttentionRPB(nn.Module):
         v_out = v
         if self.value_residual and v_first is not None:
             # Value residual learning (ResFormer, arXiv:2410.17897): mix in the
-            # first layer's values. Deep layers otherwise suffer "value-state
-            # drain" — attention concentrates and the value stream degenerates.
-            # The paper's key negative result: doing the same for Q or K does
-            # NOT help, only V. lam starts at 0 so the block begins identical to
-            # a plain one and learns how much of layer 0 it wants.
+            # first layer's values against "value-state drain" in deep layers.
+            # Only V helps, not Q or K. lam = sigmoid(0) = 0.5 at init, so the
+            # block does NOT start identical to a plain one.
             lam = torch.sigmoid(self.value_res_lambda)
             v = (1.0 - lam) * v + lam * v_first
-        # Keep the (B, S, D) form to hand upward: every block mixes against the
-        # first block's values in this layout, before the head split.
+        # Hand upward the mixed values in (B, S, D) form, before the head split.
         v_out = v
         # (B, S, h, hd) → (B, h, S, hd)
         q = q.view(B, S, self.heads, self.head_dim).transpose(1, 2)
@@ -188,9 +167,8 @@ class MultiHeadAttentionRPB(nn.Module):
         if self.qk_norm:
             q = self.q_norm(q)
             k = self.k_norm(k)
-        # SDPA picks the best backend (FlashAttention / mem-efficient / math)
-        # based on shapes and hardware. attn_mask is added to scores before softmax,
-        # so RPB rides in as an additive bias — broadcast across batch.
+        # attn_mask is added to the scores before softmax, so RPB rides in as
+        # an additive bias.
         bias = self.rpb().unsqueeze(0)                              # (1, h, 80, 80)
         if bias.shape[-1] != S:
             # Register tokens are prepended and have no board geometry, so they
@@ -207,18 +185,15 @@ class MultiHeadAttentionRPB(nn.Module):
                 sm = F.pad(sm, (pad, 0, pad, 0))
             bias = bias + sm
         out = F.scaled_dot_product_attention(q, k, v, attn_mask=bias)
-        # flatten(2) collapses the (h, hd) tail into a single D dim. The dynamo
-        # ONNX exporter lowers it to an explicit Flatten/Reshape op (unlike
-        # view/reshape which it tried to optimize through the transpose).
+        # flatten(2) rather than view/reshape: the dynamo ONNX exporter lowers
+        # it to an explicit Flatten op.
         out = out.transpose(1, 2).flatten(2)                        # (B, S, D)
         return self.out_proj(out), v_out
 
 
 def _make_norm(d_model: int, use_rmsnorm: bool):
-    """LayerNorm or RMSNorm. RMSNorm drops the centering step (no mean
-    subtraction) and the bias term — matches BT5's "no centering, no
-    biases in normalization" change. Falls back to a hand-rolled impl
-    on PyTorch versions without nn.RMSNorm."""
+    """LayerNorm or RMSNorm (BT5: no centering, no bias). Hand-rolled
+    fallback on PyTorch without nn.RMSNorm."""
     if not use_rmsnorm:
         return nn.LayerNorm(d_model)
     if hasattr(nn, "RMSNorm"):
@@ -238,13 +213,9 @@ class _RMSNormFallback(nn.Module):
 
 
 class SwiGLU(nn.Module):
-    """Gated feed-forward: (SiLU(W1 x) * W3 x) W2 — the LLM-standard FFN
-    (PaLM / LLaMA / Mistral).
-
-    The gate multiplies two projections instead of applying a pointwise
-    non-linearity to one, which buys a multiplicative interaction for free.
-    `hidden` is scaled by 2/3 so the block keeps the same parameter count as the
-    plain `Linear → Mish → Linear` it replaces (three matrices instead of two).
+    """Gated feed-forward: (SiLU(W1 x) * W3 x) W2. `hidden` is scaled by 2/3
+    so the parameter count matches the plain `Linear → Mish → Linear`
+    it replaces.
     """
     def __init__(self, d_model: int, ffn_mult: int = 2):
         super().__init__()
@@ -262,25 +233,19 @@ class HyperConnection(nn.Module):
     """Manifold-constrained hyper-connections (DeepSeek, arXiv:2512.24880),
     replacing one sub-layer's residual `x = x + f(x)`.
 
-    Hyper-Connections widen the residual into `n` parallel streams and let the
-    network learn how to route between them: a pre-mapping aggregates the
-    streams into the sub-layer's input, a post-mapping scatters its output back,
-    and a residual mapping mixes the streams with each other. Plain HC diverges
-    at depth — the mixing matrix has no norm control, so signal energy grows
-    layer over layer (the paper measures Amax gains up to ~3000).
+    The residual is widened into `n` parallel streams: a pre-mapping
+    aggregates them into the sub-layer input, a post-mapping scatters its
+    output back, and a mixing matrix mixes the streams. Plain HC diverges at
+    depth (Amax gains up to ~3000 in the paper); mHC projects the mixing matrix
+    onto doubly stochastic matrices with Sinkhorn-Knopp, so mixing cannot
+    amplify (gain ~1.6).
 
-    mHC is the fix: the mixing matrix is projected onto the Birkhoff polytope
-    (doubly stochastic matrices) with Sinkhorn-Knopp. Doubly stochastic matrices
-    have spectral norm 1 and are closed under multiplication, so stream mixing
-    becomes a convex combination and cannot amplify — the paper reports the Amax
-    gain dropping to ~1.6.
+    Parameter cost `2n + n²` per sub-layer (24 at n=4); the real cost is
+    activation memory, n× the residual stream.
 
-    Parameter cost is `2n + n²` scalars per sub-layer (24 at n=4); the real cost
-    is activation memory, which is n× the residual stream.
-
-    Initialised to be *exactly* a plain residual: streams start identical, the
-    pre-mapping averages them, the mixing matrix starts at the identity and each
-    stream receives the full sub-layer output.
+    Init is approximately a plain residual: identical streams, uniform
+    pre-mapping, a strong diagonal (identity_init) in the mixing logits so the
+    Sinkhorn projection is near, not exactly, the identity.
     """
 
     def __init__(self, n_streams: int = 4, sinkhorn_iters: int = 8,
@@ -290,9 +255,8 @@ class HyperConnection(nn.Module):
         self.sinkhorn_iters = sinkhorn_iters
         self.pre = nn.Parameter(torch.zeros(n_streams))           # → softmax
         self.post = nn.Parameter(torch.ones(n_streams))
-        # Logits of the stream-mixing matrix. A strong diagonal makes the
-        # Sinkhorn projection start ≈ identity, so layer 0 behaves like a
-        # standard residual and the network *learns* to differentiate streams.
+        # Logits of the stream-mixing matrix; the strong diagonal makes the
+        # Sinkhorn projection start ≈ identity.
         self.res_logits = nn.Parameter(identity_init * torch.eye(n_streams))
 
     def mixing_matrix(self) -> torch.Tensor:
@@ -316,7 +280,7 @@ class HyperConnection(nn.Module):
 
 class TransformerBlock(nn.Module):
     """Pre-LN transformer encoder block: norm → MHA(RPB) → residual → norm → FFN → residual.
-    Pre-LN is more stable than post-LN when training without a transformer warmup schedule.
+    Pre-LN is more stable than post-LN without a warmup schedule.
 
     `use_rmsnorm=True` switches LayerNorm → RMSNorm (BT5: no centering, no
     bias). `qkv_bias=False` drops the QKV bias. `swiglu=True` swaps the FFN for
@@ -371,11 +335,10 @@ class AttentionPolicyHead(nn.Module):
     projection and a per-square "to" projection of the trunk's own 80 tokens,
     instead of a `Linear(C*80 → 7000)`.
 
-    Why it matters here: on a 256ch × 15 + 4tb net the policy and future heads
-    are 17.9M parameters *each* — 63% of the whole 56.6M network — while the
-    trunk is only 20.8M. This head is ~0.25M. It also generalises: one learned
-    rule for "this kind of from-square attacks that kind of to-square", shared
-    across all 6400 square pairs, rather than 7000 independent output rows.
+    Why: on a 256ch × 15 + 4tb net the dense policy and future heads are
+    17.9M parameters *each* — 63% of the 56.6M network — while the trunk is
+    20.8M. This head is ~0.18M, and one learned from→to rule is shared across
+    all 6400 square pairs.
 
     Promotions occupy 6400 + (from_file*10 + to_file)*6 + promo_idx, i.e. exactly
     600 slots (6400..6999). In canonical coordinates our pawns always promote
@@ -422,17 +385,14 @@ class AttentionPolicyHead(nn.Module):
 def reachable_policy_indices(board_h: int = 8, board_w: int = 10):
     """Indices of POLICY_SIZE that a legal move can ever occupy.
 
-    Normal moves are encoded `from*80 + to`, which spans all 6400 square pairs —
-    but on a 10x8 board only queen lines and knight jumps are reachable by any
-    piece in this variant (archbishop = B+N, chancellor = R+N add no new
-    geometry). Promotions live at `6400 + (from_file*10 + to_file)*6 + piece`
-    and a pawn changes file by at most one.
+    Only queen lines and knight jumps are reachable (archbishop = B+N,
+    chancellor = R+N add no new geometry), and a promoting pawn changes file
+    by at most one.
 
     2672 of 7000 indices survive. The other 4328 rows of a dense
-    `Linear(*, 7000)` can only ever learn to output -inf: 11.1M parameters in
-    the policy head, and as many again in the future head, doing nothing but
-    suppression. Measured leak onto illegal moves was 0.9-10.5% depending on the
-    head, i.e. they never fully learn it either.
+    `Linear(*, 7000)` can only learn -inf: 11.1M parameters per head (policy,
+    and again future). Measured leak onto illegal moves was 0.9-10.5% depending
+    on the head, so they never fully learn it.
     """
     n_sq = board_h * board_w
     out = []
@@ -456,13 +416,9 @@ def reachable_policy_indices(board_h: int = 8, board_w: int = 10):
 
 
 class RestrictedPolicyHead(nn.Module):
-    """Dense policy head that only carries the reachable rows.
-
-    Same shape of computation as the plain dense head — conv, norm, flatten,
-    one Linear — but the Linear emits 2672 logits instead of 7000, and they are
-    scattered back into a 7000-wide vector whose remaining entries are a large
-    negative constant. Downstream code (loss, MCTS, ONNX) sees an unchanged
-    (B, 7000) output.
+    """Dense policy head whose Linear emits only the 2672 reachable logits,
+    scattered into a 7000-wide vector filled with NEG; the output shape is
+    unchanged for loss, MCTS and ONNX.
     """
 
     NEG = -1e4
@@ -488,7 +444,7 @@ class RestrictedPolicyHead(nn.Module):
 
 
 class ResBlock(nn.Module):
-    """Standard pre-activation residual block with squeeze-excitation (Mish activation)."""
+    """Residual block with squeeze-excitation; Mish after the skip add (post-activation)."""
 
     def __init__(self, channels: int, se_ratio: int = 8):
         super().__init__()
@@ -547,8 +503,7 @@ class CapablancaNet(nn.Module):
     BOARD_H = 8
     BOARD_W = 10
 
-    # MLH normalization constant: a position with N remaining half-moves → mlh_target = N/MLH_PLY_NORM ∈ [0,1].
-    # An average Capablanca game lasts ~150-300 ply. 200 is a reasonable midpoint.
+    # MLH target = remaining half-moves / MLH_PLY_NORM, in [0, 1].
     MLH_PLY_NORM = 200.0
 
     def __init__(self, num_channels: int = 128, num_res_blocks: int = 10,
@@ -593,17 +548,11 @@ class CapablancaNet(nn.Module):
         self.ffn_mult = ffn_mult
 
         # ── Piece embedding (BT3 trick) ─────────────────────────────────────────
-        # Per-square linear projection of the newest "what piece sits here" vector
-        # — 16 piece planes (8 our + 8 their). Concatenated to the raw input
-        # BEFORE the input conv so the trunk sees the board state both as the
-        # usual 139-plane stack AND as a learned dense per-square code. LC0 BT3
-        # reports "model plays as if 15% larger with a 5% latency increase".
-        # 0 = disabled (default, backward-compatible with existing checkpoints).
+        # Per-square linear projection of the newest 16 piece planes (8 our +
+        # 8 their), concatenated to the raw input before the input conv.
+        # 0 = disabled (default, existing checkpoints load).
         if piece_embed_dim > 0:
-            # 16 = current-position piece planes (planes 0..15 in our layout):
-            #   planes 0..7   = our pieces (P N B R Q A C K)
-            #   planes 8..15  = their pieces
-            # Linear is shared across all 80 squares.
+            # Planes 0..7 our pieces, 8..15 theirs; Linear shared by all squares.
             self.piece_embed = nn.Linear(16, piece_embed_dim)
             input_planes = self.INPUT_PLANES + piece_embed_dim
         else:
@@ -618,16 +567,14 @@ class CapablancaNet(nn.Module):
         )
 
         # ── Transformer head with RPB (LC0 BT3+ inspired) ───────────────────────
-        # Global "positional understanding" — connects any two squares in one step.
-        # Especially useful for Archbishop and Chancellor (hybrid geometry:
-        # long diagonals/lines + local knight jumps).
-        # RPB instead of Smolgen — 2280 parameters per block vs 1.7M.
+        # Global attention: any two squares connect in one step (useful for
+        # the Archbishop and Chancellor hybrid geometry). Per-block RPB is
+        # 2280 parameters at 8 heads; Smolgen is optional (smolgen_dim).
         if num_transformer_blocks > 0:
             assert num_channels % transformer_heads == 0, \
                 f"num_channels={num_channels} must be divisible by transformer_heads={transformer_heads}"
-            # Общая на весь ствол проекция smolgen: она и есть дорогая часть
-            # (gen → 80×80), поэтому один экземпляр на все блоки. Нулевая
-            # инициализация — старт байт-в-байт как без smolgen.
+            # Проекция smolgen (gen → 80×80) — дорогая часть, один экземпляр на
+            # все блоки. Нулевой init: старт как без smolgen.
             if smolgen_dim > 0:
                 n_sq = self.BOARD_H * self.BOARD_W
                 self.smolgen_shared = nn.Linear(smolgen_dim, n_sq * n_sq, bias=False)
@@ -650,10 +597,8 @@ class CapablancaNet(nn.Module):
             if hyper_streams > 0:
                 # Final aggregation of the widened residual back to one stream.
                 self.hc_out = nn.Parameter(torch.zeros(hyper_streams))
-            # Register tokens ("Vision Transformers Need Registers", Darcet 2023):
-            # a few learnable non-square tokens the attention can use as scratch
-            # space for global state, instead of hijacking a real board square to
-            # store it. Dropped again before the tokens go back to (B, C, H, W).
+            # Register tokens (Darcet 2023): learnable non-square scratch
+            # tokens, dropped before the tokens go back to (B, C, H, W).
             if num_registers > 0:
                 self.registers = nn.Parameter(
                     torch.zeros(1, num_registers, num_channels))
@@ -662,14 +607,11 @@ class CapablancaNet(nn.Module):
             self.transformer_blocks = nn.ModuleList([])
 
         # ── Policy head ──────────────────────────────────────────────────────────
-        # Outputs POLICY_SIZE logits (7000).
-        # Bottleneck = POLICY_HEAD_CHANNELS channels before the final Linear.
-        # Note on rank: Linear(C_pol*80, 7000) has rank ≤ C_pol*80.
-        # With 8 channels → 640 features → policy is physically low-rank (max rank 640 for 7000
-        # outputs) → the network cannot produce independent sharp probabilities for all moves.
-        # 32 channels → 2560 features: tactical sharpness noticeably improves.
-        # Cost: Linear(2560,7000)=17.9M vs (640,7000)=4.5M parameters.
-        # LC0 uses 32-128 channels in the policy bottleneck.
+        # POLICY_SIZE logits. Three variants: bilinear attn_policy, dense
+        # restricted_policy (reachable rows only), or the dense default below.
+        # Dense bottleneck: Linear(C*80, 7000) has rank ≤ C*80, so 8 channels
+        # (640 features) capped the policy at rank 640; 32 channels (2560
+        # features) improved tactical sharpness. Cost: 17.9M vs 4.5M parameters.
         if attn_policy:
             self.policy_head = AttentionPolicyHead(
                 num_channels, board_h=self.BOARD_H, board_w=self.BOARD_W)
@@ -687,10 +629,9 @@ class CapablancaNet(nn.Module):
 
         # ── Value head (WDL) ─────────────────────────────────────────────────────
         # Outputs 3 logits: [Win, Draw, Loss].
-        # Expected value Q = P(Win) - P(Loss) is computed in inference().
-        # WDL gives better gradients than scalar Tanh:
-        #   - the network explicitly learns to distinguish "sharp position" vs "dead draw"
-        #   - cross-entropy loss instead of MSE — more stable training
+        # Q = P(Win) - P(Loss) is computed in inference(). WDL + cross-entropy
+        # separates "sharp" from "dead draw" and trains more stably than a
+        # scalar tanh with MSE.
         v_ch, v_hid = (32, 512) if wide_value else (8, 256)
         self.value_head = nn.Sequential(
             nn.Conv2d(num_channels, v_ch, kernel_size=1, bias=False),
@@ -703,9 +644,8 @@ class CapablancaNet(nn.Module):
         )
 
         # ── Moves-Left Head (LC0 MLH) ─────────────────────────────────────────────
-        # Scalar output — remaining half-moves / MLH_PLY_NORM ∈ [0, 1].
-        # Used in MCTS to prefer shorter wins / longer losses.
-        # 4 channels is sufficient — the task is simpler than policy/value.
+        # Remaining half-moves / MLH_PLY_NORM; MCTS uses it to prefer shorter
+        # wins / longer losses.
         if enable_mlh:
             self.mlh_head = nn.Sequential(
                 nn.Conv2d(num_channels, 4, kernel_size=1, bias=False),
@@ -720,12 +660,9 @@ class CapablancaNet(nn.Module):
         # ── Future Move Head (LC0 BT4 "future heads" inspired) ───────────────────
         # Predicts OUR next move — the one played two half-moves later
         # (k+2: same side, same canonical policy-index orientation).
-        # Auxiliary task: forces the trunk to "simulate" the game continuation
-        # BEFORE running MCTS → more planning-oriented representations.
-        # Used ONLY during training (trunk shape), not needed at inference.
-        # Architecture like policy head: 32-channel bottleneck → 7000 logits.
+        # Auxiliary task, training only; not used at inference.
         if enable_future:
-            # Same shape of problem as the policy head, so the same head type.
+            # Same head type as the policy head.
             if attn_policy:
                 self.future_head = AttentionPolicyHead(
                     num_channels, board_h=self.BOARD_H, board_w=self.BOARD_W)
@@ -738,10 +675,8 @@ class CapablancaNet(nn.Module):
                     nn.Linear(POLICY_HEAD_CHANNELS * self.BOARD_H * self.BOARD_W, POLICY_SIZE),
                 )
 
-        # Absolute position on the token stream. The conv trunk only knows
-        # where a square is through padding at the edges, and the attention
-        # stack sees a bag of 80 tokens plus a RELATIVE bias — nothing says
-        # "this token is e4". 80*C parameters, 1 MAC each.
+        # Absolute position on the token stream (attention only has a RELATIVE
+        # bias). 80*C parameters. Applied only when transformer blocks exist.
         if abs_pos_embed:
             self.pos_embed = nn.Parameter(
                 torch.zeros(1, self.BOARD_H * self.BOARD_W, num_channels))
@@ -761,22 +696,17 @@ class CapablancaNet(nn.Module):
                 if m.bias is not None:
                     nn.init.zeros_(m.bias)
 
-        # Policy head: start near-uniform so the first searches are not biased by
-        # random noise. For the Linear head that is a small gain on the last
-        # layer; for the bilinear head it is a small gain on the q/k projections
-        # (the logits are their dot product, so the scale enters twice).
+        # Policy head: near-uniform start. Small gain on the last Linear, or
+        # on the q/k projections for the bilinear head (scale enters twice).
         self._init_policy_like(self.policy_head)
 
-        # Value head final Linear (WDL, 3 outputs): gain=0.01 →
-        # logits ≈ 0 at init → softmax gives [0.33, 0.33, 0.33].
-        # Network has no prior preference for win or loss before training.
+        # Value head final Linear: gain=0.01 → logits ≈ 0 → WDL starts at 1/3 each.
         value_linear = list(self.value_head.children())[-1]
         if isinstance(value_linear, nn.Linear):
             nn.init.xavier_uniform_(value_linear.weight, gain=0.01)
             nn.init.zeros_(value_linear.bias)
 
-        # MLH final Linear: gain=0.01 + bias≈0 → output ≈ 0 → sigmoid(0)=0.5
-        # → initial estimate of "100 ply remaining" (MLH_PLY_NORM/2). Reasonable for middlegame.
+        # MLH final Linear: output ≈ 0 → sigmoid(0)=0.5 → starts at MLH_PLY_NORM/2 = 100 ply.
         if self.enable_mlh:
             mlh_linear = list(self.mlh_head.children())[-1]
             if isinstance(mlh_linear, nn.Linear):
@@ -892,13 +822,11 @@ class CapablancaNet(nn.Module):
 
 
 def describe_arch(net) -> str:
-    """One-line architecture summary, used by every tool that loads a checkpoint.
+    """One-line architecture summary shared by all tools that load a checkpoint.
 
-    Lists the trunk shape and parameter count always, and then only the knobs
-    that differ from the defaults — so a legacy net prints nothing extra and an
-    unusual one is impossible to miss. It lives here because export_onnx.py,
-    eval.py and game_stats.py each used to build their own string and each
-    listed a different subset; adding a flag then silently failed to show up.
+    Trunk shape and parameter count always, then only the knobs that differ
+    from the defaults. Kept in one place so a new flag cannot go missing from
+    some tool's own string.
     """
     opts = []
     for name, attr, default in (
@@ -939,9 +867,8 @@ def build_net_from_state_dict(raw_sd: dict):
     transformer blocks, attention heads, plus mlh / future toggles.
 
     Returns (net, sd) where sd has had any incompatible-shape entries dropped,
-    so caller can do `net.load_state_dict(sd, strict=False)` cleanly. Prevents
-    the silent-mismatch trap where eval/play scripts hardcoded ch×bl and quietly
-    skipped unfamiliar transformer/mlh/future weights through strict=False."""
+    so the caller can `net.load_state_dict(sd, strict=False)`. Avoids scripts
+    hardcoding ch×bl and silently skipping unfamiliar weights via strict=False."""
     sd = {k.replace("_orig_mod.", "").replace("module.", ""): v
           for k, v in raw_sd.items()}
     stem_key = next((k for k in sd if ("input_conv" in k or "input_block" in k)
@@ -954,21 +881,17 @@ def build_net_from_state_dict(raw_sd: dict):
     heads = rpb.shape[0] if rpb is not None else 8
     enable_mlh    = any(k.startswith("mlh_head.")    for k in sd)
     enable_future = any(k.startswith("future_head.") for k in sd)
-    # Detect BT5-style trim from the saved weights:
-    # - missing transformer_blocks.0.attn.qkv.bias → trained with qkv_bias=False
-    # - LN entries lack `.bias` (RMSNorm-only) → trained with use_rmsnorm=True
-    # - presence of `piece_embed.weight` → trained with piece embedding
+    # BT5 trim, from the saved weights: no attn.qkv.bias → qkv_bias=False;
+    # ln1 without `.bias` → use_rmsnorm; `piece_embed.weight` → piece embedding.
     qkv_bias = ("transformer_blocks.0.attn.qkv.bias" in sd) if tb > 0 else True
     use_rmsnorm = (tb > 0
                    and "transformer_blocks.0.ln1.weight" in sd
                    and "transformer_blocks.0.ln1.bias" not in sd)
     piece_embed_w = sd.get("piece_embed.weight")
     piece_embed_dim = piece_embed_w.shape[0] if piece_embed_w is not None else 0
-    # Modern-stack toggles, all detectable from the saved tensors:
-    #   attention policy head → policy_head.q_proj instead of policy_head.4
-    #   QK-norm               → transformer_blocks.0.attn.q_norm.weight
-    #   SwiGLU FFN            → ffn.w_in / ffn.w_out instead of ffn.0 / ffn.2
-    #   register tokens       → a `registers` parameter, shape (1, N, C)
+    # Modern-stack toggles, detected from tensor names:
+    #   attn policy → policy_head.q_proj (not policy_head.4); QK-norm → attn.q_norm;
+    #   SwiGLU → ffn.w_in/w_out (not ffn.0/2); registers → `registers`, (1, N, C)
     attn_policy = "policy_head.q_proj.weight" in sd
     qk_norm = "transformer_blocks.0.attn.q_norm.weight" in sd
     swiglu = "transformer_blocks.0.ffn.w_in.weight" in sd
@@ -1000,10 +923,8 @@ def build_net_from_state_dict(raw_sd: dict):
                         abs_pos_embed=abs_pos_embed,
                         wide_value=wide_value, ffn_mult=ffn_mult)
     target = net.state_dict()
-    # Drop entries whose shape doesn't match the reconstructed arch. Since the
-    # arch is inferred FROM this state_dict, drops should be ~empty; a non-trivial
-    # drop means a genuine mismatch worth surfacing rather than loading silently
-    # with default-initialised weights (e.g. a head that won't actually load).
+    # The arch is inferred FROM this state_dict, so drops should be ~empty; a
+    # real drop is a mismatch to surface (those weights stay default-initialised).
     kept = {k: v for k, v in sd.items() if k in target and v.shape == target[k].shape}
     dropped = [k for k in sd if k not in kept]
     weighty = [k for k in dropped if k.endswith(".weight") or k.endswith(".bias")]
@@ -1031,8 +952,8 @@ def split_weights(path):
 def pick_state_dict(ckpt, which="model"):
     """Словарь весов из чекпоинта: живые (`model`) или тень EMA (`ema`).
 
-    Все замеры и релиз 6.0 делались на живых весах, хотя self-play с iter10
-    играет EMA. Явный выбор нужен, чтобы сравнивать их, а не путать."""
+    Замеры и релиз 6.0 делались на живых весах, хотя self-play с iter10
+    играет EMA; явный выбор позволяет их сравнивать."""
     if not isinstance(ckpt, dict) or ("model" not in ckpt and "ema" not in ckpt):
         if which == "ema":
             raise ValueError("в чекпоинте нет EMA — это голый state_dict")

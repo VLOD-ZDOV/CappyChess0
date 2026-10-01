@@ -5,10 +5,8 @@ two scalars `c_puct` / `batch_size` — never the training-time Rust MCTS. So in
 the GUI the heavyweight `UltraFastMCTS` (PyTorch) is replaced by `OnnxEngine`,
 which runs a self-contained `.onnx` graph through onnxruntime.
 
-Result: the distributed GUI carries no PyTorch dependency. With an NVIDIA GPU
-present the CUDA execution provider is used automatically; otherwise the engine
-falls back to CPU. See `export_onnx.py` for producing the `.onnx` file and the
-README packaging section for bundling.
+The GUI thus needs no PyTorch. CUDA provider is used when available, else CPU.
+See `export_onnx.py` for producing the `.onnx` file.
 """
 
 import hashlib
@@ -27,8 +25,7 @@ if hasattr(ort, "preload_dlls"):
     except Exception:
         pass
 
-# Mirrors the Rust engine constant (VIRTUAL_LOSS_V) — re-exported so gui.py can
-# import it from here instead of from the PyTorch-side mcts module.
+# Mirrors Rust VIRTUAL_LOSS_V; here so gui.py need not import PyTorch-side mcts.
 VIRTUAL_LOSS = 3
 
 POLICY_SIZE = 7000
@@ -56,7 +53,7 @@ class OnnxEngine:
         # Без него — ровно 1 ГБ, скорость та же
         # (experiments/perf/diag_gui_vram.py).
         so.enable_mem_pattern = False
-        # CUDA first, CPU as a graceful fallback when no NVIDIA GPU is present.
+        # CUDA first, CPU as fallback.
         # Арена CUDA-провайдера по умолчанию расширяется степенями двойки и
         # обратно память НЕ отдаёт: замерено 1.3 ГБ на батче 96, 11.6 ГБ на
         # 1024, и после большого батча она такой и остаётся до конца работы.
@@ -133,8 +130,8 @@ class OnnxEngine:
         if not self.nn_cache_enabled:
             return self._run(batch)
 
-        # Ключ — хеш входа, а не сами байты: вход весит 44 КБ, и с политикой
-        # (28 КБ) запись занимала ~72 КБ; 600 тыс. записей по умолчанию — 43 ГБ.
+        # Ключ — хеш входа, а не сами байты: вход весит 44 КБ, с политикой
+        # (28 КБ) запись ~72 КБ; на 600 тыс. записей вышло бы 43 ГБ.
         if hashes is not None and len(hashes) == n:
             keys = list(hashes)
         else:

@@ -1528,8 +1528,6 @@ class ArchiveDialog(QDialog):
             self._emit_row(rows[0].row())
 
 
-# ───────────────────────────── Promotion dialog ───────────────────────────
-
 # ───────────────────────────── Board widget ───────────────────────────────
 
 class BoardWidget(QWidget):

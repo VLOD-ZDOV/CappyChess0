@@ -23,12 +23,10 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-# PyTorch's intra-op pool defaults to half the core count and busy-waits
-# between GPU calls. The CPU side of this workload is tree descent in Rust plus
-# sparse-policy assembly, not matrix work, so those threads buy nothing: measured
-# throughput flat across every thread count tried, while CPU use goes
-# up several times over. Freeing the cores also stops a co-running eval or GUI from
-# costing throughput (measured -30% under contention).
+# The CPU side is Rust tree descent plus sparse-policy assembly, not matrix work:
+# throughput is flat across every torch thread count tried, while the default
+# pool busy-waits and burns cores. Fewer threads also keep a co-running eval or
+# GUI from costing throughput (measured -30% under contention).
 # See docs/experiments/cpu_threads.md. Override with OMP_NUM_THREADS.
 if "OMP_NUM_THREADS" not in os.environ:
     torch.set_num_threads(2)
@@ -37,13 +35,10 @@ from typing import List, Optional, Tuple
 
 
 class ModelEMA:
-    """Exponential Moving Average of model weights.
+    """Exponential moving average of model weights, used for self-play.
 
-    AlphaZero uses an EMA copy for self-play instead of the current weights.
-    Without this, fresh weights may overfit to the last batch,
-    self-play produces inconsistent data → unstable training.
-
-    decay=0.999 → weights updated by 0.1% per train step.
+    `decay` is per train step (shadow moves by 1-decay toward the live weights);
+    train() derives it from ema_window_iters unless ema_decay is set.
     """
     def __init__(self, model, decay=0.999):
         import torch
@@ -84,13 +79,10 @@ class ModelEMA:
 
 
 class LaggedOpponentPool:
-    """Stores model weight snapshots from past iterations as weaker opponents.
+    """Weight snapshots of past iterations, used as weaker opponents.
 
-    Creates a natural curriculum between Random and FSF-1:
-      iter 0-4  → Random only (pool is empty)
-      iter 5+   → lagged iter 0 (~=Random+ with some training)
-      iter 10+  → lagged iter 5 (~= noticeably weaker than current, but not Random)
-    Older snapshots are weighted higher — a weaker opponent is more useful.
+    A snapshot is taken every `interval` iterations; the pool keeps the newest
+    `max_snapshots`. Older snapshots are sampled more often.
     """
 
     def __init__(self, max_snapshots: int = 5):
@@ -129,9 +121,9 @@ def get_fsf_schedule(iteration: int, base_self_play: int):
     """Returns (self_games, fsf_games_this_iter, fsf_every) for the given iteration.
 
     Schedule:
-      iter 0-29:  1152 self + 2688 FSF (every 3 iterations ~269 games)
-      iter 30-49: 2304 self + 1152 FSF (every 5 iterations ~288 games)
-      iter 50+:   base_self_play + 0 FSF
+      iter 0-29:  1152 self games; 269 FSF games every 3rd iteration
+      iter 30-49: 2304 self games; 288 FSF games every 5th iteration
+      iter 50+:   base_self_play, no FSF
     """
     if iteration < 30:
         return 1152, (269 if iteration % 3 == 0 else 0), 3
@@ -256,27 +248,21 @@ def _load_book_openings(cfg, count: int):
 def generate_fsf_games(net, device, cfg, num_games: int, fsf_path: str,
                        fsf_nodes: int, mcts_sims: int = 100,
                        openings=None, nn_side_fixed=None, value_alpha=None):
-    """Generates num_games games against an external opponent.
+    """Plays num_games against an external opponent; only the NN's positions are saved.
 
-    fsf_nodes == 0 : random mover — first curriculum level.
-                     Opponent positions are NOT saved. Value = game result.
-    fsf_nodes >= 1 : Fairy-Stockfish. Opponent positions are NOT saved.
-                     Value = fsf_value_alpha * fsf_eval + (1-alpha) * game_result
-                     where fsf_eval = -tanh(score_cp/400) after each NN move.
-                     This gives a dense, position-specific value signal
-                     instead of a single delayed game result for the whole game.
+    fsf_nodes == 0 : random mover. Value = game result.
+    fsf_nodes >= 1 : Fairy-Stockfish. Value = alpha * fsf_eval + (1-alpha) * result,
+                     fsf_eval = -tanh(score_cp/400) taken from the opponent's
+                     reply to each NN move (a dense per-position signal).
 
-    Games run in batches with tree reuse. Fairy-Stockfish is a single serial
-    UCI process, so opponent plies are still queried game by game — but the NN
-    plies (the expensive half) now go to the GPU as one batch, and the search
-    tree survives from move to move instead of being rebuilt every ply.
-    All games in a batch share `nn_side` so the whole batch has the same side
-    to move each ply; the side alternates between batches.
+    Games run in batches with tree reuse; FSF is one serial UCI process, so its
+    plies are queried game by game, but the NN plies go to the GPU as one batch.
+    All games in a batch share `nn_side`; the side alternates between batches.
+    Returns (samples, nn_wins, nn_draws, nn_losses).
     """
-    # Вес, с которым оценка движка подмешивается в цель для value. Для партий
-    # от книжных стартов он ставится в ноль: замер 16.09 показал, что оценки
-    # движка в дебюте завышены примерно вдесятеро (+7.22 там, где реально около
-    # +240 Elo). Пустить их в метки — верный способ испортить value-голову.
+    # Вес оценки движка в цели для value. Для книжных стартов вызывающий ставит
+    # ноль: замер 16.09 — оценки движка в дебюте завышены примерно вдесятеро
+    # (+7.22 там, где реально около +240 Elo), в метках они портят value-голову.
     fsf_value_alpha = (value_alpha if value_alpha is not None
                        else getattr(cfg, 'fsf_value_alpha', 0.7))
     fsf_noise_prob  = getattr(cfg, 'fsf_noise_prob', 0.0)
@@ -300,8 +286,6 @@ def generate_fsf_games(net, device, cfg, num_games: int, fsf_path: str,
             print(f"  ❌ FSF: {e}")
             return [], 0, 0, 0
 
-    # Contempt is most useful here — vs an external opponent the NN benefits
-    # from biasing away from draws to convert positional advantage into wins.
     # >=2 batches so `nn_side = b % 2` still splits the colours ~50/50;
     # one giant batch would play every game as the same side.
     batch_sz = max(1, min(cfg.mcts_batch, (num_games + 1) // 2))
@@ -337,10 +321,9 @@ def generate_fsf_games(net, device, cfg, num_games: int, fsf_path: str,
                 start_ply = max(start_ply, len(uci_history[g]))
         tree = mcts.new_tree(engines)
 
-        # NN positions only: (board, sparse_pol, side, ply, root_q, root_d, [fsf_eval])
-        # fsf_eval is filled when the opponent replies (its eval of the position
-        # right after our move); score_cp > 0 means the mover (FSF) is winning,
-        # so the NN's view is -tanh(cp/400).
+        # NN positions only: [board, sparse_pol, side, ply, root_q, root_d, fsf_eval, move].
+        # fsf_eval is filled when the opponent replies; score_cp > 0 means the
+        # mover (FSF) is winning, so the NN's view is -tanh(cp/400).
         positions = [[] for _ in range(n)]
         # Счётчики стартуют с книжного полухода, иначе цель moves-left съедет
         # на длину дебюта: она считается как total_plies - ply.
@@ -487,12 +470,10 @@ def _sample_move_from_policy(eng, pol_lookup, legal, tau: float = 0.8):
 
 
 def _blend_value(cfg, z: float, root_q, root_d, result: float):
-    """KataGo/LC0 value target: (1-w)*z + w*root_Q, plus the WDL draw axis.
+    """Value target (1-w)*z + w*root_Q, plus the matching WDL draw target.
 
-    Returns (value, draw_target) where draw_target < 0 means "reconstruct the
-    WDL from the value" (legacy). Same formula generate_games uses — the
-    opponent generators used to emit pure-z targets, so half the curriculum
-    data missed the variance reduction entirely.
+    Returns (value, draw_target); draw_target < 0 means "reconstruct the WDL
+    from the value". Shared by the opponent generators and generate_games.
     """
     if cfg.value_q_weight <= 0.0 or root_q is None:
         return z, -1.0
@@ -516,19 +497,13 @@ def generate_lagged_games(net, lagged_sd: dict, cfg, device: "torch.device",
                            num_games: int, mcts_sims: int = 50):
     """Plays the current model against an old checkpoint (lagged_sd).
 
-    Current network (NN): with Dirichlet, full exploratory mode.
-    Lagged network (OPP): without Dirichlet, deterministic mode.
-    Only positions played by the CURRENT network are saved.
+    Current network: Dirichlet noise on; lagged network: none. Only positions
+    played by the CURRENT network are saved.
 
-    Games run in batches with tree reuse, exactly like `generate_games`: both
-    sides are networks, so there is nothing serial to wait on. The old
-    one-game-at-a-time / fresh-tree-every-ply loop measured ~4.7x slower per
-    game (37.8 vs 8.0 ms per half-move on 256ch×15+4tb at 100 sims) and threw
-    the whole sub-tree away on every move.
-
-    All games inside one batch share the same `nn_side` so the whole batch has
-    the same side to move on every ply and one GPU call serves all of them;
-    the side alternates between batches to keep colours balanced.
+    Batched with tree reuse (the old one-game-at-a-time loop with a fresh tree
+    every ply measured ~4.7x slower: 37.8 vs 8.0 ms per half-move on
+    256ch×15+4tb at 100 sims). All games in a batch share `nn_side`, so one GPU
+    call serves them all; the side alternates between batches.
 
     Returns: (samples, cur_wins, cur_draws, cur_losses)
     """
@@ -696,11 +671,9 @@ torch.backends.cudnn.benchmark = True
 torch.backends.cuda.matmul.allow_tf32 = True
 torch.backends.cudnn.allow_tf32 = True
 torch.backends.cudnn.deterministic = False
-# PyTorch 2.0+: sets FP32 matmul precision = TF32 for any FP32 GEMM
-# not covered by autocast (fallback paths, gradient ops).
+# TF32 for any FP32 GEMM not covered by autocast (fallback paths, gradient ops).
 torch.set_float32_matmul_precision('high')
-# Blackwell+: allows BF16 matmul to use BF16 accumulator (instead of FP32).
-# Inside autocast(bfloat16) gives ~10-15% speedup on attention/FFN. Safe with batch_norm/GroupNorm.
+# Permits reduced-precision reductions inside BF16 matmuls (PyTorch default).
 try:
     torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction = True
 except AttributeError:
@@ -713,26 +686,23 @@ class Config:
     # Model
     num_channels: int = 64
     num_res_blocks: int = 5
-    # LC0 BT3+ inspired: transformer blocks with RPB (Relative Position Bias) after ResNet tower.
-    # Provides global "positional understanding" — connects any two squares in 1 step.
-    # 2 blocks is usually sufficient. Set =0 to fall back to pure ResNet.
+    # LC0 BT3+ style: transformer blocks with RPB (relative position bias) after
+    # the ResNet tower, so any two squares connect in one step. 0 = pure ResNet.
     num_transformer_blocks: int = 2
     transformer_heads: int = 8
     enable_mlh: bool = True
     # Future move head (LC0 BT4-inspired): predicts our move 2 half-moves ahead.
-    # Auxiliary task — improves planning representations in trunk. Not used at inference.
+    # Auxiliary task for the trunk; not used at inference.
     enable_future: bool = True
 
-    # BT5-style trim. Defaults preserve the legacy architecture so existing
-    # checkpoints keep loading unchanged. Flip via CLI when starting a fresh
-    # run (or a distillation into a new architecture) to pick up the upgrade.
+    # BT5-style trim. Defaults keep the legacy architecture so existing
+    # checkpoints load unchanged; flip only for a fresh run or a distillation.
     qkv_bias: bool = True            # False → drop QKV bias (~5% faster inference)
     use_rmsnorm: bool = False        # True  → RMSNorm instead of LayerNorm
     piece_embed_dim: int = 0         # >0    → per-square Linear(16 → N) added to input
 
-    # Modern-transformer stack, borrowed from LLM practice. All default-off so
-    # existing checkpoints keep loading; they change the architecture, so they
-    # only make sense for a fresh run or a distillation into a new net.
+    # Modern-transformer stack from LLM practice. All default-off (they change
+    # the architecture: fresh run or distillation only).
     qk_norm: bool = False        # RMSNorm on Q and K before the dot product
     swiglu: bool = False         # gated FFN instead of Linear→Mish→Linear
     smolgen_dim: int = 0         # >0 → Smolgen с вектором такого размера
@@ -744,21 +714,18 @@ class Config:
     num_registers: int = 0       # extra learnable non-square tokens for the transformer
     value_residual: bool = False # ResFormer: mix layer-0 values into later layers
     hyper_streams: int = 0       # mHC: widen the residual into N streams (0 = plain residual)
-    # Optimizer: "adamw" or "muon". Muon orthogonalises the momentum of 2D
-    # weights (Newton-Schulz) and keeps AdamW for everything else — norms,
-    # biases, and any 1D/4D tensor.
+    # "adamw" or "muon" (Muon on 2D weights, AdamW on everything else).
     optimizer: str = "adamw"
-    # Muon's update is unit-scale by construction, so its LR lives on a different
-    # scale from AdamW's (~1e-2 vs ~1e-3) and is annealed on the same cosine.
+    # Muon's update is unit-scale, so its LR (~1e-2) is on a different scale
+    # from AdamW's (~1e-3); annealed on the same cosine.
     muon_lr: float = 2e-2
 
     # Self-play
     simulations: int = 100
 
-    # Playout Cap Randomization (AlphaZero, lc0):
-    # On fast_sim_fraction moves use fast_simulations instead of simulations.
-    # Only full searches (simulations, MORE) enter the training buffer
-    # when playout_cap_train_only_full=True — standard PCR.
+    # Playout Cap Randomization: a fast_sim_fraction share of moves is searched
+    # with fast_simulations instead of simulations. With
+    # playout_cap_train_only_full=True only full-search positions enter the buffer.
     fast_simulations: int = 80
     fast_sim_fraction: float = 0.75
     playout_cap_train_only_full: bool = True
@@ -768,9 +735,9 @@ class Config:
     random_plies_fraction: float = 0.5
     temperature_moves: int = 50       # more exploration early in the game
     temperature: float = 1.0          # tau for first temperature_moves moves (1.0 = proportional to visit counts)
-    temperature_late: float = 0.0     # tau after temperature_moves: 0.0 = hard argmax (better mating)
+    temperature_late: float = 0.0     # tau after a 20-ply linear ramp past temperature_moves; 0.0 = hard argmax
     games_per_iter: int = 128
-    max_game_length: int = 300  # ply (LC0=450 for chess, Capablanca ~1.5x longer but be careful)
+    max_game_length: int = 300  # ply
     # Партию, отыгравшую столько полуходов подряд, снять с пула и отложить в
     # очередь: она доигрывается позже, а слот тем временем занимает другая.
     # 0 = выключено. Замер 15.09: порог 150 даёт ~6% скорости сам по себе,
@@ -795,16 +762,15 @@ class Config:
     selfplay_groups: int = 1
     mcts_parallel_sims: int = 32  # leaves per MCTS step (more = fewer round-trips Python↔GPU)
     # torch.compile mode for inference net: None / 'default' / 'reduce-overhead' / 'max-autotune'.
-    # None = no compilation (fast start). 'reduce-overhead' = CUDA graphs, up to 50% speedup on Blackwell.
+    # None = no compilation (fast start). NOT 'reduce-overhead' on Blackwell: CUDA graphs crash there.
     compile_inference: Optional[str] = None
 
-    # KLD-early-exit (Lc0 style smart pruning).
-    # Per-visit KLD gain = max KL(prev || curr) / Δsims. If for all games gain < threshold
-    # AND visits >= kld_min_sims_frac * total → MCTS stops.
-    # Idea: if visit distribution stopped changing, more sims yield no new information.
-    # Measurements on 64-game batches: per-visit gain drops from ~1.4e-2 (step 7/13) to ~4-7e-3 (step 11/13).
-    # threshold=5e-3 — compromise: saves 15-20% sims on simple positions, leaves hard ones untouched.
-    # NOTE: with simulations<200 the feature rarely triggers (few snapshots between check_every).
+    # KLD early exit (Lc0 smart pruning): the search stops when the largest
+    # per-visit KL(prev || curr) / Δsims over all live games is < kld_threshold
+    # and visits >= kld_min_sims_frac * total.
+    # Measured on 64-game batches: per-visit gain falls from ~1.4e-2 (step 7/13)
+    # to ~4-7e-3 (step 11/13); 5e-3 saves 15-20% sims on simple positions and
+    # leaves hard ones untouched. Rarely triggers with simulations<200.
     # 0 = disable.
     kld_threshold: float = 5e-3
     kld_check_every: int = 2             # check KL every N parallel-steps (2*32=64 sims between snapshots)
@@ -818,53 +784,41 @@ class Config:
     train_steps: int = 200
     min_train_steps: int = 20
     value_loss_weight: float = 1.0
-    # Value target = (1-w)*game_outcome_z + w*MCTS_root_Q  (KataGo/LC0).
-    # 0.0 = legacy pure-z (high variance). ~0.5 = KataGo-style blend: the search's
-    # own evaluation of each position is a much lower-variance target than the
-    # single game result, improving value calibration and sample efficiency.
-    # Applied at self-play time in generate_games (the root-Q is already computed).
+    # Value target = (1-w)*game_outcome_z + w*MCTS_root_Q (KataGo/LC0), applied
+    # at self-play time. 0.0 = pure z (high variance).
     value_q_weight: float = 0.0
-    # Rebalance each training batch to ~33/33/33 W/D/L (sample_balanced). True =
-    # legacy behavior. False = sample on the NATURAL outcome distribution (KataGo/
-    # LC0 style) — avoids distorting the value-head prior and the (shared) policy
-    # sampling. Worth A/B-ing together with value_q_weight, since balancing
+    # True = rebalance each training batch to ~33/33/33 W/D/L (sample_balanced).
+    # False = natural outcome distribution (KataGo/LC0 style); balancing
     # partially undoes the calibration the Q-blend buys.
     value_balance: bool = True
-    # Policy target: "visits" (legacy AlphaZero visit-count distribution) or
-    # "gumbel" (Gumbel completed-Q improved policy, Danihelka 2022). Gumbel is a
-    # lower-variance, stronger target at low sim counts — only the stored TARGET
-    # changes; move selection stays on visit counts, so search/KLD/resign are
-    # untouched. Default "visits" = byte-identical legacy behavior.
+    # Policy target: "visits" (visit-count distribution) or "gumbel" (completed-Q
+    # improved policy, Danihelka 2022). Only the stored TARGET changes; move
+    # selection stays on visit counts.
     policy_target_mode: str = "visits"
-    # Adjudicate clearly-decided games early (material ≥8, ≥20 ply quiet, ≥15
-    # moves) → saves timeout-tail compute, cleaner value targets. Default False
-    # (legacy: games run to natural end / resign / timeout). Changes training data.
+    # Adjudicate clearly-decided games early (Rust adjudication_result: material
+    # balance ≥8, halfmove clock ≥20, ≥15 full moves). Changes training data.
     adjudicate: bool = False
-    # Q-gate for adjudication (lc0-style): only adjudicate if the network's own
-    # root value agrees with the material verdict and is confident — guards
-    # against false adjudication of fortresses / compensation where material
-    # leads but the position isn't won. Require root_Q (white-POV) · adj ≥ gate.
-    # 0 = material-only (no net confirmation). Free: root_Q is already computed.
+    # Q-gate for adjudication (lc0-style): adjudicate only if the network's root
+    # value (white POV) · verdict ≥ gate; guards against fortresses and
+    # compensation. 0 = material-only.
     adjudicate_q_gate: float = 0.5
-    # Per-slot repetition planes during search (align with training encoding).
-    # Default False = legacy slot-0-only. Changes search-time NN inputs.
+    # Per-slot repetition planes during search (matches the training encoding).
+    # False = slot-0-only. Changes search-time NN inputs.
     rep_search_perslot: bool = False
-    # LC0 MLH loss weight. Too large → MLH dominates over policy/value.
-    # 0.1 — standard value in LC0.
+    # LC0 MLH loss weight (0.1 is the lc0 value).
     mlh_loss_weight: float = 0.1
-    # Future move loss weight. Auxiliary — keep small so it doesn't dominate.
+    # Future move loss weight. Auxiliary — keep small.
     future_loss_weight: float = 0.15
 
-    # Distillation: N epochs of supervised training on loaded buffer BEFORE self-play.
-    # Buffer from a strong old network = teacher data (policy = MCTS visits). A new larger
-    # network quickly reaches ≈ teacher strength without expensive self-play. 0 = off.
+    # Distillation: N epochs of supervised training on the loaded buffer BEFORE
+    # self-play; a buffer from a strong old network is the teacher data. 0 = off.
     pretrain_epochs: int = 0
     pretrain_only: bool = False  # exit immediately after distillation (skip self-play loop)
 
-    # Buffer
     # Инференс self-play через TensorRT вместо torch.compile: 1.40x на замере
     # 14.09, лучший ход совпадает в 100% позиций. Движок пересобирается каждую
-    # итерацию под свежие веса (экспорт + сборка — десятки секунд).
+    # итерацию под свежие веса (экспорт + сборка — десятки секунд). В самоигре
+    # итог −18% (project_trt_selfplay), поэтому выключено.
     trt_inference: bool = False
     # Пессимизм поиска к непосещённым ходам. None = умолчание движка (0.33).
     # В ИГРЕ высокое значение доказано матчем (15.09: 1.0 против 0.33 — 60.2%,
@@ -876,29 +830,21 @@ class Config:
     buffer_max: int = 1_000_000
     buffer_min_to_train: int = 10_000
 
-    # Resignation: if V < resign_threshold for
-    # resign_consec consecutive moves after resign_min_move — game ends in loss.
-    # Eliminates 30-40% of timeouts: network won't play 80 moves with a bare king.
-    # On early iterations (< resign_warmup_iters) threshold is strict (-0.99),
-    # then transitions to resign_threshold (-0.95).
-    # This protects against a weak network's evaluation errors.
+    # Resignation: a side resigns after resign_consec consecutive own moves, from
+    # resign_min_move on, where P(L) > resign_wdl_threshold OR Q < resign_threshold
+    # (the Q test covers old checkpoints with D=0). Before resign_warmup_iters the
+    # stricter *_early values apply, protecting against a weak net's eval errors.
     resign_threshold: float = -0.95   # Q threshold (final) — fallback if no WDL
     resign_threshold_early: float = -0.99  # Q threshold on early iterations
     resign_warmup_iters: int = 30     # iterations before switching to resign_threshold
     resign_consec: int = 3            # consecutive moves below threshold
     resign_min_move: int = 20         # don't resign before this move
-    # WDL-based resign (LC0-style): P(L) > resign_wdl_threshold.
-    # Q-based threshold confuses "hard draw" with loss (q=-0.95 may be P(D)=0.95,
-    # P(L)=0.05 — that's not a loss!). WDL separates unambiguously.
-    # 0.85 = "probability of losing > 85%" → resign.
+    # WDL-based resign (LC0-style). Q alone confuses a hard draw with a loss
+    # (q=-0.95 may be P(D)=0.95, P(L)=0.05); P(L) = (1-Q-D)/2 does not.
     resign_wdl_threshold: float = 0.85
     resign_wdl_early: float = 0.95    # stricter on early iterations
     lr_restarts: bool = False
-    # Resign playthrough (LC0 tournament.cc:388): fraction of games where resign is DISABLED.
-    # Without this:
-    #   1) No threshold calibration — false-positives (winning/drawn position, resigned) go undetected
-    #   2) Network doesn't learn to defend in tough positions (resigns cut off data)
-    # 0.10 = 10% of games played to completion, rest with resign.
+    # Resign playthrough (LC0 tournament.cc:388).
     # Доля партий, играемых БЕЗ права сдаться. Нужна вдвойне: такие партии дают
     # эндшпили, которых сеть иначе не видит (матом кончается 8% партий, сдачей
     # 82%), и по ним же меряется доля ложных сдач. Цена — партии в них втрое
@@ -914,31 +860,29 @@ class Config:
     device: str = "cuda"
     checkpoint_dir: str = "checkpoints"
     # Stop after this many iterations (counting from start_iter). 0 = run forever.
-    # Needed for controlled experiments: two arms must do the SAME number of
-    # iterations, not the same wall-clock time.
+    # For A/B arms that must do the SAME number of iterations.
     max_iters: int = 0
     # latest.pth (~440 MB a write, most of a run's disk traffic) can live only
     # in a RAM directory such as /tmp. Disk then gets the numbered checkpoints
     # (save_every) plus a copy of latest.pth on SIGTERM/SIGINT and at the end
-    # of the run. Resume takes whichever is newest: a crashed process leaves
+    # of the run. Resume takes the highest iteration: a crashed process leaves
     # the RAM copy, a crashed machine loses at most save_every iterations.
     # None = write latest.pth to checkpoint_dir every iteration.
     latest_dir: Optional[str] = None
-    # Seed for torch/numpy. -1 = leave both alone (previous behaviour). Set it
-    # for ablations: otherwise arms differ by weight init and self-play RNG on
-    # top of the thing you are actually measuring.
+    # Seed for torch/numpy. -1 = leave both alone. Set it for ablations, so
+    # arms do not also differ by weight init and self-play RNG.
     seed: int = -1
     save_every: int = 5
     log_every: int = 50
 
-    # When changing --lr on restart, pass --reset-scheduler so
-    # scheduler starts a new cycle rather than continuing mid-cycle
+    # When changing --lr on restart, pass --reset-scheduler so the scheduler
+    # starts a new cycle rather than continuing mid-cycle
     reset_scheduler: bool = False
 
     # policy_loss below this threshold = collapse — checkpoint not saved
     collapse_threshold: float = 0.01
 
-    # EMA of model weights (AlphaZero self-play stabilization)
+    # EMA of model weights for self-play
     use_ema: bool = True
     # Распад EMA задаётся НА ШАГ обучения, а осмысленная величина — окно в
     # ИТЕРАЦИЯХ. Фиксированный 0.9999 давал окно ~10 итераций только при
@@ -948,26 +892,23 @@ class Config:
     # 0 = вывести из ema_window_iters и числа шагов; >0 = задать явно.
     ema_decay: float = 0.0
     ema_window_iters: float = 10.0
-    # EMA not applied to self-play before this iteration: early EMA weights = average of
-    # random weights → worse than live NN. Always updated, only used from ema_start_iter.
+    # EMA is not used for self-play before this iteration (early EMA = average
+    # of near-random weights). It is updated throughout.
     ema_start_iter: int = 10
     force_save: bool = False  # if True — save checkpoint even at low loss
 
     # Fairy-Stockfish opponent. Empty path = pure self-play (FSF branches off).
-    # These live in Config (not on the argparse namespace) so train(cfg) is
-    # callable as a library, not only from __main__.
     fsf_path: Optional[str] = None
     fsf_nodes: int = 500              # node limit for FSF in the non-curriculum schedule
     fsf_mcts_sims: int = 100          # MCTS sims for our net when playing FSF
     reset_ema: bool = False           # re-seed EMA from the live net on checkpoint load
 
-    # FSF eval as value target: mix FSF position evaluation with game result.
-    # fsf_eval = -tanh(score_cp/400) — position evaluation after NN move from NN's perspective.
-    # 0.7 = 70% FSF eval (dense signal) + 30% game result (long-term).
+    # Share of fsf_eval = -tanh(score_cp/400) (NN's POV, after the NN move) in
+    # the value target; the rest is the game result.
     fsf_value_alpha: float = 0.7
 
-    # Curriculum training: FSF as adaptive teacher
-    # --curriculum --fsf-path ./binary --fsf-nodes-start 1 --fsf-nodes-max 10000
+    # Curriculum training: FSF as adaptive teacher (--curriculum --fsf-path ...).
+    # Level 0 = random mover; promote x2 above the promote threshold, halve below demote.
     curriculum_mode: bool = False
     fsf_nodes_current: int = 1        # current FSF level (auto-adapts)
     curriculum_nodes_min: int = 0  # 0 = Random mover (lower bound)
@@ -977,33 +918,28 @@ class Config:
     curriculum_demote_threshold: float = 0.35   # avg winrate below → decrease nodes
     curriculum_window: int = 3        # iterations for winrate averaging
 
-    # Lagged opponent: play against checkpoint from N iterations ago
-    # Fills the gap between Random and FSF-1, no external engine required.
-    # lag_opponent_interval=5 → save a weight snapshot every 5 iterations.
-    # lag_opponent_ratio=0.3 → 30% of self-play games vs lagged, 70% vs current.
+    # Lagged opponent: play against an older snapshot, no external engine needed.
+    # E.g. interval=5 saves a snapshot every 5 iterations; ratio=0.3 plays 30%
+    # of the self-play games against a lagged snapshot.
     lag_opponent_interval: int = 0    # 0 = disabled
     lag_opponent_ratio: float = 0.0   # fraction of self-play vs lagged model
     lag_opponent_pool_size: int = 5   # how many snapshots to keep
     lag_opponent_sims: int = 50       # MCTS sims for lagged model
 
-    # Softened FSF: FSF occasionally makes random moves → intermediate difficulty
-    # 0.0 = deterministic FSF, 0.4 = 40% random moves
+    # Softened FSF: probability of a random move instead of the engine's (0 = off)
     fsf_noise_prob: float = 0.0
 
     # On timeout (game reached max_game_length): True = draw, False = material evaluation
     timeout_as_draw: bool = False
 
-    # Contempt: PUCT Q-bias on the network's draw probability.
-    # 0.0 = standard play. +N → MCTS avoids draws (useful vs weaker opponents
-    # like FSF), -N → accepts draws. In pure self-play both sides apply it
-    # symmetrically — keep at 0.0 to avoid skewing value targets.
+    # Contempt: PUCT Q-bias on the network's draw probability. +N → avoid draws,
+    # -N → accept them. Both sides apply it in self-play, so keep 0.0 there.
     contempt: float = 0.0
 
 
-# Tuple: (board_f16, sparse_policy, value, mlh_norm)
-# mlh_norm = remaining_plies / MLH_PLY_NORM ∈ [0, 1], 0.0 for old samples without MLH
 # (board, (pol_idx, pol_val), value, mlh_norm, future_idx, draw_target)
-# draw_target = -1.0 → WDL reconstructed from value (legacy); ≥0 → full-WDL blend.
+# mlh_norm = remaining_plies / MLH_PLY_NORM ∈ [0, 1]; 0.0 for old samples without MLH.
+# draw_target = -1.0 → WDL reconstructed from value; ≥0 → full-WDL blend.
 CompactSample = Tuple[np.ndarray, Tuple[np.ndarray, np.ndarray], float, float, int, float]
 Sample = CompactSample
 MLH_PLY_NORM = 200.0   # must match CapablancaNet.MLH_PLY_NORM
@@ -1063,8 +999,7 @@ def gumbel_improved_policy(idxs: np.ndarray, priors: np.ndarray,
       π'(a) = softmax( log P(a) + σ(a) )
 
     The min-max normalize + value_scale=0.1 are essential: without them σ scales
-    with the raw Q magnitude and saturates the target to one-hot. A lower-variance,
-    stronger target than raw visit counts, especially at low sim counts. All inputs
+    with the raw Q magnitude and saturates the target to one-hot. All inputs
     are side-to-move POV (Q = -child.q() from Rust, root_v from get_values).
     Falls back to the prior when there is no search signal. Returns (idxs, probs).
     """
@@ -1108,12 +1043,10 @@ def gumbel_improved_policy(idxs: np.ndarray, priors: np.ndarray,
 def _newton_schulz_orthogonalize(G: torch.Tensor, steps: int = 5) -> torch.Tensor:
     """Approximate the orthogonal factor of G (Muon, Jordan et al. 2024).
 
-    Runs a quintic Newton-Schulz iteration on the normalised matrix. The
-    coefficients are the ones tuned in the reference implementation: they do not
-    converge to an exact orthogonalisation, they push the singular values into a
-    band around 1 fast, which is all the update needs. Runs in bfloat16 — the
-    iteration is numerically forgiving and this is per-step overhead on every 2D
-    weight, so precision here is not worth the bandwidth.
+    Quintic Newton-Schulz on the normalised matrix. The reference coefficients
+    do not converge to an exact orthogonalisation; they push the singular values
+    into a band around 1, which is all the update needs. Runs in bfloat16 to
+    keep the per-step overhead low.
     """
     a, b, c = 3.4445, -4.7750, 2.0315
     X = G.bfloat16()
@@ -1133,14 +1066,12 @@ def _newton_schulz_orthogonalize(G: torch.Tensor, steps: int = 5) -> torch.Tenso
 class Muon(torch.optim.Optimizer):
     """Momentum-orthogonalised SGD for 2D weight matrices.
 
-    Standard momentum takes a step along a matrix whose singular values can be
-    wildly uneven, so a few directions dominate the update. Muon replaces the
-    momentum buffer with its orthogonal factor before stepping, which equalises
-    them. It only applies to genuinely matrix-shaped parameters — norms, biases
-    and anything 1D or 4D belong in AdamW, and `build_param_groups` splits them.
+    The momentum is replaced by its orthogonal factor before stepping, which
+    equalises its singular values. Only for matrix-shaped parameters; norms,
+    biases and 1D/4D tensors belong in AdamW (`build_optimizer` splits them).
 
-    lr is not comparable to AdamW's: the update is unit-scale by construction,
-    so this wants something in the 1e-2 range where AdamW wants 1e-3.
+    lr is not comparable to AdamW's: the update is unit-scale, so use ~1e-2
+    where AdamW uses ~1e-3.
     """
 
     def __init__(self, params, lr=0.02, momentum=0.95, nesterov=True,
@@ -1177,10 +1108,9 @@ class Muon(torch.optim.Optimizer):
 class _MultiOptimizer:
     """Two optimizers behind one optimizer-shaped surface.
 
-    `param_groups` is the concatenation, which is what makes the LR scheduler
-    work unchanged: CosineAnnealingWarmRestarts records each group's own
-    `base_lr` and scales it, so Muon's much larger LR is annealed on the same
-    cosine without being overwritten by AdamW's value.
+    `param_groups` is the concatenation, so the LR scheduler works unchanged:
+    it records each group's own `base_lr`, so Muon's larger LR is annealed on
+    the same cosine without being overwritten by AdamW's.
     """
 
     def __init__(self, *opts):
@@ -1218,9 +1148,8 @@ def build_optimizer(net, cfg, device):
     for name, p in net.named_parameters():
         if not p.requires_grad:
             continue
-        # 2D and matrix-shaped: Linear weights, the RPB table, piece embeddings.
-        # Conv kernels are 4D and stay with AdamW — orthogonalising a reshaped
-        # conv is not what the method is about.
+        # 2D matrices (Linear weights, piece embeddings) go to Muon; conv kernels
+        # are 4D and stay with AdamW.
         (matrices if p.ndim == 2 and min(p.shape) > 1 else others).append(p)
     adamw = torch.optim.AdamW(others, lr=cfg.learning_rate,
                               weight_decay=cfg.weight_decay, fused=fused)
@@ -1296,7 +1225,7 @@ class ReplayBuffer:
         self._board_shape = (self.BOARD_LEN,)
         self._n = 0
         self._trimmed = False
-        # Parallel float32 array for fast stratification by value.
+        # float32 copy of value for fast W/D/L stratification.
         self._val_arr = np.zeros(max_size, dtype=np.float32)
         # Сколько раз строку брали в батч. Считается с начала процесса: строки,
         # загруженные с диска, стартуют с нуля, и до оборота буфера число занижено.
@@ -1537,9 +1466,9 @@ class ReplayBuffer:
         """Sample with win/draw/loss balancing (approximately 33/33/33).
 
         If one class is missing — balances over available classes.
-        Overfit protection: if a bin is small (rare class), cap duplicates —
-        each element at most ~3 times per batch. Otherwise 10 wins out of 50K positions
-        would get replicated thousands of times per epoch.
+        Bins by value: win > 0.15, loss < -0.15, draw between. If a bin is small
+        its duplicates are capped (each element at most ~3 times per batch); with
+        fewer than 2 classes or a bin under 50 rows it falls back to plain sampling.
         Draws from np.random in exactly the order the list-based version did.
         """
         n = self._n
@@ -1554,7 +1483,7 @@ class ReplayBuffer:
         if len(bins) < 2:
             return self.sample_indices(batch_size)
 
-        # If the smallest bin is too small — balancing is useless, fall back to plain sample
+        # Smallest bin too small: balancing is useless
         min_bin = min(len(b) for b in bins)
         if min_bin < 50:
             return self.sample_indices(batch_size)
@@ -1562,11 +1491,10 @@ class ReplayBuffer:
         per_bin = batch_size // len(bins)
         result = []
         for b in bins:
-            # Cap: no more than len(b)*3 duplicates from one bin
             take = min(per_bin, len(b) * 3)
             local_idx = np.random.randint(0, len(b), take)
             result.extend(int(b[i]) for i in local_idx)
-        # Top up from the large bin (usually draw) if small bins were capped
+        # Top up from the largest bin (usually draw) after capping
         big_bin = max(bins, key=len)
         while len(result) < batch_size:
             result.append(int(big_bin[np.random.randint(len(big_bin))]))
@@ -1641,11 +1569,11 @@ class ReplayBuffer:
 
 def policy_diversity_stats(samples: List[Sample], n: int = 200) -> dict:
     """
-    Computes diversity metrics over a random sample.
+    Diversity metrics over a random sample.
     entropy_mean  — mean policy entropy (normal ~1.5-4.0, collapse < 0.3)
     top1_mean     — mean probability of best move (collapse > 0.95)
     nonzero_mean  — mean number of non-zero moves
-    value_std     — standard deviation of value (collapse < 0.05)
+    value_std / value_mean — std (collapse < 0.05) and mean of value
     """
     if not samples:
         return {}
@@ -1702,21 +1630,19 @@ _LAST_RESIGN_VERDICTS = 0
 def generate_games(net: nn.Module, cfg: Config, device: torch.device, iteration: int = 0) -> List[Sample]:
     """Самоигра пулом слотов.
 
-    Партии идут синхронно: пока в пачке жива хоть одна, сеть зовут на каждом её
-    полуходе. К концу пачки живых остаётся две-три из 32, и вызов на 16 листьев
+    К концу пачки живых партий остаётся две-три из 32, и вызов на 16 листьев
     стоит вдвое дороже за лист, чем полный (замер 15.09: 290 против 143 мкс) —
-    карта упирается в запуск ядер, а не в счёт. Поэтому слот не простаивает:
-    как только партия кончилась, в него садится следующая.
+    карта упирается в запуск ядер, а не в счёт. Поэтому, как только партия
+    кончилась, в её слот садится следующая.
 
-    Долив НОВОЙ партией был бы ловушкой, будь счётчик ходов общим на пачку:
-    температура падает до argmax после `--temperature-moves`, и новая партия в
-    старом слоте пошла бы без разнообразия с первого хода. Счётчик здесь свой у
-    каждой партии (`ply`), поэтому долив безопасен.
+    Долив безопасен для температуры, потому что счётчик ходов свой у каждой
+    партии (`ply`), а не общий на пачку: иначе новая партия сразу шла бы в
+    режиме `--temperature-late`, без разнообразия.
 
     `--park-after-plies N` (0 = выключено) снимает с пачки партию, отыгравшую N
-    полуходов подряд, и откладывает её в общую очередь. Данные от этого не
-    меняются: партия доигрывается тем же поиском, просто позже и в полной пачке.
-    Плата — её позиции попадут в буфер на итерацию-другую позже.
+    полуходов подряд, а `--park-tail` — остаток пула в конце итерации; обе
+    уходят в общую очередь `_PARKED_GAMES` и доигрываются позже в полной пачке
+    тем же поиском. Плата — их позиции попадут в буфер на итерацию-другую позже.
     """
     kld_thr = cfg.kld_threshold if cfg.kld_enabled else 0.0
     mcts = UltraFastMCTS(net, device, cfg.c_puct, batch_size=cfg.mcts_batch,
@@ -1730,10 +1656,8 @@ def generate_games(net: nn.Module, cfg: Config, device: torch.device, iteration:
                          rust_fpu=cfg.fpu, policy_temp=cfg.policy_temp)
     all_samples: List[Sample] = []
 
-    # Архив: полный поток фактов самоигры, отдельно от буфера обучения. Буфер —
-    # кольцо, он забывает старое и хранит только позиции полного поиска; архив
-    # хранит всё и навсегда, включая быстрые позиции и свойства партий, чтобы
-    # из него потом можно было выбрать любой срез.
+    # Архив — отдельно от буфера обучения: буфер кольцевой и держит только позиции
+    # полного поиска, архив хранит всё навсегда (и быстрые позиции, и свойства партий).
     arch = None
     if getattr(cfg, "archive_dir", ""):
         arch = archive_mod.ArchiveWriter(
@@ -1742,7 +1666,6 @@ def generate_games(net: nn.Module, cfg: Config, device: torch.device, iteration:
 
     # Группы: у каждой своё дерево и своя пачка на карту. Пока карта считает
     # пачку одной группы, процессор собирает листья и делает ходы в другой.
-    # Каждая группа — прежний пул из mcts_batch партий, поиск в партии тот же.
     n_groups = max(1, int(getattr(cfg, "selfplay_groups", 1)))
     slots = max(1, min(cfg.mcts_batch * n_groups, cfg.games_per_iter))
     n_groups = min(n_groups, slots)
@@ -1760,9 +1683,8 @@ def generate_games(net: nn.Module, cfg: Config, device: torch.device, iteration:
     resigned = [False] * slots
     adjudicated: List[Optional[float]] = [None] * slots
     enable_resign = [True] * slots
-    # Доигрываемая партия: (полуход, сторона), на котором сдача СРАБОТАЛА БЫ.
-    # None — порог ещё не набрался. Нужен, чтобы сверить приговор с настоящим
-    # исходом: без этого доля ложных сдач неизмерима.
+    # Партия без права сдаться: (счётчик полуходов, сторона) первого срабатывания
+    # порога, None — ещё не было. Нужно, чтобы мерить долю ложных сдач.
     would_resign: List[Optional[tuple]] = [None] * slots
     ply = [0] * slots        # полуходов в ЭТОЙ партии, с её первого хода
     stint = [0] * slots      # полуходов с момента, как партия села в этот слот
@@ -1770,9 +1692,8 @@ def generate_games(net: nn.Module, cfg: Config, device: torch.device, iteration:
     opening_line: List[Optional[list]] = [None] * slots
     rand_until = [0] * slots   # до какого полухода партия ходит случайно
 
-    # Книга стартов: полный перебор первых N полуходов. Партия k играет k-ю
-    # линию, так что при games_per_iter = len(openings) дерево покрывается
-    # ровно один раз за итерацию, без повторов и без случайности.
+    # Книга стартов: полный перебор первых N полуходов (--opening-plies).
+    # Новая партия k играет k-ю линию по кругу.
     openings: list = []
     if cfg.opening_plies > 0:
         lvl = [[]]
@@ -1803,10 +1724,9 @@ def generate_games(net: nn.Module, cfg: Config, device: torch.device, iteration:
     def _take(i: int) -> bool:
         """Посадить в слот i отложенную партию, иначе новую. False = нечем.
 
-        Бюджет итерации — это НОВЫЕ партии: `games_per_iter` штук, как и раньше.
-        Подхваченная из очереди партия бюджет не тратит, она уже начата в одной
-        из прошлых итераций. Когда новых партий не осталось, пул больше никого
-        не сажает и спокойно доигрывает то, что в нём есть.
+        Бюджет итерации — НОВЫЕ партии (`games_per_iter`); подхваченная из
+        очереди бюджет не тратит. Когда новые кончились, никого больше не
+        сажаем (очередь тоже ждёт следующей итерации).
         """
         nonlocal placed, started, resumed_n
         if started >= cfg.games_per_iter:
@@ -1827,8 +1747,7 @@ def generate_games(net: nn.Module, cfg: Config, device: torch.device, iteration:
             engines[i] = CapablancaEngine()
             histories[i] = []
             resign_counts[i] = [0, 0]
-            # LC0 resign playthrough: доля партий играется БЕЗ права сдаться,
-            # чтобы калибровать порог и собирать данные о тяжёлых позициях.
+            # LC0 resign playthrough: доля партий без права сдаться — для калибровки порога.
             enable_resign[i] = np.random.random() >= cfg.resign_playthrough
             would_resign[i] = None
             ply[i] = 0
@@ -1884,9 +1803,7 @@ def generate_games(net: nn.Module, cfg: Config, device: torch.device, iteration:
             elif result == -1.0: mate_b += 1
             else:
                 draws += 1
-                # Раньше все ничьи по правилам печатались словом «пат», хотя пат
-                # и правило 50 ходов означают разное: первое — упущенный выигрыш,
-                # второе — неумение реализовать.
+                # Пат (упущенный выигрыш) и 50 ходов (неумение реализовать) — разные диагнозы.
                 draw_kind[eng.draw_reason()] = draw_kind.get(eng.draw_reason(), 0) + 1
         else:
             result = 0.0 if cfg.timeout_as_draw else eng.material_result()
@@ -1896,11 +1813,9 @@ def generate_games(net: nn.Module, cfg: Config, device: torch.device, iteration:
 
         total_plies = len(histories[i])
 
-        # Сдача — это ДОСРОЧНЫЙ приговор, и до сих пор его никто не проверял.
-        # В доигранной партии известен настоящий исход, поэтому приговор можно
-        # сверить: сторона, которая "сдалась бы", обязана была проиграть. Ничья
-        # или её победа означают, что порог сработал впустую, а в обычных
-        # партиях такая же позиция получила бы НЕВЕРНУЮ метку value.
+        # В партии без права сдаться сверяем приговор с настоящим исходом: сторона,
+        # которая "сдалась бы", обязана была проиграть. Ничья или её победа — ложная
+        # сдача (в обычной партии позиция получила бы неверную метку value).
         if not enable_resign[i]:
             pt_done += 1
             if would_resign[i] is not None:
@@ -1923,8 +1838,6 @@ def generate_games(net: nn.Module, cfg: Config, device: torch.device, iteration:
                 if abs(result) > 0.5:
                     term = archive_mod.TERM_MATE
                 else:
-                    # Какое именно правило сработало. Пат, 50 ходов и недостаток
-                    # материала — разные диагнозы, а печатались одним словом.
                     term = archive_mod.DRAW_REASON_TO_TERM.get(
                         eng.draw_reason(), archive_mod.TERM_DRAW_RULE)
             else:
@@ -1957,10 +1870,9 @@ def generate_games(net: nn.Module, cfg: Config, device: torch.device, iteration:
                 continue
             v = result if side == 0 else -result
             draw_target = -1.0   # sentinel → WDL восстанавливается из v (legacy)
-            # Цель value — смесь исхода z и корневой оценки поиска (KataGo/LC0).
-            # Чистый z шумен: одна поздняя ошибка переворачивает метку у всех
-            # предыдущих позиций. Поиск уже оценил ЭТУ позицию (entry[3]=root_Q,
-            # entry[6]=root_D, POV ходящего, тот же знак, что у z).
+            # Цель value — смесь исхода z и корневой оценки поиска (KataGo/LC0):
+            # чистый z шумен, одна поздняя ошибка переворачивает метки всех
+            # предыдущих позиций. entry[3]=root_Q, entry[6]=root_D, POV ходящего.
             if cfg.value_q_weight > 0.0:
                 root_q = entry[3]
                 root_d = entry[6] if len(entry) > 6 else None
@@ -1970,12 +1882,10 @@ def generate_games(net: nn.Module, cfg: Config, device: torch.device, iteration:
                     if root_d is not None:
                         z_is_draw = 1.0 if abs(result) < 1e-6 else 0.0
                         draw_target = (1.0 - w) * z_is_draw + w * float(root_d)
-            # MLH: сколько полуходов ОСТАЛОСЬ до конца партии, как их считает
-            # поиск — терминал 0, позиция перед матующим ходом 1.
+            # MLH: полуходов осталось до конца записанной партии (последняя позиция = 1).
             remaining = max(0, total_plies - k)
             mlh_norm = min(1.0, remaining / MLH_PLY_NORM)
-            # Цель future-головы: ход через два полухода (наш следующий, та же
-            # сторона и та же ориентация канонического индекса).
+            # Цель future-головы: наш следующий ход (через два полухода), -1 если его нет.
             future_idx = histories[i][k + 2][5] if k + 2 < total_plies else -1
             all_samples.append(
                 pack_sample_sparse(board_np, pol_sparse, float(v),
@@ -1997,14 +1907,10 @@ def generate_games(net: nn.Module, cfg: Config, device: torch.device, iteration:
             extra += " | ничьи: " + ", ".join(
                 f"{names.get(k, '?')} {v}" for k, v in sorted(draw_kind.items()))
         if park_after or park_tail:
-            # отложено — партий снято с пула НЕДОИГРАННЫМИ за эту итерацию;
-            # подхвачено — сколько таких партий (из прошлых итераций) сели в
-            # слоты и доигрываются сейчас; в очереди — сколько ждёт прямо сейчас.
-            extra = (f" | отложено {parked_n}, подхвачено {resumed_n}, "
+            extra += (f" | отложено {parked_n}, подхвачено {resumed_n}, "
                      f"ждут {len(_PARKED_GAMES)}")
-        # «timeout» читалось как победа по часам, которых в самоигре нет. На деле
-        # это упор в max_game_length: партию обрывают на 300-м полуходе и исход
-        # присуждают подсчётом материала. Называем вещи своими именами.
+        # «лимит» = упор в max_game_length: исход присуждается по материалу
+        # (или ничья при --timeout-as-draw).
         print(f"  Партий {done}/{cfg.games_per_iter}: {pos_count} позиций | "
               f"W={total_w} (мат {mate_w}, сдача {resign_w}, лимит {timeout_w}) · "
               f"B={total_b} (мат {mate_b}, сдача {resign_b}, лимит {timeout_b}) · "
@@ -2014,13 +1920,11 @@ def generate_games(net: nn.Module, cfg: Config, device: torch.device, iteration:
         _take(i)
     if not any(live):
         return all_samples
-    # Переиспользование дерева: после сыгранного хода make_move(slot, move)
-    # сдвигает корень в выбранного ребёнка и сохраняет поддерево — 2-3x
-    # качества поиска за ту же цену. Освободившийся слот получает новое дерево
-    # через reset_game, деревья соседей не страдают. Номер партии в дереве
-    # группы — локальный: слот минус начало группы.
-    # Зерно поиска. В обучении его нет — самоигра должна быть разной каждую
-    # итерацию. Тест и A/B передают число и получают повторимый прогон.
+    # Дерево переиспользуется: tree.make_move сдвигает корень в выбранного ребёнка
+    # и сохраняет поддерево (2-3x качества поиска за ту же цену); освободившийся
+    # слот получает новое дерево через reset_game. Номер партии в дереве группы
+    # локальный: слот минус начало группы.
+    # Зерно поиска задают только тесты и A/B; без него самоигра каждый раз разная.
     _seed = getattr(cfg, "search_seed", None)
     trees = [mcts.new_tree(engines[bounds[g]:bounds[g + 1]],
                            seed=None if _seed is None else _seed + g)
@@ -2065,9 +1969,8 @@ def generate_games(net: nn.Module, cfg: Config, device: torch.device, iteration:
             keep_position = (
                 (not cfg.playout_cap_train_only_full) or use_full_search
             )
-            # Архиву нужны и быстрые позиции тоже: обучению они не годятся
-            # (политика искалась 100 симуляциями), но как факт партии они
-            # полноценны. Кодирование доски стоит 22 мкс — около 0.1% итерации.
+            # Архиву нужны и быстрые позиции (обучению они не годятся, но как
+            # факт партии полноценны). Кодирование доски: 22 мкс, ~0.1% итерации.
             if keep_position or arch is not None:
                 board_np = np.asarray(eng.get_board_tensor(), dtype=np.float32)
                 if gumbel and game_idx - lo < len(child_stats):
@@ -2086,16 +1989,15 @@ def generate_games(net: nn.Module, cfg: Config, device: torch.device, iteration:
             else:
                 board_np = None
                 pol_sparse = None
-            # idx 5 (move_idx) — индекс выбранного хода, дописывается ниже после
-            # выбора. idx 6 (root_d_raw) — вероятность ничьей от поиска, для
-            # полного WDL в Q-смешивании. Список, а не кортеж — idx 5 меняется.
-            # idx 7 — тот же ход в координатах доски, дописывается рядом с idx 5.
+            # [3]=root_Q, [4]=полный ли поиск, [5]=канонический индекс выбранного
+            # хода и [7]=тот же ход в координатах доски (оба проставляются ниже
+            # после выбора, потому список), [6]=root_D для полного WDL.
             histories[game_idx].append(
                 [board_np, pol_sparse, side, root_v_raw, use_full_search, -1,
                  root_d_raw, -1])
 
-            # Температура по счётчику ЭТОЙ партии, а не пула: в слоте может
-            # сидеть партия, начатая позже остальных.
+            # Температура по счётчику ЭТОЙ партии, а не пула. После
+            # temperature_moves линейно за 20 полуходов спадает к temperature_late.
             gply = ply[game_idx]
             if gply < cfg.temperature_moves:
                 tau = cfg.temperature
@@ -2126,10 +2028,9 @@ def generate_games(net: nn.Module, cfg: Config, device: torch.device, iteration:
                 move = int(np.random.choice(legal, p=probs))
 
             # Доказанный мат бьёт счётчик визитов (правило lc0
-            # GetBestChildrenNoTemperature): ему хватает трёх посещений, чтобы
-            # быть доказанным, и по одним визитам он проигрывал ходу, который
-            # крутили двести раз. Замер: 9 потерянных выигрышей из 12.
-            # Цель обучения не трогаем — подменяется только сыгранный ход.
+            # GetBestChildrenNoTemperature): ему хватает трёх посещений, и по
+            # визитам он проигрывал ходу, который крутили двести раз. Замер:
+            # 9 потерянных выигрышей из 12. Подменяется только сыгранный ход.
             _pm = int(proven_moves[game_idx - lo]) if game_idx - lo < len(proven_moves) else -1
             if _pm >= 0:
                 for _cand in legal:
@@ -2137,16 +2038,13 @@ def generate_games(net: nn.Module, cfg: Config, device: torch.device, iteration:
                         move = int(_cand)
                         break
 
-            # Книга стартов подменяет СЫГРАННЫЙ ход, но не цель обучения:
-            # позиция и распределение визитов уже записаны выше, и они честные.
+            # Книга и случайные полуходы подменяют только сыгранный ход, не цель обучения.
             ol = opening_line[game_idx]
             if ol is not None and gply < len(ol):
                 move = int(ol[gply])
             elif gply < rand_until[game_idx]:
                 move = int(np.random.choice(legal))
 
-            # Канонический индекс выбранного хода — цель future-головы для
-            # соседних позиций.
             _mpidx = eng.move_int_to_policy_idx(move)
             histories[game_idx][-1][5] = _mpidx if _mpidx is not None else -1
             histories[game_idx][-1][7] = int(move)
@@ -2161,10 +2059,8 @@ def generate_games(net: nn.Module, cfg: Config, device: torch.device, iteration:
                 freed.append(game_idx)
                 continue
 
-            # Сдача по WDL (как у LC0), с долей партий без права сдаться.
-            # P(L) = (1 - Q - D) / 2 — точная вероятность проигрыша.
-            # Порог считается и в доигрываемых партиях тоже: там он ничего не
-            # прекращает, но запоминает, где сдача случилась БЫ.
+            # Сдача по WDL (как у LC0): P(L) = (1 - Q - D) / 2. В партиях без права
+            # сдаться порог тоже считается, но лишь запоминает, где сдача была бы.
             if ply[game_idx] >= cfg.resign_min_move:
                 q = float(values_np[game_idx - lo]) if game_idx - lo < len(values_np) else 0.0
                 d = float(draws_np[game_idx - lo])  if game_idx - lo < len(draws_np)  else 0.0
@@ -2186,25 +2082,23 @@ def generate_games(net: nn.Module, cfg: Config, device: torch.device, iteration:
                 if resign_counts[game_idx][side] >= cfg.resign_consec:
                     if enable_resign[game_idx]:
                         resigned[game_idx] = True
-                        # Rust не видит сдачу — без этого мёртвая партия
-                        # продолжает выедать листья из каждой пачки на карту.
+                        # Rust не видит сдачу: без этого мёртвая партия
+                        # продолжает занимать листья в пачках.
                         tree.set_game_finished(game_idx - lo)
                         freed.append(game_idx)
                         continue
                     if would_resign[game_idx] is None:
-                        # Доигрываемая партия: приговор записан, партия идёт
-                        # дальше. Запоминаем ПЕРВОЕ срабатывание — сверять надо
-                        # ровно тот момент, в который сдача и произошла бы.
+                        # Запоминаем ПЕРВОЕ срабатывание: сверять надо тот момент,
+                        # когда сдача произошла бы.
                         would_resign[game_idx] = (ply[game_idx], side)
 
-            # Судья: решающий материальный перевес (≥8 пешек, ≥10 ходов без
-            # взятий, ≥15 полных ходов) — закончить, не дожидаясь мата.
+            # Судья (за --adjudicate): перевес ≥8 (пешка=1), ≥20 полуходов
+            # (halfmove_clock) без взятий и ходов пешкой, ≥15 полных ходов.
             adj = eng.adjudication_result() if cfg.adjudicate else None
             if adj is not None and cfg.adjudicate_q_gate > 0.0:
-                # Подтверждение сетью в духе lc0: root_v_raw — оценка позиции ДО
-                # хода с POV ходящего; переводим в POV белых и требуем согласия
-                # с материальным приговором (adj — ±1 с POV белых). Отсекает
-                # крепости и позиционную компенсацию.
+                # Подтверждение сетью в духе lc0: root_v_raw (POV ходящего, до хода)
+                # переводим в POV белых и требуем согласия с приговором adj (±1).
+                # Отсекает крепости и позиционную компенсацию.
                 root_v_white = root_v_raw if side == 0 else -root_v_raw
                 if root_v_white * adj < cfg.adjudicate_q_gate:
                     adj = None
@@ -2215,7 +2109,7 @@ def generate_games(net: nn.Module, cfg: Config, device: torch.device, iteration:
                 continue
 
             if ply[game_idx] >= cfg.max_game_length:
-                # Лимит длины: исход по материалу, как и раньше.
+                # Лимит длины: исход в _finish (материал или ничья).
                 tree.set_game_finished(game_idx - lo)
                 freed.append(game_idx)
                 continue
@@ -2225,13 +2119,11 @@ def generate_games(net: nn.Module, cfg: Config, device: torch.device, iteration:
                 tree.set_game_finished(game_idx - lo)
                 to_park.append(game_idx)
 
-        # Хвост итерации: новых партий больше нет, пул наполовину опустел, и
-        # каждый следующий вызов сети идёт по удвоенной цене за лист. Оставшиеся
-        # партии дешевле отложить — в следующей итерации они доиграются в полном
-        # пуле. Это и есть та часть, ради которой очередь вообще заведена:
-        # долив слотов держит пул полным, пока новые партии не кончились.
-        # Очередь не проверяем: после исчерпания бюджета _take её не трогает, а
-        # проверка мешала второй группе отложить свой хвост.
+        # Хвост итерации: новых партий нет, живых не больше половины группы, и
+        # каждый вызов сети идёт по удвоенной цене за лист. Остаток дешевле
+        # отложить: он доиграется в следующей итерации в полном пуле. Очередь не
+        # проверяем: после исчерпания бюджета _take её не трогает, а проверка
+        # мешала второй группе отложить свой хвост.
         if park_tail and started >= cfg.games_per_iter and not to_park:
             still_live = [i for i in range(lo, hi) if live[i] and i not in freed]
             if 0 < len(still_live) <= max(1, (hi - lo) // 2):
@@ -2255,16 +2147,15 @@ def generate_games(net: nn.Module, cfg: Config, device: torch.device, iteration:
         return any(live[bounds[g]:bounds[g + 1]])
 
     def _start(g: int):
-        # Playout Cap Randomization: доля ходов ищется укороченным поиском.
-        # Решение общее на шаг группы — партии всё равно ищут независимо.
+        # Playout Cap Randomization: доля ходов ищется укороченным поиском;
+        # решение общее на шаг группы.
         full = np.random.random() >= cfg.fast_sim_fraction
         sims = cfg.simulations if full else cfg.fast_simulations
         return mcts.search_steps(trees[g], sims, slot=g), full
 
-    # Поиск группы — генератор (см. UltraFastMCTS.search_steps): next() ждёт
-    # ответ карты на прошлую пачку, разносит его, собирает и ставит в очередь
-    # следующую. Карта в это время уже считает пачку соседней группы.
-    # С одной группой это ровно прежний последовательный цикл.
+    # Поиск группы — генератор (UltraFastMCTS.search_steps): next() ждёт ответ
+    # карты на прошлую пачку, разносит его и ставит в очередь следующую; карта
+    # тем временем считает пачку соседней группы.
     running: List = [None] * n_groups
     while any(live):
         for g in range(n_groups):
@@ -2328,14 +2219,10 @@ def value_to_wdl(v: float) -> np.ndarray:
     """
     Convert v∈[-1,1] → [P(Win), P(Draw), P(Loss)].
 
-    Linear mapping that EXACTLY preserves Q = P(Win) - P(Loss) = v:
+    Linear mapping that preserves Q = P(Win) - P(Loss) = v:
       p_win = max(0, v), p_loss = max(0, -v), p_draw = 1 - |v|
-      v=+1.0 → [1.0, 0.0, 0.0]
-      v=+0.5 → [0.5, 0.5, 0.0]   (Q recovers to exactly 0.5)
-      v= 0.0 → [0.0, 1.0, 0.0]
-    The old sqrt variant gave v=0.5 → [0.71, 0.29, 0] → Q=0.71 ≠ 0.5: the WDL head
-    was trained on an inconsistent target. For integer game outcomes
-    (v ∈ {-1,0,+1}, pure self-play) both variants are identical.
+    (v=+0.5 → [0.5, 0.5, 0.0]). The old sqrt variant gave v=0.5 → Q=0.71, an
+    inconsistent target; for v ∈ {-1,0,+1} both are identical.
     """
     v = float(np.clip(v, -1.0, 1.0))
     p_win  = max(0.0, v)
@@ -2345,10 +2232,8 @@ def value_to_wdl(v: float) -> np.ndarray:
 
 
 def value_draw_to_wdl(v: float, d: float) -> np.ndarray:
-    """Build [W, D, L] from an explicit value v=W−L and draw prob d (the search's
-    own D). Used by the full-WDL Q-blend: keeps the search's draw estimate instead
-    of reconstructing it as 1−|v| (value_to_wdl). W=(1−d+v)/2, L=(1−d−v)/2.
-    Falls back to value_to_wdl when d<0 (sentinel = no explicit draw)."""
+    """[W, D, L] from value v=W−L and the search's draw prob d (full-WDL Q-blend):
+    W=(1−d+v)/2, L=(1−d−v)/2. Falls back to value_to_wdl when d<0 (sentinel)."""
     if d < 0.0:
         return value_to_wdl(v)
     v = float(np.clip(v, -1.0, 1.0))
@@ -2365,17 +2250,15 @@ def value_draw_to_wdl(v: float, d: float) -> np.ndarray:
 def _collate_batch(samples: List[CompactSample]):
     """Pack a small list of samples into batched tensors.
 
-    Called once per training step on a freshly drawn 256-ish batch — no
-    pre-stacking of the entire training run. Used to be a SelfPlayDataset
-    that pre-stacked `train_steps * batch_size` samples up front; on the
-    1M buffer that pre-stack peaked at ~70 GB RAM and silently dropped
-    the process into swap. The lazy variant keeps RAM at a few MB."""
+    Not called by train_epoch any more (it uses ReplayBuffer.collate_indices);
+    kept as the reference for what that method must produce. The old
+    SelfPlayDataset pre-stacked all `train_steps * batch_size` samples: ~70 GB
+    RAM on the 1M buffer, i.e. swap."""
     boards_np = np.stack([s[0].astype(np.float32) for s in samples]).reshape(
         -1, CapablancaNet.INPUT_PLANES, CapablancaNet.BOARD_H, CapablancaNet.BOARD_W
     )
     policies_np = np.stack([unpack_policy(s[1]) for s in samples])
-    # s[5] = explicit draw target (full-WDL Q-blend). Absent / <0 → reconstruct
-    # via value_to_wdl (legacy one-hot / scalar path).
+    # s[5] = draw target of the Q-blend; absent or <0 → value_to_wdl.
     wdl_np = np.stack([
         value_draw_to_wdl(float(s[2]), float(s[5])) if len(s) > 5
         else value_to_wdl(float(s[2]))
@@ -2403,28 +2286,21 @@ def _collate_batch(samples: List[CompactSample]):
 def train_epoch(net: nn.Module, optimizer: torch.optim.Optimizer,
                 buffer: ReplayBuffer, cfg: Config, device: torch.device,
                 iteration: int, ema=None):
-    """ema: ModelEMA or None. If given — updated AFTER EACH step (LC0/AlphaZero).
-    Previously EMA was updated once per iteration → with decay=0.999 and 900 steps/iter
-    by switchover (iter 10) EMA ≈ 99% random weights → self-play played "blind",
-    all games timed out, resigns never triggered.
+    """ema: ModelEMA or None; updated AFTER EACH step. (Once per iteration it was
+    ~99% random weights at switchover, so self-play played blind and every game
+    hit the length limit.)
     """
     net.train()
 
-    # With lazy sampling we can do as many steps as requested — each step draws
-    # an independent random batch from the buffer. The "1 epoch" cap that used
-    # to apply when we pre-stacked everything is no longer meaningful here.
+    # Each step draws an independent random batch, so steps are not capped by
+    # one pass over the buffer.
     effective_steps = max(cfg.min_train_steps, cfg.train_steps)
-    # Give a heads-up if requested steps × batch_size exceeds the buffer many
-    # times over — that's a sign of likely overfit on a small buffer.
+    # Warn when steps × batch_size covers the buffer more than once.
     coverage = (effective_steps * cfg.batch_size) / max(1, len(buffer))
     if coverage > 1.0:
         print(f"  ℹ️  Буфер {len(buffer):,} поз × ~{coverage:.1f} проходов "
               f"({effective_steps} шагов × batch {cfg.batch_size})")
 
-    # Lazy per-step sampling: at each training step draw a fresh balanced batch
-    # of batch_size samples and collate to GPU tensors. With a 1M buffer and
-    # 4000 steps this keeps the RAM footprint at ~10 MB per step instead of
-    # the ~70 GB pre-stack that used to push the process into swap.
     total_loss = 0.0
     total_policy_loss = 0.0
     total_value_loss = 0.0
@@ -2435,8 +2311,7 @@ def train_epoch(net: nn.Module, optimizer: torch.optim.Optimizer,
     for step_idx in range(effective_steps):
         idx = (buffer.sample_balanced_indices(cfg.batch_size) if cfg.value_balance
                else buffer.sample_indices(cfg.batch_size))
-        # NCHW: the net runs NCHW (channels_last is slower here — see model build
-        # site above), so feed plain contiguous input.
+        # NCHW input (channels_last is slower here, see where the model is built).
         boards, policies, values, mlh_targets, future_targets = \
             buffer.collate_indices(idx, device)
 
@@ -2455,8 +2330,7 @@ def train_epoch(net: nn.Module, optimizer: torch.optim.Optimizer,
             log_wdl    = F.log_softmax(wdl_logits, dim=1)
             value_loss = -(values * log_wdl).sum(dim=1).mean()
 
-            # MLH: MSE between sigmoid(predict) and target ∈ [0, 1]
-            # Weight 0.1 (LC0 calibration) — small influence so it doesn't dominate.
+            # MLH: MSE between sigmoid(predict) and target ∈ [0, 1] (weight: --mlh-loss-weight).
             if mlh_raw is not None:
                 mlh_pred = torch.sigmoid(mlh_raw.float().squeeze(-1))
                 mlh_loss = F.mse_loss(mlh_pred, mlh_targets)
@@ -2484,26 +2358,18 @@ def train_epoch(net: nn.Module, optimizer: torch.optim.Optimizer,
         # bfloat16 has the same exponent range as fp32 — GradScaler is not needed
         # and dangerous (the continue below would break scaler.update() state machine).
         loss.backward()
-        # Gradient-explosion guard. clip_grad_norm_ already walks every parameter
-        # in C++ and returns the global L2 grad norm; if any gradient is NaN/Inf
-        # that norm is non-finite. Checking the returned scalar is ONE device→host
-        # sync. The old per-parameter `.any()` loop forced one sync per tensor —
-        # hundreds of syncs per step on an 84M-param net, a real throughput tax.
+        # NaN/Inf guard: clip_grad_norm_ returns the global norm, non-finite if any
+        # gradient is. One device→host sync, instead of one per parameter tensor.
         total_norm = nn.utils.clip_grad_norm_(net.parameters(), 1.0)
         if not torch.isfinite(total_norm):
             print("  ⚠️  NaN/Inf в градиентах — пропускаем шаг")
             optimizer.zero_grad(set_to_none=True)
             continue
         optimizer.step()
-        # EMA per-step (LC0/AlphaZero-style). With decay=0.999 and ~900 steps/iter
-        # by end of iteration 10 EMA will have 9000 updates → decay^9000 ≈ 1e-4 →
-        # virtually matches the current net (model is already "warmed up").
         if ema is not None:
             ema.update(net)
 
-        # Accumulate on-GPU (detached) — no per-step sync. The running averages
-        # are only materialised to the host every `log_every` steps (below) and
-        # once at the end, instead of 5 `.item()` syncs on every single step.
+        # Accumulate on-GPU: no per-step host sync (read every `log_every` steps and at the end).
         total_loss += loss.detach()
         total_policy_loss += policy_loss.detach()
         total_value_loss += value_loss.detach()
@@ -2522,7 +2388,6 @@ def train_epoch(net: nn.Module, optimizer: torch.optim.Optimizer,
                   f"mlh_loss={avg_m:.4f}  future_loss={avg_f:.4f}  total={avg_t:.4f}")
 
     n = max(steps, 1)
-    # float() materialises the on-GPU accumulators to the host exactly once here.
     return {
         "loss": float(total_loss) / n,
         "policy_loss": float(total_policy_loss) / n,
@@ -2573,12 +2438,10 @@ def train(cfg: Config = None):
     if not torch.cuda.is_available():
         print("⚠️  CUDA не найдена, используется CPU — будет медленно")
 
-    # Потолок видеопамяти. Кэширующий аллокатор берёт память жадно и не отдаёт:
-    # на 384 каналах прогон занимал 15.5 ГБ из 16.3, и проверкам здоровья с
-    # матчами (они идут при замороженном обучении, память при этом остаётся
-    # занятой) не доставалось ничего — обе модели падали с CUDA OOM. С потолком
-    # аллокатор переиспользует кэш вместо роста, а свободный остаток достаётся
-    # проверкам. Живых тензоров тут единицы гигабайт, так что запас большой.
+    # Потолок видеопамяти (только по env, по умолчанию выключен). На 384 каналах
+    # прогон занимал 15.5 ГБ из 16.3, и матчам рядом не хватало памяти. Замер
+    # 13.09 (project_vram_384ch): потолок 0.75 и 0.88 уронил шаг обучения (живых
+    # 11.6 и 13.6 ГБ), так что проблему он не решает.
     frac = float(os.environ.get("CAPA_VRAM_FRACTION", "0") or 0)
     if frac > 0 and torch.cuda.is_available():
         torch.cuda.set_per_process_memory_fraction(frac)
@@ -2620,12 +2483,9 @@ def train(cfg: Config = None):
         value_residual=cfg.value_residual,
         hyper_streams=cfg.hyper_streams,
     ).to(device)
-    # NCHW (default), NOT channels_last: this net is GroupNorm-heavy (~32 GN ops).
-    # Tensor-core convs want NHWC but GroupNorm wants NCHW, so channels_last forces
-    # NHWC<->NCHW transposes around every norm. Measured ~10-11% SLOWER for both
-    # training (fwd+bwd, bs 64/128/512: 0.88-0.91x) and inference (bs 256-4096:
-    # 0.86-0.91x). See experiments/perf/. NCHW is also what lc0 uses for fp16
-    # conv nets <=384 filters.
+    # NCHW, NOT channels_last: the net is GroupNorm-heavy, and channels_last forces
+    # NHWC<->NCHW transposes around every norm. Measured SLOWER by ~10-14%:
+    # training 0.88-0.91x, inference 0.86-0.91x (see experiments/perf/).
 
     if hasattr(torch, "compile"):
         try:
@@ -2639,13 +2499,13 @@ def train(cfg: Config = None):
     # EMA copy of weights for self-play (AlphaZero-style stabilization)
     ema = ModelEMA(net, decay=cfg.ema_decay) if cfg.use_ema else None
 
-    # Linear warmup + CosineAnnealingWarmRestarts.
-    # First warmup_iters iterations LR grows linearly from 0 to cfg.learning_rate,
-    # then cosine annealing. This stabilizes the start of training.
+    # LR scheduler: linear warmup over WARMUP_ITERS iterations, then cosine
+    # (T_0=50, T_mult=2); warm restarts only with --lr-restarts.
     WARMUP_ITERS = 5
 
     class WarmupCosineScheduler:
-        """Linear warmup, then CosineAnnealingWarmRestarts.
+        """Linear warmup, then cosine; CosineAnnealingWarmRestarts only if `restarts`,
+        otherwise LR stays at eta_min once the first cycle ends.
 
         With Muon there are two optimizers and two very different LR scales, and
         torch's scheduler only accepts a real `Optimizer`. So the cosine is
@@ -2719,8 +2579,8 @@ def train(cfg: Config = None):
     curriculum_winrate_history: List[float] = []
     lagged_pool = LaggedOpponentPool(max_snapshots=cfg.lag_opponent_pool_size)
 
-    # Prefer the new numpy archive (fast); fall back to legacy pickle only if
-    # no npz exists. Old .pkl files are migrated implicitly on the next save.
+    # Buffer lives in per-iteration chunks; legacy buffer.npz / buffer.pkl are
+    # read only if there are no chunks, then migrated into one base chunk below.
     buffer_path     = os.path.join(cfg.checkpoint_dir, "buffer.npz")
     buffer_path_pkl = os.path.join(cfg.checkpoint_dir, "buffer.pkl")
     chunks_dir = buffer_io.chunk_dir(cfg.checkpoint_dir)
@@ -2745,8 +2605,7 @@ def train(cfg: Config = None):
                 with open(load_path, "rb") as f:
                     buffer.data, buffer._ptr, buffer._full = pickle.load(f)
                 buffer.rebuild_val_arr()
-            # Sanitize after load: _ptr / _full may have been saved with a
-            # different max_size. Trim oldest if buffer overshot.
+            # _ptr / _full may come from a different max_size: trim the oldest.
             if len(buffer.data) > buffer.max_size:
                 buffer.data = list(buffer.data[-buffer.max_size:])
                 buffer._full = True
@@ -2761,11 +2620,8 @@ def train(cfg: Config = None):
             kind = "npz" if load_path.endswith(".npz") else "pkl (legacy)"
             print(f"📦 Загружен буфер: {len(buffer):,} позиций "
                   f"({kind}, {elapsed:.1f}s)\n")
-            # Перевод в куски: весь загруженный буфер (он уже в порядке по
-            # возрасту) — одним базовым куском, который сортируется раньше
-            # любой итерации, включая итерацию 0 прогона без чекпоинта.
-            # Старый архив переименовывается, а не удаляется: так его никто не
-            # прочитает как текущий буфер, но данные целы.
+            # Весь загруженный буфер — одним базовым куском, который сортируется
+            # раньше любой итерации. Старый файл переименовывается, не удаляется.
             if buffer.data and buffer_io.write_chunk(chunks_dir, 0, list(buffer.data),
                                                      base=True):
                 os.replace(load_path, load_path + ".migrated")
@@ -2800,14 +2656,13 @@ def train(cfg: Config = None):
 
     start_iter = 0
     ckpts = sorted([f for f in os.listdir(cfg.checkpoint_dir) if f.endswith(".pth")])
-    # Prefer latest.pth (saved every iteration)
     _latest = disk_latest
     ckpts = [f for f in ckpts if not f.startswith("latest")]
     if ram_latest:
-        # latest.pth lives in RAM and reaches disk only on a clean stop, so
-        # take whatever was written last: the RAM copy, the disk copy, or the
-        # newest numbered checkpoint. A RAM copy with nothing on disk belongs
-        # to a run whose directory has since been deleted — ignore it.
+        # latest.pth lives in RAM and reaches disk only on a clean stop, so the
+        # candidates are the RAM copy, the disk copy and the last numbered
+        # checkpoint (chosen by iteration below). A RAM copy with nothing on
+        # disk belongs to a run whose directory has been deleted: ignore it.
         archives = [f for f in ckpts if f.startswith("model_iter")]
         found = [p for p in [disk_latest] + [os.path.join(cfg.checkpoint_dir, f)
                                              for f in archives[-1:]]
@@ -2891,8 +2746,8 @@ def train(cfg: Config = None):
         # Load EMA if present, OR reset if --reset-ema flag is set
         if ema is not None and "ema" in ckpt:
             if cfg.reset_ema:
-                # Re-initialize EMA from the current network — needed when a checkpoint was saved
-                # by old code with per-iter EMA updates (decay=0.999 → 99% random weights).
+                # Re-initialize EMA from the current network (checkpoint saved by old
+                # code with per-iteration EMA updates).
                 src = net._orig_mod if hasattr(net, '_orig_mod') else net
                 ema.shadow = {k: v.clone().detach() for k, v in src.state_dict().items()}
                 print("🔄 EMA сброшен на текущие веса (--reset-ema)")
@@ -2906,9 +2761,8 @@ def train(cfg: Config = None):
                 except Exception as e:
                     print(f"⚠️  EMA не загружен: {e}")
         elif ema is not None:
-            # No shadow in the checkpoint. ModelEMA was built before the weights
-            # were loaded, so it still holds the random init — and self-play
-            # plays with the shadow.
+            # No shadow in the checkpoint: the ModelEMA built earlier still holds
+            # the random init, and self-play plays with the shadow.
             ema = ModelEMA(net, decay=cfg.ema_decay)
             print("🔄 В чекпоинте нет EMA — тень взята с загруженных весов")
         start_iter = ckpt.get("iteration", 0) + 1
@@ -2930,10 +2784,8 @@ def train(cfg: Config = None):
                 print()
 
     # ── Distillation / pretrain on teacher buffer ─────────────────────────────
-    # Buffer is filled with data from a strong old network: policy = MCTS visits (search-improved
-    # policy), value = game outcome. By training a new larger network purely
-    # supervised on this buffer, we transfer teacher knowledge: student raw policy
-    # learns to reproduce teacher searched policy → fast start ≈ teacher strength.
+    # The buffer holds teacher data (policy = search target, value = outcome);
+    # the new net is trained purely supervised on it before self-play.
     if cfg.pretrain_epochs > 0:
         if len(buffer) < cfg.batch_size * 10:
             print(f"⚠️  Буфер мал ({len(buffer):,}) для дистилляции — пропускаем pretrain.\n")
@@ -2950,8 +2802,7 @@ def train(cfg: Config = None):
                       f"policy={metrics['policy_loss']:.4f} value={metrics['value_loss']:.4f} "
                       f"mlh={metrics['mlh_loss']:.4f} future={metrics.get('future_loss',0.0):.4f} "
                       f"total={metrics['loss']:.4f} lr={lr:.2e}")
-            # Re-sync EMA to current weights after distillation — otherwise self-play
-            # would start with a mix (random_init ⊕ distilled) due to decay lag.
+            # Re-sync EMA to the distilled weights, else it lags as a random-init mix.
             if ema is not None:
                 ema = ModelEMA(net, decay=cfg.ema_decay)
                 print("  🔄 EMA ресинхронизирован на дистиллированные веса")
@@ -2984,9 +2835,8 @@ def train(cfg: Config = None):
 
         # ── Self-play / Curriculum ────────────────────────────────────────────
         sp_start = time.time()
-        # EMA not used for self-play for the first ema_start_iter iterations:
-        # early EMA weights = mixture of random weights → worse than live NN for data generation.
-        # EMA always updated (so that by iter=ema_start_iter it already reflects the trained net).
+        # Until ema_start_iter self-play uses the live net (early EMA is a mix with
+        # random weights); the EMA itself is updated every step regardless.
         use_ema_now = ema is not None and iteration >= cfg.ema_start_iter
         if use_ema_now:
             saved_state = {k: v.clone() for k, v in (net._orig_mod if hasattr(net, '_orig_mod') else net).state_dict().items()
@@ -3000,9 +2850,8 @@ def train(cfg: Config = None):
         fsf_path = cfg.fsf_path
         fsf_enabled = bool(fsf_path and os.path.exists(fsf_path))
 
-        # Часть партий итерации уйдёт на книжные старты против движка-учителя —
-        # вычитаем их из бюджета самоигры заранее, чтобы объём данных за итерацию
-        # не вырос. Возвращается `games_per_iter` сразу после генерации.
+        # Партии от книжных стартов вычитаются из бюджета самоигры, чтобы объём
+        # данных за итерацию не вырос; `games_per_iter` восстанавливается после них.
         games_this_iter = cfg.games_per_iter
         book_games = 0
         # Абсолютный путь обязателен: Popen с голым именем ищет файл в PATH, а
@@ -3123,10 +2972,8 @@ def train(cfg: Config = None):
             with torch.inference_mode():
                 samples = generate_games(net, cfg, device, iteration)
 
-        # Партии от книжных стартов против движка-учителя. Стоят здесь, а не
-        # внутри ветки самоигры: веток три, и любая может оказаться выбранной.
-        # Свой путь к движку (`book_fsf_path`) — чтобы не трогать `--fsf-path`,
-        # который включает совсем другой режим, старый курс с фазами FSF-heavy.
+        # Книжные партии стоят после веток: веток три, любая может быть выбрана.
+        # Свой путь к движку (`book_fsf_path`), чтобы не включать режим `--fsf-path`.
         if book_games:
             openings = _load_book_openings(cfg, book_games)
             if openings:
@@ -3145,8 +2992,8 @@ def train(cfg: Config = None):
         if use_ema_now:
             (net._orig_mod if hasattr(net, '_orig_mod') else net).load_state_dict(saved_state, strict=False)
         buffer.push(samples)
-        # Только новые позиции итерации, ~145 МБ на ~6.5k позиций, — а не весь
-        # буфер: 4.5 ГБ на 200k и 22 ГБ на 1M каждую итерацию (так делает lc0).
+        # Пишем только новые позиции (~145 МБ на ~6.5k), а не весь буфер
+        # (4.5 ГБ на 200k, 22 ГБ на 1M) — так делает lc0.
         try:
             t_save = time.time()
             if buffer_io.write_chunk(chunks_dir, iteration, samples):
@@ -3167,12 +3014,9 @@ def train(cfg: Config = None):
         stats = policy_diversity_stats(samples)
         print_diversity(stats)
 
-        # Proactive temperature control by entropy (react BEFORE collapse, not after).
-        # For 7000 outputs normal range: 2.5-4.0 bits.
-        # Symmetric: raise fast on low entropy, then RELAX back toward the
-        # configured baseline on healthy batches. The old code only decayed when
-        # entropy>3.5 (rare) by 5%, so a few low-entropy batches ratcheted
-        # temperature stuck near the 2.5 cap → permanently noisy self-play.
+        # Temperature control by policy entropy (nats; normal ~1.5-4.0): raise on
+        # low entropy, relax back toward the configured baseline on healthy
+        # batches (the old one-way decay left temperature stuck near the 2.5 cap).
         entropy = stats.get('entropy_mean', 2.0)
         if entropy < 1.0:
             cfg.temperature = min(cfg.temperature * 1.25, 2.5)
@@ -3197,12 +3041,9 @@ def train(cfg: Config = None):
 
         net.train()
 
-        # Отдать кэш видеопамяти перед сменой фазы. В self-play формы батчей
-        # пляшут (адаптивные бакеты + перекомпиляции), аллокатор копит мелкие
-        # куски, а тренировке нужны крупные непрерывные — переиспользовать
-        # накопленное она не может, и процесс занимает почти всю карту. После
-        # этого любой сторонний процесс, попросивший себе видеопамять, роняет
-        # прогон с CUDA OOM.
+        # Отдать кэш видеопамяти на стыке фаз: в self-play формы батчей пляшут,
+        # аллокатор копит мелкие куски, а обучению нужны крупные непрерывные
+        # (project_vram_384ch).
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
 
@@ -3229,7 +3070,7 @@ def train(cfg: Config = None):
         print(f"     total_loss  = {metrics['loss']:.4f}")
         print(f"     lr          = {current_lr:.2e}")
         d_mean, d_old = buffer.draw_stats()
-        warn = "  ⚠️  выше 5 — заучивание" if d_old > 7.0 else ""
+        warn = "  ⚠️  выше 7 — заучивание" if d_old > 7.0 else ""
         print(f"     проходов    = {d_mean:.2f} в среднем, {d_old:.2f} у старейших 5%{warn}")
 
         if collapsed:

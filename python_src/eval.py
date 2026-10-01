@@ -26,12 +26,10 @@ import numpy as np
 import archive as archive_mod
 import torch
 
-# PyTorch's intra-op pool defaults to half the core count and busy-waits
-# between GPU calls. The CPU side of this workload is tree descent in Rust plus
-# sparse-policy assembly, not matrix work, so those threads buy nothing: measured
-# throughput flat across every thread count tried, while CPU use goes
-# up several times over. Freeing the cores also stops a co-running eval or GUI from
-# costing throughput (measured -30% under contention).
+# PyTorch's intra-op pool busy-waits between GPU calls, and the CPU side here is
+# Rust tree descent, not matrix work: throughput was flat across every thread
+# count tried while CPU use grew several times over. Fewer threads also stop a
+# co-running eval or GUI from costing throughput (measured -30% under contention).
 # See docs/experiments/cpu_threads.md. Override with OMP_NUM_THREADS.
 if "OMP_NUM_THREADS" not in os.environ:
     torch.set_num_threads(2)
@@ -94,12 +92,9 @@ def load_model(path: str, device: torch.device) -> Tuple[CapablancaNet, str, str
     ckpt = torch.load(path, map_location=device, weights_only=False)
     raw_sd = pick_state_dict(ckpt, which)
 
-    # Use the canonical helper from model.py — it knows about ALL architecture
-    # knobs (channels, res blocks, transformer, heads, mlh, future, AND the
-    # BT5 trim: qkv_bias / use_rmsnorm / piece_embed_dim). Inline logic here
-    # used to ignore the BT5 flags → checkpoints trained with them loaded into
-    # a default net with random qkv.bias / ln.bias / no piece_embed, ruining
-    # the transformer blocks and giving meaningless eval results.
+    # Canonical helper from model.py: it knows every architecture knob. The old
+    # inline logic ignored the BT5 flags (qkv_bias / use_rmsnorm / piece_embed_dim)
+    # and loaded such checkpoints into a default net, giving meaningless results.
     from model import build_net_from_state_dict, describe_arch
     net, sd = build_net_from_state_dict(raw_sd)
     # Track shape-mismatch drops for the arch_tag warning below.
@@ -137,9 +132,8 @@ def collect_checkpoints(paths: List[str], last: int = 0) -> List[str]:
     from model import split_weights
     result = []
     for p in paths:
-        # Суффикс `:ema` отделяем ДО проверки файла и возвращаем после: иначе
-        # `x.pth:ema` не проходит ни isfile, ни endswith(".pth") и молча
-        # выпадает из турнира. Для каталога суффикс применяется ко всем файлам.
+        # Суффикс `:ema` отделяем до проверки файла: иначе `x.pth:ema` молча
+        # выпадает из турнира. Для каталога он применяется ко всем файлам.
         base, _ = split_weights(p)
         tag = p[len(base):]
         if os.path.isdir(base):
@@ -188,11 +182,13 @@ def play_batch(
     adjudicate_q: float = 0.0,
     adjudicate_plies: int = 4,
     arch=None,
-) -> List[float]:
+) -> Tuple[List[float], list]:
     """
     Plays num_games games: net_white as white, net_black as black.
-    Returns a list of results from white's perspective:
+    Returns (results, histories). results are from white's perspective:
         +1.0 = white wins, -1.0 = black wins, 0.0 = draw, 0.5/-0.5 = by material
+        (material_result also gives +-1.0 on a large balance); histories are the
+        move lists.
     """
     mcts_w = UltraFastMCTS(net_white, device, c_puct=1.25,
                             batch_size=mcts_batch, add_dirichlet=False,
@@ -221,17 +217,13 @@ def play_batch(
     adj_streak = [0] * num_games      # знак = кто выигрывает, модуль = длина серии
     adjudicated = [False] * num_games
 
-    # One persistent tree per network, both tracking the real game. Every move
-    # is applied to both, so each search resumes from the sub-tree the previous
-    # one already built (tree reuse) instead of starting from scratch. The old
-    # loop rebuilt the tree every ply, which measures the network playing WITHOUT
-    # the reuse it gets in self-play — i.e. weaker than it actually is.
+    # One persistent tree per network, every move applied to both: tree reuse as
+    # in self-play. The old loop rebuilt the tree every ply and so measured a
+    # weaker net than the one self-play uses.
     tree_w = mcts_w.new_tree(engines)
     tree_b = mcts_b.new_tree(engines)
 
-    # Progress on the same line as the block header: a match is minutes long and
-    # the games run in lockstep, so without this there is nothing between "N
-    # партий..." and the final score.
+    # Games run in lockstep, so progress is printed as a percentage on the header line.
     report_step = max(1, num_games // 10)
     reported = 0
 
@@ -250,14 +242,12 @@ def play_batch(
             raw_by_game = {gi: raw[k] for k, gi in enumerate(active)}
         else:
             searcher.run_search(tree, simulations)
-            # Sparse root policy: one entry per visited legal move instead of a dense
-            # 7000-float vector per game per ply.
             sparse_pols = tree.get_policies_sparse()
-            # Доказанный границами исход; -1 = ничего не доказано.
+            # Лучший ход с учётом доказанных исходов; -1 = ничего не доказано.
             proven_moves = tree.get_best_moves()
 
-        # Архив: доска и ПОЛНОЕ распределение визитов на 800 симуляциях. Поиск
-        # их уже посчитал ради выбора хода — оставалось только не выбрасывать.
+        # Архив: доска и полное распределение визитов — поиск уже посчитал их
+        # ради выбора хода.
         if (arch is not None or adjudicate_q > 0) and not bare:
             vals = np.asarray(tree.get_values(), dtype=np.float32)
             draws_np = np.asarray(tree.get_draws(), dtype=np.float32)
@@ -284,9 +274,8 @@ def play_batch(
             else:
                 pol_idx, pol_val = sparse_pols[gi]
                 lookup = {int(i): float(v) for i, v in zip(pol_idx, pol_val)}
-                # Доказанный мат бьёт число визитов (правило lc0): ему хватает
-                # трёх посещений, и по счётчику он проигрывал ходу с двумя
-                # сотнями. В архив ниже идёт честное распределение визитов.
+                # Доказанный исход бьёт число визитов (правило lc0). В архив ниже
+                # идёт честное распределение визитов.
                 _pm = int(proven_moves[gi]) if gi < len(proven_moves) else -1
                 if _pm >= 0:
                     lookup = {_pm: 1.0}
@@ -512,12 +501,9 @@ def run_match(
     total = wins_a + wins_b + draws
     wr_a = (wins_a + 0.5 * draws) / total if total > 0 else 0.0
 
-    # Сколько партий на самом деле РАЗНЫЕ. Шум в матче вносит только температура
-    # первых ходов, а чем острее становится политика, тем меньше разных дебютов
-    # она выдаёт — и часть партий повторяется ход в ход. Повтор не несёт новых
-    # сведений: он всегда даёт тот же результат, только утяжеляет его в счёте.
-    # Поэтому интервал, посчитанный по номинальному числу партий, оказывается
-    # уже настоящего, и матч выглядит точнее, чем он есть.
+    # Шум в матче вносит только температура первых ходов; повторяющиеся ход в
+    # ход партии не несут новых сведений, и интервал по номинальному числу
+    # партий получается уже настоящего.
     dup_note = ""
     seqs = [tuple(h) for h in (list(hist1) + list(hist2)) if h]
     if seqs:
@@ -714,8 +700,8 @@ def main():
                              "одни и те же веса с разными настройками поиска — "
                              "измерить настройку поиска без переобучения.")
     parser.add_argument("--archive-dir", type=str, default="",
-                        help="Писать партии матча в архив. Поиск в матче идёт на "
-                             "800 симуляциях и сдачи нет вовсе, поэтому такие "
+                        help="Писать партии матча в архив. Матчи обычно идут на "
+                             "800 симуляциях без сдачи, поэтому такие "
                              "партии чище самоигровых — но они OFF-POLICY: годятся "
                              "для засева новой линии, не для живого буфера")
     parser.add_argument("--kld", type=float, default=0.0,
