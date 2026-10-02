@@ -13,6 +13,7 @@
 #   # Quick test without GPU
 #   python eval.py checkpoints/ --games 20 --simulations 50 --device cpu
 
+import math
 import os
 import sys
 import time
@@ -422,81 +423,114 @@ def run_match(
     adjudicate_q: float = 0.0,
     adjudicate_plies: int = 4,
     arch=None,
+    sprt: Tuple[float, float] = None,
+    sprt_alpha: float = 0.05,
 ) -> Dict:
     """
     Plays `games` games between A and B (half with A as white, half with B as white).
     Returns a dict with statistics.
     """
-    half = games // 2
-    remainder = games % 2
-
     print(f"\n  {'─'*50}")
     print(f"  {name_a}  vs  {name_b}  ({games} партий, {simulations} симуляций)")
     print(f"  {'─'*50}")
 
     wins_a = draws = wins_b = 0
     result_detail = []
-
-    # --- Block 1: A = white ---
-    n1 = half + remainder
-    print(f"  [{name_a} белые] {n1} партий...", end="", flush=True)
-    t0 = time.time()
+    hist1, hist2 = [], []
     pgn1 = os.path.join(pgn_dir, f"{name_a}_vs_{name_b}.pgn") if pgn_dir else None
-    res1, hist1 = play_batch(net_a, net_b, device, n1, simulations,
-                      max_moves, temperature_moves, mcts_batch,
-                      verbose=verbose, pgn_path=pgn1,
-                      white_name=name_a, black_name=name_b,
-                      timeout_as_draw=timeout_as_draw,
-                      compile_mode=compile_mode, kld_threshold=kld_threshold,
-                      parallel_sims=parallel_sims,
-                      parallel_sims_black=parallel_sims_b,
-                      c_puct_white=c_puct, c_puct_black=c_puct_b,
-                      fpu_white=fpu, fpu_black=fpu_b,
-                      ptemp_white=ptemp, ptemp_black=ptemp_b,
-                      policy_only_after_white=policy_only_after,
-                      policy_only_after_black=policy_only_after_b,
-                      adjudicate_q=adjudicate_q, adjudicate_plies=adjudicate_plies,
-                      arch=arch)
-    for r in res1:
-        if r > 0:   wins_a += 1
-        elif r < 0: wins_b += 1
-        else:       draws  += 1
-        result_detail.append(("A_white", r))
-    print(f" {time.time()-t0:.0f}s  →  +{sum(1 for r in res1 if r>0)}/"
-          f"={sum(1 for r in res1 if r==0)}/"
-          f"-{sum(1 for r in res1 if r<0)}")
-
-    # --- Block 2: B = white ---
-    print(f"  [{name_b} белые] {half} партий...", end="", flush=True)
-    t0 = time.time()
     pgn2 = os.path.join(pgn_dir, f"{name_b}_vs_{name_a}.pgn") if pgn_dir else None
-    res2, hist2 = play_batch(net_b, net_a, device, half, simulations,
-                      max_moves, temperature_moves, mcts_batch,
-                      verbose=verbose, pgn_path=pgn2,
-                      white_name=name_b, black_name=name_a,
-                      timeout_as_draw=timeout_as_draw,
-                      compile_mode=compile_mode, kld_threshold=kld_threshold,
-                      parallel_sims=(parallel_sims_b if parallel_sims_b is not None
-                                     else parallel_sims),
-                      parallel_sims_black=parallel_sims,
-                      c_puct_white=c_puct_b, c_puct_black=c_puct,
-                      fpu_white=fpu_b, fpu_black=fpu,
-                      ptemp_white=(ptemp_b if ptemp_b is not None else 1.0),
-                      ptemp_black=ptemp,
-                      policy_only_after_white=policy_only_after_b,
-                      policy_only_after_black=policy_only_after,
-                      adjudicate_q=adjudicate_q, adjudicate_plies=adjudicate_plies,
-                      arch=arch)
-    for r in res2:
-        # r — result for white (= B), convert to result for A
-        r_a = -r
-        if r_a > 0:   wins_a += 1
-        elif r_a < 0: wins_b += 1
-        else:         draws  += 1
-        result_detail.append(("B_white", r))
-    print(f" {time.time()-t0:.0f}s  →  +{sum(1 for r in res2 if r<0)}/"   # r<0 = B lost = A won
-          f"={sum(1 for r in res2 if r==0)}/"
-          f"-{sum(1 for r in res2 if r>0)}")
+
+    def block_a_white(n):
+        return play_batch(net_a, net_b, device, n, simulations,
+                          max_moves, temperature_moves, mcts_batch,
+                          verbose=verbose, pgn_path=pgn1,
+                          white_name=name_a, black_name=name_b,
+                          timeout_as_draw=timeout_as_draw,
+                          compile_mode=compile_mode, kld_threshold=kld_threshold,
+                          parallel_sims=parallel_sims,
+                          parallel_sims_black=parallel_sims_b,
+                          c_puct_white=c_puct, c_puct_black=c_puct_b,
+                          fpu_white=fpu, fpu_black=fpu_b,
+                          ptemp_white=ptemp, ptemp_black=ptemp_b,
+                          policy_only_after_white=policy_only_after,
+                          policy_only_after_black=policy_only_after_b,
+                          adjudicate_q=adjudicate_q, adjudicate_plies=adjudicate_plies,
+                          arch=arch)
+
+    def block_b_white(n):
+        return play_batch(net_b, net_a, device, n, simulations,
+                          max_moves, temperature_moves, mcts_batch,
+                          verbose=verbose, pgn_path=pgn2,
+                          white_name=name_b, black_name=name_a,
+                          timeout_as_draw=timeout_as_draw,
+                          compile_mode=compile_mode, kld_threshold=kld_threshold,
+                          parallel_sims=(parallel_sims_b if parallel_sims_b is not None
+                                         else parallel_sims),
+                          parallel_sims_black=parallel_sims,
+                          c_puct_white=c_puct_b, c_puct_black=c_puct,
+                          fpu_white=fpu_b, fpu_black=fpu,
+                          ptemp_white=(ptemp_b if ptemp_b is not None else 1.0),
+                          ptemp_black=ptemp,
+                          policy_only_after_white=policy_only_after_b,
+                          policy_only_after_black=policy_only_after,
+                          adjudicate_q=adjudicate_q, adjudicate_plies=adjudicate_plies,
+                          arch=arch)
+
+    # Без SPRT — один круг на все партии, как раньше. С SPRT — круги по
+    # mcts_batch партий каждым цветом (полные пачки), после круга проверка.
+    half = games // 2
+    remainder = games % 2
+    chunk = mcts_batch if sprt else half + remainder
+    scores: List[float] = []
+    played_a = played_b = 0
+    sprt_verdict = None
+    while played_a < half + remainder or played_b < half:
+        n1 = min(chunk, half + remainder - played_a)
+        n2 = min(chunk, half - played_b)
+        t0 = time.time()
+        if n1 > 0:
+            print(f"  [{name_a} белые] {n1} партий...", end="", flush=True)
+            res1, h = block_a_white(n1)
+            hist1 += list(h)
+            played_a += n1
+            for r in res1:
+                if r > 0:   wins_a += 1
+                elif r < 0: wins_b += 1
+                else:       draws  += 1
+                result_detail.append(("A_white", r))
+                scores.append((1 + r) / 2)
+            print(f" {time.time()-t0:.0f}s  →  +{sum(1 for r in res1 if r>0)}/"
+                  f"={sum(1 for r in res1 if r==0)}/"
+                  f"-{sum(1 for r in res1 if r<0)}")
+        t0 = time.time()
+        if n2 > 0:
+            print(f"  [{name_b} белые] {n2} партий...", end="", flush=True)
+            res2, h = block_b_white(n2)
+            hist2 += list(h)
+            played_b += n2
+            for r in res2:
+                # r — result for white (= B), convert to result for A
+                r_a = -r
+                if r_a > 0:   wins_a += 1
+                elif r_a < 0: wins_b += 1
+                else:         draws  += 1
+                result_detail.append(("B_white", r))
+                scores.append((1 + r_a) / 2)
+            print(f" {time.time()-t0:.0f}s  →  +{sum(1 for r in res2 if r<0)}/"   # r<0 = B lost = A won
+                  f"={sum(1 for r in res2 if r==0)}/"
+                  f"-{sum(1 for r in res2 if r>0)}")
+        if sprt:
+            llr, lo, hi = sprt_llr(scores, *sprt, alpha=sprt_alpha, beta=sprt_alpha)
+            print(f"  SPRT [{sprt[0]:g}, {sprt[1]:g}] Elo: LLR {llr:+.2f} "
+                  f"(границы {lo:.2f} / {hi:.2f}), партий {len(scores)}", flush=True)
+            if llr >= hi:
+                sprt_verdict = f"H1: {name_a} сильнее хотя бы на ~{sprt[1]:g} Elo"
+                break
+            if llr <= lo:
+                sprt_verdict = f"H0: прибавки {sprt[1]:g} Elo нет (не выше {sprt[0]:g})"
+                break
+    if sprt:
+        print(f"  SPRT: {sprt_verdict or 'не решено за ' + str(games) + ' партий'}")
 
     total = wins_a + wins_b + draws
     wr_a = (wins_a + 0.5 * draws) / total if total > 0 else 0.0
@@ -537,6 +571,24 @@ def run_match(
         "winrate_a": wr_a, "ci_lo": ci[0], "ci_hi": ci[1],
         "total": total,
     }
+
+
+def sprt_llr(scores: List[float], elo0: float, elo1: float,
+             alpha: float = 0.05, beta: float = 0.05) -> Tuple[float, float, float]:
+    """GSPRT в нормальном приближении (как у fishtest до пентаномиальной схемы):
+    LLR = n·(s1−s0)·(2·m − s0 − s1) / (2·var), где s — ожидаемое очко при Elo.
+    Возвращает (LLR, нижняя граница, верхняя граница)."""
+    lo, hi = math.log(beta / (1 - alpha)), math.log((1 - beta) / alpha)
+    n = len(scores)
+    if n < 2:
+        return 0.0, lo, hi
+    m = sum(scores) / n
+    var = sum((x - m) ** 2 for x in scores) / n
+    if var <= 0:
+        return 0.0, lo, hi
+    s0 = 1 / (1 + 10 ** (-elo0 / 400))
+    s1 = 1 / (1 + 10 ** (-elo1 / 400))
+    return n * (s1 - s0) * (2 * m - s0 - s1) / (2 * var), lo, hi
 
 
 def _wilson_ci(score: float, n: int, z: float = 1.96) -> Tuple[float, float]:
@@ -704,6 +756,13 @@ def main():
                              "800 симуляциях без сдачи, поэтому такие "
                              "партии чище самоигровых — но они OFF-POLICY: годятся "
                              "для засева новой линии, не для живого буфера")
+    parser.add_argument("--sprt", type=str, default="",
+                        help="Досрочная остановка: 'ELO0,ELO1', напр. '0,15'. Матч "
+                             "идёт кругами по --mcts-batch партий каждым цветом и "
+                             "кончается, когда ясно, что первая сеть сильнее на "
+                             "ELO1 (H1) или не сильнее ELO0 (H0); --games — потолок")
+    parser.add_argument("--sprt-alpha", type=float, default=0.05,
+                        help="Ошибки SPRT обоих родов (default: 0.05)")
     parser.add_argument("--kld", type=float, default=0.0,
                         help="Порог KLD early-exit: MCTS останавливается раньше, когда "
                              "распределение визитов стабилизировалось. 0 = выкл. "
@@ -789,6 +848,8 @@ def main():
             adjudicate_q=args.adjudicate_q,
             adjudicate_plies=args.adjudicate_plies,
             arch=archive_writer,
+            sprt=(tuple(float(x) for x in args.sprt.split(",")) if args.sprt else None),
+            sprt_alpha=args.sprt_alpha,
         )
         match_results.append(result)
 
