@@ -648,9 +648,13 @@ plays at the edge of its ability:
 ```bash
 python train.py --channels 256 --res-blocks 15 \
                 --fsf-path ./fairy-stockfish-largeboard_x86-64-bmi2 \
-                --curriculum --fsf-nodes-start 1 --curriculum-sp-ratio 0.5 \
+                --curriculum --fsf-skill-start -20 --curriculum-sp-ratio 0.5 \
                 --contempt 0.2
 ```
+
+`--curriculum` changes the `Skill Level` (Random → −20…20) while the node
+limit stays fixed (`--fsf-nodes`). For regular FSF generators, set strength
+with `--fsf-skill` or `--fsf-elo`.
 
 `--contempt 0.2` is useful **only when playing against an external opponent**
 (FSF). In pure self-play both sides apply contempt symmetrically and the

@@ -646,9 +646,13 @@ python train.py --channels 256 --res-blocks 10 \
 ```bash
 python train.py --channels 256 --res-blocks 15 \
                 --fsf-path ./fairy-stockfish-largeboard_x86-64-bmi2 \
-                --curriculum --fsf-nodes-start 1 --curriculum-sp-ratio 0.5 \
+                --curriculum --fsf-skill-start -20 --curriculum-sp-ratio 0.5 \
                 --contempt 0.2
 ```
+
+`--curriculum` меняет `Skill Level` (Random → −20…20), а число узлов остаётся
+фиксированным (`--fsf-nodes`). Для обычных FSF-генераторов силу можно задать
+флагами `--fsf-skill` или `--fsf-elo`.
 
 `--contempt 0.2` полезен **только при игре против внешнего соперника** (FSF). В
 чистой самоигре обе стороны применяют contempt симметрично, и обучающий сигнал

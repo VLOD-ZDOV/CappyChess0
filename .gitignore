@@ -51,3 +51,10 @@ python_src/ps_speed/
 # Общий архив партий (доски .fb, meta .npz)
 python_src/archive/
 *.fb
+skills/
+.claude/skills
+
+# Local experiments, logs and working notes
+python_src/sweep_v12/
+python_src/twoproc*
+review.md
