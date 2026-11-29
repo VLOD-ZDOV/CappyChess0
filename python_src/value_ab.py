@@ -1,25 +1,23 @@
-"""Какой способ обучения меньше заставляет value-голову зубрить.
+"""Which training method makes the value head memorise less.
 
-Оффлайн A/B без self-play. Берём чекпоинт, дообучаем его на старой части
-буфера разными способами и меряем value CE на свежих позициях, которых этот
-чекпоинт никогда не видел — они появились в буфере уже после него. Минуты на
-вариант вместо часов на прогон. Разрыв «виденные / отложенные» — мера
-заучивания, CE на отложенных — мера того, что сеть на самом деле выучила.
+An offline A/B without self-play. Take a checkpoint, continue training it on the old part of the
+buffer in different ways and measure value CE on fresh positions this
+checkpoint never saw — they appeared in the buffer after it. Minutes per
+variant instead of hours per run. The "seen / held out" gap is a measure of
+memorisation, CE on the held-out part is a measure of what the network actually learned.
 
-Позиции одной партии лежат в буфере подряд (генерация идёт циклом по партиям,
-потом по ходам). Границу партии даёт скачок mlh вверх: «осталось ходов» внутри
-партии убывает. Проверено на буфере v8: 3840 партий в 82 353 свежих строках
-при ожидаемых 256 партий × 15 итераций.
+Positions of one game lie in the buffer consecutively (generation loops over games,
+then over moves). The game boundary is given by a jump of mlh upwards: "moves left" decreases
+inside a game. Checked on the v8 buffer: 3840 games in 82,353 fresh rows
+against the expected 256 games × 15 iterations.
 
-Варианты задаются токенами:
-    base      как в прогоне
-    vw0.5     вес value-лосса 0.5
-    k4        не больше 4 случайных позиций с партии
-    wd1e-3    затухание весов 1e-3
+Variants are set by tokens:
+    base      as in the run
+    vw0.5     value loss weight 0.5
+    k4        at most 4 random positions per game
+    wd1e-3    weight decay 1e-3
 
-    python value_ab.py checkpoints_v8/buffer.npz checkpoints_v8/model_iter00025.pth \\
-        --holdout 82353 --variants base vw0.5 k4 wd1e-3
-"""
+    python value_ab.py checkpoints_v8/buffer.npz checkpoints_v8/model_iter00025.pth --holdout 82353 --variants base vw0.5 k4 wd1e-3"""
 import argparse
 import time
 
@@ -32,12 +30,12 @@ from train import Config, ReplayBuffer, build_optimizer, train_epoch
 
 
 def game_starts(mlh):
-    """Индексы начала партий в последовательности строк, идущих по возрасту."""
+    """Start indices of games in the sequence of rows ordered by age."""
     return np.concatenate([[0], np.flatnonzero(np.diff(mlh) > 1e-4) + 1])
 
 
 def per_game_subsample(rows, mlh_of_rows, k, rng):
-    """Не больше k случайных позиций с каждой партии."""
+    """At most k random positions from every game."""
     starts = game_starts(mlh_of_rows)
     ends = np.concatenate([starts[1:], [len(rows)]])
     keep = []
@@ -48,17 +46,19 @@ def per_game_subsample(rows, mlh_of_rows, k, rng):
 
 
 def rows_to_buffer(D, rows):
-    """ReplayBuffer из выбранных строк — те же кортежи, что строит load_npz."""
+    """A ReplayBuffer from the selected rows — the same tuples load_npz builds."""
     buf = ReplayBuffer(len(rows))
     samples = []
     for i in rows:
         mask = D["pol_idx"][i] >= 0
+        legal = (D["legal_idx"][i][D["legal_idx"][i] >= 0].astype(np.int16, copy=False)
+                 if "legal_idx" in D else np.empty(0, dtype=np.int16))
         samples.append((
             D["boards"][i],
             (D["pol_idx"][i][mask].astype(np.int16, copy=False),
              D["pol_val"][i][mask].astype(np.float16, copy=False)),
             float(D["values"][i]), float(D["mlhs"][i]), int(D["futures"][i]),
-            float(D["draws"][i]),
+            float(D["draws"][i]), legal,
         ))
     buf.push(samples)
     return buf
@@ -90,7 +90,7 @@ def main():
 
     t0 = time.time()
     import buffer_io
-    D = buffer_io.load_arrays(a.buffer)     # файл или каталог кусков, поля уже в памяти
+    D = buffer_io.load_arrays(a.buffer)     # a file or a directory of chunks, fields already in memory
     order, how = age_order(D)
     hold, train_rows = order[-a.holdout:], order[:-a.holdout]
     rng = np.random.default_rng(a.seed)

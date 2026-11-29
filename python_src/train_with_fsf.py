@@ -1,17 +1,17 @@
 #!/usr/bin/env python3
-# train_with_fsf.py — тренировка с адаптивной FSF интеграцией
+# train_with_fsf.py — training with adaptive FSF integration
 #
-# Логика пропорций self-play / FSF по итерациям:
+# Self-play / FSF proportion logic by iteration:
 #
-#   iter 0-29:   1152 своих + 2688 FSF  (70% FSF — сеть слабая, учимся у Стокфиша)
-#   iter 30-49:  2304 своих + 1152 FSF  (33% FSF — переходная фаза)
-#   iter 50-69:  2304 своих + 0 FSF     (сеть уже превосходит FSF при малых nodes)
-#   iter 70+:    2304 своих + 0 FSF
+#   iter 0-29:   1152 self-play + 2688 FSF  (70% FSF — the network is weak, learn from Stockfish)
+#   iter 30-49:  2304 self-play + 1152 FSF  (33% FSF — transition phase)
+#   iter 50-69:  2304 self-play + 0 FSF     (the network already beats FSF at low nodes)
+#   iter 70+:    2304 self-play + 0 FSF
 #
-# FSF запускается только каждые --fsf-every итераций (default: 3 в фазе 0-29, 5 в 30-49)
-# Количество FSF игр за запуск = fsf_games_total / (phase_length / fsf_every)
+# FSF runs only every --fsf-every iterations (default: 3 in phase 0-29, 5 in 30-49)
+# FSF games per run = fsf_games_total / (phase_length / fsf_every)
 #
-# Запуск:
+# Run:
 #   python train_with_fsf.py --channels 128 --res-blocks 10 --simulations 400 \
 #     --games 384 --mcts-batch 512 --batch-size 1024 --train-steps 400 \
 #     --lr 1e-4 --fsf-path ./fairy-stockfish-largeboard_x86-64-bmi2
@@ -38,7 +38,7 @@ from train import (
     pack_sample, unpack_policy,
     generate_games, train_epoch,
     policy_diversity_stats, print_diversity,
-    ModelEMA,  # EMA для self-play стабилизации
+    ModelEMA,  # EMA for self-play stabilisation
 )
 
 try:
@@ -52,33 +52,31 @@ torch.backends.cudnn.allow_tf32 = True
 torch.backends.cudnn.deterministic = False
 
 
-# ── Таблица фаз FSF ───────────────────────────────────────────────────────────
+# ── FSF phase table ───────────────────────────────────────────────────────────
 
 def get_fsf_schedule(iteration: int, base_self_play: int) -> Tuple[int, int, int]:
-    """
-    Возвращает (self_play_games, fsf_games_this_iter, fsf_every) для данной итерации.
+    """Returns (self_play_games, fsf_games_this_iter, fsf_every) for the given iteration.
 
-    Пропорции:
-      iter 0-29:  1152 своих + 2688 FSF  (запускаем FSF каждые 3 итерации → 269 игр за раз)
-      iter 30-49: 2304 своих + 1152 FSF  (каждые 5 итераций → 230 игр за раз)
-      iter 50+:   base_self_play своих + 0 FSF
+    Proportions:
+      iter 0-29:  1152 self-play + 2688 FSF  (run FSF every 3 iterations → 269 games at a time)
+      iter 30-49: 2304 self-play + 1152 FSF  (every 5 iterations → 230 games at a time)
+      iter 50+:   base_self_play self-play + 0 FSF
 
-    base_self_play — --games из аргументов (то что пользователь задал).
-    """
+    base_self_play is --games from the arguments (what the user set)."""
     if iteration < 30:
-        # Фаза 1: активное обучение у FSF
-        # 2688 FSF игр за 30 итераций, каждые 3 итерации → 2688/10 ≈ 269 игр за запуск
+        # Phase 1: active learning from FSF
+        # 2688 FSF games over 30 iterations, every 3 iterations → 2688/10 ≈ 269 games per run
         self_games = 1152
         fsf_every  = 3
         fsf_per_run = 269 if iteration % fsf_every == 0 else 0
     elif iteration < 50:
-        # Фаза 2: переход, FSF всё меньше
-        # 1152 FSF игр за 20 итераций, каждые 5 итераций → 1152/4 = 288 игр за запуск
+        # Phase 2: transition, less and less FSF
+        # 1152 FSF games over 20 iterations, every 5 iterations → 1152/4 = 288 games per run
         self_games  = 2304
         fsf_every   = 5
         fsf_per_run = 288 if iteration % fsf_every == 0 else 0
     else:
-        # Фаза 3: только self-play
+        # Phase 3: self-play only
         self_games  = base_self_play
         fsf_every   = 0
         fsf_per_run = 0
@@ -142,18 +140,16 @@ class FairyStockfishWrapper:
         except: self.proc.kill()
 
 
-# ── Генерация FSF партий ──────────────────────────────────────────────────────
+# ── FSF game generation ──────────────────────────────────────────────────────
 
 def generate_fsf_games(
     net: nn.Module, device: torch.device, cfg: Config,
     num_games: int, fsf_path: str, fsf_nodes: int,
     mcts_sims: int = 100,
 ) -> List[Sample]:
-    """
-    Генерирует партии: нейросеть vs Fairy-Stockfish.
-    Чётные игры: сеть = белые. Нечётные: сеть = чёрные.
-    Возвращает список обучающих примеров.
-    """
+    """Generates games: the network vs Fairy-Stockfish.
+    Even games: the network is White. Odd games: the network is Black.
+    Returns a list of training examples."""
     try:
         fsf = FairyStockfishWrapper(fsf_path)
     except Exception as e:
@@ -167,13 +163,13 @@ def generate_fsf_games(
 
     for game_idx in range(num_games):
         engine      = CapablancaEngine()
-        nn_side     = game_idx % 2          # 0=белые, 1=чёрные
+        nn_side     = game_idx % 2          # 0=White, 1=Black
         uci_history: List[str] = []
         history_tensors = []
         move_num    = 0
         ok          = True
 
-        adjudicated_result = None  # досрочное присуждение
+        adjudicated_result = None  # early adjudication
 
         while not engine.is_game_over() and move_num < cfg.max_game_length and adjudicated_result is None:
             side   = engine.side_to_move()
@@ -183,7 +179,7 @@ def generate_fsf_games(
             board_np = np.array(engine.get_board_tensor(), dtype=np.float32)
 
             if side == nn_side:
-                # ── Ход нейросети ──
+                # ── Network move ──
                 pol = mcts.search_games([engine], mcts_sims)[0]
 
                 raw = np.array([pol[engine.move_int_to_policy_idx(m) or 0]
@@ -193,7 +189,7 @@ def generate_fsf_games(
                 move = int(np.random.choice(legal, p=probs))
                 history_tensors.append((board_np, pol.copy(), side))
             else:
-                # ── Ход FSF ──
+                # ── FSF move ──
                 uci = fsf.best_move(uci_history, nodes=fsf_nodes)
                 if uci == "(none)": break
                 move = uci_to_int(uci, engine)
@@ -215,7 +211,7 @@ def generate_fsf_games(
             uci_history.append(int_to_uci(move))
             move_num += 1
 
-            # Досрочное присуждение после хода
+            # Early adjudication after the move
             adj = engine.adjudication_result()
             if adj is not None:
                 adjudicated_result = adj
@@ -238,14 +234,14 @@ def generate_fsf_games(
             all_samples.append(pack_sample(board_np, pol, float(v)))
 
     fsf.close()
-    nn_wins   = wins   if True else losses  # сеть могла быть и белыми и чёрными
+    nn_wins   = wins   if True else losses  # the network could be White or Black
     total_ok  = num_games - errors
     print(f"  FSF: {total_ok} партий | бел={wins} чёрн={losses} ничьи={draws} "
           f"ошибки={errors} | {len(all_samples)} позиций")
     return all_samples
 
 
-# ── Главный цикл ──────────────────────────────────────────────────────────────
+# ── Main loop ──────────────────────────────────────────────────────────────
 
 def train_with_fsf(cfg: Config, args):
     os.makedirs(cfg.checkpoint_dir, exist_ok=True)
@@ -302,7 +298,7 @@ def train_with_fsf(cfg: Config, args):
     )
     scaler = torch.amp.GradScaler('cuda', enabled=(device.type == "cuda"))
 
-    # WarmupCosineScheduler из train.py — тот же формат state_dict
+    # WarmupCosineScheduler from train.py — the same state_dict format
     WARMUP_ITERS = 5
 
     class WarmupCosineScheduler:
@@ -349,7 +345,7 @@ def train_with_fsf(cfg: Config, args):
         base_lr=cfg.learning_rate,
     )
 
-    # EMA копия весов для self-play
+    # EMA copy of the weights for self-play
     ema = ModelEMA(net, decay=cfg.ema_decay) if cfg.use_ema else None
 
     buffer = ReplayBuffer(cfg.buffer_max)
@@ -367,7 +363,7 @@ def train_with_fsf(cfg: Config, args):
     latest_path = os.path.join(cfg.checkpoint_dir, "latest.pth")
     numbered = sorted([f for f in os.listdir(cfg.checkpoint_dir)
                        if f.endswith(".pth") and not f.startswith("latest")])
-    # Предпочитаем latest.pth (сохраняется каждую итерацию)
+    # Prefer latest.pth (saved every iteration)
     load_path = latest_path if os.path.exists(latest_path) else (
         os.path.join(cfg.checkpoint_dir, numbered[-1]) if numbered else None
     )
@@ -375,14 +371,14 @@ def train_with_fsf(cfg: Config, args):
         ckpt = torch.load(load_path, map_location=device, weights_only=False)
         raw_sd = {k.replace("_orig_mod.", "").replace("module.", ""): v
                   for k, v in ckpt["model"].items()}
-        # Фильтруем слои с несовместимой формой (scalar↔WDL, policy head resize)
+        # Filter layers with an incompatible shape (scalar↔WDL, policy head resize)
         target_sd = (net._orig_mod if hasattr(net, "_orig_mod") else net).state_dict()
         bad = [k for k in raw_sd if k in target_sd and raw_sd[k].shape != target_sd[k].shape]
         for k in bad: del raw_sd[k]
         missing, _ = (net._orig_mod if hasattr(net, "_orig_mod") else net).load_state_dict(raw_sd, strict=False)
         if bad:    print(f"✅ Веса загружены, пропущено (несовм. форма): {bad}")
         if missing: print(f"   Инициализированы заново: {missing}")
-        # Оптимайзер только при полной совместимости архитектуры
+        # Optimizer only on full architecture compatibility
         if not bad and "optimizer" in ckpt:
             try:
                 optimizer.load_state_dict(ckpt["optimizer"])
@@ -398,7 +394,7 @@ def train_with_fsf(cfg: Config, args):
                 scheduler.load_state_dict(ckpt["scheduler"])
             except Exception as e:
                 print(f"⚠️  Scheduler не загружен ({e}), сброшен\n")
-        # EMA загрузка
+        # EMA loading
         if ema is not None and "ema" in ckpt:
             try:
                 ema.load_state_dict(ckpt["ema"])
@@ -414,7 +410,7 @@ def train_with_fsf(cfg: Config, args):
     for iteration in range(start_iter, 100_000):
         iter_start = time.time()
 
-        # ── Определяем пропорции для этой итерации ───────────────────────────
+        # ── Determine the proportions for this iteration ───────────────────────────
         self_games, fsf_games_now, fsf_every = get_fsf_schedule(
             iteration, cfg.games_per_iter
         )
@@ -425,7 +421,7 @@ def train_with_fsf(cfg: Config, args):
 
         sp_start = time.time()
 
-        # Используем EMA веса для self-play (если включён)
+        # Use EMA weights for self-play (if enabled)
         if ema is not None:
             saved_state = {k: v.clone() for k, v in
                            (net._orig_mod if hasattr(net, '_orig_mod') else net).state_dict().items()
@@ -434,20 +430,20 @@ def train_with_fsf(cfg: Config, args):
 
         net.eval()
 
-        # Self-play под inference_mode — быстрее set_grad_enabled(False)
+        # Self-play under inference_mode — faster than set_grad_enabled(False)
         orig_games = cfg.games_per_iter
         cfg.games_per_iter = self_games
         with torch.inference_mode():
             self_samples = generate_games(net, cfg, device, iteration)
         cfg.games_per_iter = orig_games
 
-        # FSF играем тоже на EMA весах если есть
+        # Play FSF on EMA weights too if present
 
         sp_time = time.time() - sp_start
         print(f"  Self: {len(self_samples):,} поз за {sp_time:.1f}s "
               f"({self_games/sp_time:.1f} игр/с)")
 
-        # ── FSF партии ────────────────────────────────────────────────────────
+        # ── FSF games ────────────────────────────────────────────────────────
         fsf_samples: List[Sample] = []
         if fsf_games_now > 0 and fsf_available:
             print(f"  ⚔️  FSF: {fsf_games_now} игр vs Stockfish "
@@ -462,19 +458,19 @@ def train_with_fsf(cfg: Config, args):
             )
             print(f"  FSF время: {time.time()-fsf_start:.1f}s")
         elif fsf_games_now > 0 and not fsf_available:
-            # FSF не доступен — компенсируем self-play
-            extra = fsf_games_now // 3  # добавляем треть от плановых FSF игр
+            # FSF is unavailable — compensate with self-play
+            extra = fsf_games_now // 3  # add a third of the planned FSF games
             if extra > 0:
                 print(f"  ℹ️  FSF недоступен → +{extra} self-play игр вместо")
                 cfg.games_per_iter = extra
                 fsf_samples = generate_games(net, cfg, device, iteration)
                 cfg.games_per_iter = orig_games
 
-        # Восстанавливаем тренировочные веса (после EMA self-play)
+        # Restore the training weights (after EMA self-play)
         if ema is not None:
             (net._orig_mod if hasattr(net, '_orig_mod') else net).load_state_dict(saved_state, strict=False)
 
-        # ── Все данные в буфер ────────────────────────────────────────────────
+        # ── All data into the buffer ────────────────────────────────────────────────
         all_new = self_samples + fsf_samples
         buffer.push(all_new)
 
@@ -493,7 +489,7 @@ def train_with_fsf(cfg: Config, args):
             cfg.temperature = max(cfg.temperature * 0.95, 0.8)
         print()
 
-        # ── Тренировка ────────────────────────────────────────────────────────
+        # ── Training ────────────────────────────────────────────────────────
         if len(buffer) < cfg.buffer_min_to_train:
             print(f"  ⏳ Буфер {len(buffer):,} < {cfg.buffer_min_to_train:,}, пропуск\n")
             continue
@@ -502,7 +498,7 @@ def train_with_fsf(cfg: Config, args):
         print(f"  🏋️  Тренировка (до {cfg.train_steps} шагов)...")
         t0 = time.time()
         metrics = train_epoch(net, optimizer, buffer, cfg, device, scaler, iteration)
-        # Обновляем EMA после каждой итерации train
+        # Update EMA after every training iteration
         if ema is not None:
             ema.update(net)
         scheduler.step()
@@ -519,7 +515,7 @@ def train_with_fsf(cfg: Config, args):
 
         print(f"\n  ⏱️  {iteration}: {time.time()-iter_start:.1f}s total\n")
 
-        # ── Чекпоинт ──────────────────────────────────────────────────────────
+        # ── Checkpoint ──────────────────────────────────────────────────────────
         if not collapsed:
             m2s = net._orig_mod if hasattr(net, "_orig_mod") else net
             ckpt_data = {
@@ -531,12 +527,12 @@ def train_with_fsf(cfg: Config, args):
             }
             if ema is not None:
                 ckpt_data["ema"] = ema.state_dict()
-            # latest.pth — перезаписывается каждую итерацию
+            # latest.pth — overwritten every iteration
             latest_save = os.path.join(cfg.checkpoint_dir, "latest.pth")
             torch.save(ckpt_data, latest_save)
             print(f"  💾 latest.pth (iter {iteration})")
 
-            # Нумерованный файл каждые save_every итераций
+            # A numbered file every save_every iterations
             if iteration % cfg.save_every == 0:
                 num_path = os.path.join(cfg.checkpoint_dir, f"model_iter{iteration:05d}.pth")
                 torch.save(ckpt_data, num_path)
@@ -568,7 +564,7 @@ def main():
         """
     )
 
-    # Базовые параметры (те же что в train.py)
+    # Base parameters (the same as in train.py)
     parser.add_argument("--channels",            type=int,   default=128)
     parser.add_argument("--res-blocks",           type=int,   default=10)
     parser.add_argument("--simulations",          type=int,   default=400)
@@ -603,7 +599,7 @@ def main():
     parser.add_argument("--no-ema",               dest="use_ema", action="store_false")
     parser.add_argument("--ema-decay",            type=float, default=0.999)
 
-    # FSF параметры
+    # FSF parameters
     parser.add_argument("--fsf-path",      type=str, default=None,
                         help="Путь к Fairy-Stockfish бинарнику")
     parser.add_argument("--fsf-nodes",     type=int, default=500,

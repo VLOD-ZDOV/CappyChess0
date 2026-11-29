@@ -1,43 +1,41 @@
-"""Архив самоигры: хранить всё и уметь спрашивать.
+"""Self-play archive: keep everything and be able to query it.
 
-Зачем отдельно от буфера обучения. Буфер — кольцо (по умолчанию 1M позиций), он забывает
-старое и держит только то, на чём учатся ПРЯМО СЕЙЧАС: позиции полного поиска,
-с уже перемешанной целью value. Архив решает другую задачу — сохранить факты,
-из которых потом можно собрать любой набор: партии с матом, победы чёрных,
-короткие разгромы, позиции быстрого поиска. Поэтому здесь лежат исходные
-величины (исход партии, оценка корня), а не готовые цели обучения: цель
-пересобирается, исход — нет.
+Why separate from the training buffer. The buffer is a ring (1M positions by default); it forgets
+the old and holds only what is being trained on RIGHT NOW: full-search positions
+with an already blended value target. The archive solves another problem — keep the facts
+from which any dataset can later be assembled: games ending in mate, Black wins,
+short routs, fast-search positions. That is why the raw quantities (game result, root
+evaluation) are stored here rather than ready-made training targets: the target
+is rebuilt, the result is not.
 
-Формат — два файла на итерацию:
+Format — two files per iteration:
 
-  boards_000291.f16   доски подряд, сырой float16, без заголовка
-                      (новые куски — упакованный .fb, см. ниже)
-  meta_000291.npz     все остальные столбцы, каждый маленький
+  boards_000291.f16   boards back to back, raw float16, no header
+                      (new chunks are packed .fb, see below)
+  meta_000291.npz     all other columns, each one small
 
-Доски отдельным сырым файлом ради двух вещей. Первое: его можно
-`np.memmap` без разбора zip, то есть читать выборку из архива, который больше
-ОЗУ — в память попадают только запрошенные строки. Второе: он пишется
-дописыванием по ходу итерации, поэтому пиковая память не растёт с числом
-партий. На ZFS с zstd такой файл ужимается примерно в 65 раз: доска почти
-целиком нули.
+Boards in a separate raw file for two reasons. First, it can be `np.memmap`-ed
+without parsing a zip, i.e. read a sample from an archive larger than RAM — only
+the requested rows land in memory. Second, it is written by appending during the
+iteration, so peak memory does not grow with the number of games. On ZFS with zstd such a file
+compresses about 65 times: the board is almost entirely zeros.
 
-Единица запроса — ПАРТИЯ. Отбор идёт по её свойствам (исход, длина, чем
-кончилась), а позиции берутся уже у отобранных партий.
-"""
+The unit of a query is a GAME. Selection runs over its properties (result, length, how it
+ended), and positions are then taken from the selected games."""
 import os
 import re
 import numpy as np
 
 BOARDS_RE = re.compile(r"^boards_(\d+)\.(f16|fb)$")
 
-# Упакованные доски (.fb): все плоскости кодировщика бинарные, кроме счётчика
-# полуходов (halfmove/100). Строка = биты бинарных плоскостей + 80 чисел float16
-# этой плоскости: 1540 байт вместо 22 240. Строки, где «бинарная» плоскость
-# всё-таки не 0/1 (или -0.0), лежат целиком в boards_N.fb.raw.npz — без потерь.
+# Packed boards (.fb): every encoder plane is binary except the halfmove
+# counter (halfmove/100). A row = bits of the binary planes + 80 float16 numbers
+# of that plane: 1540 bytes instead of 22,240. Rows where a "binary" plane
+# is not 0/1 after all (or is -0.0) live whole in boards_N.fb.raw.npz — lossless.
 _SQ = 80
 _HM0, _HM1 = (8 * 17 + 1) * _SQ, (8 * 17 + 2) * _SQ
 _F16_ONE = int(np.float16(1.0).view(np.uint16))
-FB_BOARD_LEN = 139 * _SQ                # упаковка знает только эту кодировку
+FB_BOARD_LEN = 139 * _SQ                # packing knows only this encoding
 
 
 def _fb_layout(board_len):
@@ -47,7 +45,7 @@ def _fb_layout(board_len):
 
 
 def pack_boards(b):
-    """(m, board_len) float16 → (строки uint8 (m, stride), номера строк-исключений)."""
+    """(m, board_len) float16 → (uint8 rows (m, stride), indices of exception rows)."""
     b = np.ascontiguousarray(b, dtype=np.float16)
     u = b.view(np.uint16)
     binary = np.concatenate([u[:, :_HM0], u[:, _HM1:]], axis=1)
@@ -68,7 +66,7 @@ def unpack_boards(rows_u8, board_len):
 
 
 class BoardFile:
-    """Доски одного куска по индексу строки, в любом формате: bf[i] или bf[[i, j]]."""
+    """Boards of one chunk by row index, in any format: bf[i] or bf[[i, j]]."""
 
     def __init__(self, meta_path, board_len):
         base = meta_path.replace("meta_", "boards_")[:-len(".npz")]
@@ -84,7 +82,7 @@ class BoardFile:
 
 
 def read_board_rows(path, rows, board_len):
-    """Доски строк `rows` из файла кусков любого формата (.f16 или .fb)."""
+    """Boards of the rows `rows` from a chunk file of any format (.f16 or .fb)."""
     rows = np.asarray(rows, dtype=np.int64)
     if path.endswith(".f16"):
         n = os.path.getsize(path) // (2 * board_len)
@@ -104,14 +102,14 @@ def read_board_rows(path, rows, board_len):
                     out[j] = z["boards"][i]
     return out
 
-# Чем кончилась партия.
+# How the game ended.
 TERM_MATE = 0
 TERM_RESIGN = 1
-TERM_DRAW_RULE = 2      # ничья по правилам без уточнения (старые куски архива)
-TERM_LIMIT = 3          # упёрлась в max_game_length, исход по материалу
-TERM_ADJUDICATED = 4    # судья по материалу
-# Ничьи разделены по причине: пат, 50 ходов и недостаток материала — разные
-# диагнозы. В журнале до 16.09 все три печатались одним словом «пат».
+TERM_DRAW_RULE = 2      # draw by the rules, unspecified (old archive chunks)
+TERM_LIMIT = 3          # hit max_game_length, outcome by material
+TERM_ADJUDICATED = 4    # adjudicated by material
+# Draws are split by reason: stalemate, 50 moves and insufficient material are
+# different diagnoses. Before 16.09 all three were printed as one word, "stalemate".
 TERM_STALEMATE = 5
 TERM_FIFTY = 6
 TERM_REPETITION = 7
@@ -122,71 +120,71 @@ TERM_NAMES = {TERM_MATE: "мат", TERM_RESIGN: "сдача",
               TERM_STALEMATE: "пат", TERM_FIFTY: "50 ходов",
               TERM_REPETITION: "троекратное повторение",
               TERM_MATERIAL: "недостаток материала"}
-# draw_reason() в движке → TERM_*
+# draw_reason() in the engine → TERM_*
 DRAW_REASON_TO_TERM = {0: TERM_STALEMATE, 1: TERM_FIFTY,
                        2: TERM_REPETITION, 3: TERM_MATERIAL}
 
 SOURCE_SELFPLAY = 0
-SOURCE_MATCH = 1        # сеть против сети (eval.py; обычно 800 симуляций), сдачи нет
-SOURCE_FSF = 2          # сеть против движка
-SOURCE_HUMAN = 3        # партия человека, загружена из PGN — политики нет
-# Позиция из полного перебора дебюта: это НЕ партия, исхода у неё нет, в
-# root_q лежит оценка движка. Из статистики книги такие записи исключаются,
-# иначе 800 тысяч мнимых ничьих затопят настоящие исходы.
+SOURCE_MATCH = 1        # net vs net (eval.py; usually 800 simulations), no resignation
+SOURCE_FSF = 2          # net vs engine
+SOURCE_HUMAN = 3        # a human game loaded from PGN — no policy
+# A position from full opening enumeration: this is NOT a game, it has no
+# outcome, and root_q holds the engine evaluation. Such records are excluded
+# from book statistics, otherwise 800 thousand phantom draws flood the real outcomes.
 SOURCE_BOOK = 4
 SOURCE_NAMES = {0: "самоигра", 1: "матч сетей", 2: "против движка",
                 3: "человек", 4: "перебор дебюта"}
 
-# Столбцы позиции и их типы. Держим списком, чтобы читатель и писатель не
-# разъезжались.
+# Position columns and their types. Kept as a list so the reader and writer
+# do not drift apart.
 POS_COLS = {
-    "game": np.int32,     # в какую партию входит (индекс в таблице партий)
-    "ply": np.int16,      # номер полухода с начала партии, с нуля
-    "side": np.int8,      # кто ходит: 0 белые, 1 чёрные
-    "full": np.int8,      # 1 полный поиск, 0 быстрый (playout cap)
-    "root_q": np.float16, # оценка корня поиском, с точки зрения ходящего
-    "root_d": np.float16, # вероятность ничьей по поиску (-1 = не было)
-    # Сделанный ход, канонический индекс политики (-1 = неизвестен). Без него
-    # архив неполон: из него нельзя ни восстановить партию, ни собрать цель
-    # future-головы, которой нужен ход через два полухода.
+    "game": np.int32,     # which game it belongs to (index into the games table)
+    "ply": np.int16,      # half-move number from the start of the game, zero-based
+    "side": np.int8,      # side to move: 0 White, 1 Black
+    "full": np.int8,      # 1 full search, 0 fast (playout cap)
+    "root_q": np.float16, # root evaluation by the search, from the side to move's POV
+    "root_d": np.float16, # draw probability by the search (-1 = none)
+    # The move played, canonical policy index (-1 = unknown). Without it the
+    # archive is incomplete: neither the game can be restored nor the future-head
+    # target built, which needs the move two plies ahead.
     "move": np.int16,
-    # Тот же ход, но в координатах ДОСКИ: (откуда << 10) | (куда << 3) | превращение.
-    # Индекс политики для чёрных считается по перевёрнутой доске, поэтому назвать
-    # по нему ход человеческим языком нельзя — а по этому можно.
+    # The same move in BOARD coordinates: (from << 10) | (to << 3) | promotion.
+    # The policy index for Black is computed on the flipped board, so it cannot
+    # name the move in human terms — this one can.
     "move_raw": np.int32,
 }
 GAME_COLS = {
-    "result": np.int8,    # +1 победа белых, 0 ничья, -1 победа чёрных
-    "plies": np.int16,    # длина партии в полуходах
+    "result": np.int8,    # +1 White wins, 0 draw, -1 Black wins
+    "plies": np.int16,    # game length in plies
     "term": np.int8,      # TERM_*
-    "iter": np.int32,     # итерация обучения
-    # Откуда партия: SOURCE_*. У матчевых партий поиск глубже, чем в самоигре,
-    # и сдачи нет вовсе, поэтому метка value не может оказаться ложной сдачей.
-    # Но они OFF-POLICY: их играли другие чекпоинты, в живой буфер их лить нельзя.
+    "iter": np.int32,     # training iteration
+    # Where the game came from: SOURCE_*. Match games search deeper than self-play
+    # and have no resignation at all, so a value label cannot be a false resignation.
+    # But they are OFF-POLICY: other checkpoints played them, not the live buffer.
     "source": np.int8,
-    # Кто играл каждой стороной — индекс в массиве `names` из meta (-1 неизвестно).
+    # Who played each side — index into the `names` array from meta (-1 unknown).
     "white_id": np.int8,
     "black_id": np.int8,
-    "playthrough": np.int8,   # 1 = партия игралась без права сдаться
-    # Полуход, на котором сдача сработала бы: НОМЕР ПОЗИЦИИ, тот же, что в поле
-    # `ply` позиций, — чтобы можно было брать позиции после приговора одним
-    # сравнением. -1 = приговора не было.
+    "playthrough": np.int8,   # 1 = the game was played without the right to resign
+    # The ply at which resignation would have fired: the POSITION NUMBER, the same
+    # as in the `ply` field of positions, so positions after the verdict can be taken
+    # with one comparison. -1 = no verdict.
     "resign_ply": np.int16,
-    # Кто сдавался. Выводить из чётности полухода нельзя: счётчик в самоигре
-    # увеличивается ДО проверки порога, и чётность оказывается сдвинута.
-    "resign_side": np.int8,   # 0 белые, 1 чёрные, -1 приговора не было
+    # Who was resigning. It cannot be derived from the parity of the ply: the
+    # counter in self-play increments BEFORE the threshold check, so parity ends up
+    "resign_side": np.int8,   # shifted. 0 White, 1 Black, -1 no verdict.
 }
 
 
-# Открытые писатели — чтобы обработчик сигнала мог их закрыть. Иначе убитый
-# посреди итерации процесс оставлял boards_*.f16.tmp без meta, и вся сыгранная
-# с начала итерации самоигра пропадала.
+# Open writers — so a signal handler can close them. Otherwise a process killed
+# mid-iteration left boards_*.f16.tmp without meta, and everything played since
+# the start of the iteration was lost.
 _OPEN = []
 
 
 def close_open_writers():
-    """Закрыть все архивы, открытые ЭТИМ процессом. Возвращает (файлов, строк).
-    Зовётся из обработчика сигнала, поэтому ошибки глотает."""
+    """Close every archive opened by THIS process. Returns (files, rows).
+    Called from a signal handler, so it swallows errors."""
     saved = rows = 0
     for w in list(_OPEN):
         if w._pid != os.getpid():
@@ -202,17 +200,17 @@ def close_open_writers():
 
 
 class ArchiveWriter:
-    """Пишет одну итерацию. Доски дописываются сразу, столбцы копятся в списках
-    (они мелкие) и уходят в meta одним куском в close()."""
+    """Writes one iteration. Boards are appended immediately, columns accumulate in lists
+    (they are small) and go into meta as one piece in close()."""
 
     def __init__(self, directory, iteration, board_len, names=None):
         os.makedirs(directory, exist_ok=True)
         self.dir = directory
         self.iteration = int(iteration)
         self.board_len = int(board_len)
-        # Архив общий для всех линий: номер итерации в имени файла может быть уже
-        # занят другой линией, и os.replace молча затёр бы её партии. Номер в
-        # имени — только ключ пары boards/meta; настоящая итерация лежит в meta.
+        # The archive is shared by all lines: an iteration number in a file name may
+        # already be taken by another line, and os.replace would silently overwrite its
+        # games. The number in the name is only the key of a boards/meta pair; the real iteration is in meta.
         fid = self.iteration
         while any(os.path.exists(os.path.join(directory, f"{pre}_{fid:06d}{ext}"))
                   for pre, ext in (("boards", ".f16"), ("boards", ".f16.tmp"),
@@ -224,7 +222,7 @@ class ArchiveWriter:
         ext = ".fb" if self._packed else ".f16"
         self._boards_path = os.path.join(directory, f"boards_{fid:06d}{ext}")
         self._stride = _fb_layout(self.board_len)[2] if self._packed else 2 * self.board_len
-        self._raw = {}                       # строка → доска целиком (редкие исключения)
+        self._raw = {}                       # row → the whole board (rare exceptions)
         self._tmp = self._boards_path + ".tmp"
         self._f = open(self._tmp, "wb")
         self.pos = {k: [] for k in POS_COLS}
@@ -235,12 +233,12 @@ class ArchiveWriter:
         self._pid = os.getpid()
         self._closed = False
         _OPEN.append(self)
-        # Имена игроков (чекпоинтов). Хранятся строками один раз, в партиях
-        # лежат индексы — иначе имя повторялось бы у каждой позиции.
+        # Player (checkpoint) names. Stored as strings once, games hold indices —
+        # otherwise the name would repeat in every position.
         self.names = list(names or [])
 
     def name_id(self, name):
-        """Индекс имени, добавляя его при первой встрече."""
+        """Name index, adding the name on first sight."""
         if name is None:
             return -1
         if name not in self.names:
@@ -249,7 +247,7 @@ class ArchiveWriter:
 
     def add_game(self, result, plies, term, playthrough, resign_ply, resign_side=-1,
                  source=SOURCE_SELFPLAY, white_id=-1, black_id=-1):
-        """Завести партию и вернуть её индекс — его кладут в поле `game` позиций."""
+        """Create a game and return its index — it goes into the `game` field of positions."""
         self.games["result"].append(int(result))
         self.games["plies"].append(int(plies))
         self.games["term"].append(int(term))
@@ -287,16 +285,16 @@ class ArchiveWriter:
         self.pos["move_raw"].append(-1 if move_raw is None else move_raw)
 
     def close(self):
-        """Дописать meta и сделать файлы видимыми. Пустая итерация не
-        оставляет за собой ничего."""
+        """Append meta and make the files visible. An empty iteration leaves
+        nothing behind."""
         if self._closed:
             return 0
         self._closed = True
         if self in _OPEN:
             _OPEN.remove(self)
         self._f.close()
-        # Сигнал может прийти между записью доски и добавлением её столбцов:
-        # тогда строк в файле на одну больше, чем в колонках. Режем по общему.
+        # A signal can arrive between writing a board and adding its columns:
+        # then the file has one more row than the columns. We cut by the common length.
         n_cols = min([len(v) for v in self.pos.values()] + [len(self.pol_idx)])
         if n_cols < self.rows:
             os.truncate(self._tmp, n_cols * self._stride)
@@ -320,10 +318,10 @@ class ArchiveWriter:
         for k, dt in GAME_COLS.items():
             out["g_" + k] = np.asarray(self.games[k], dtype=dt)
         meta = os.path.join(self.dir, f"meta_{self.file_id:06d}.npz")
-        tmp_meta = meta + ".tmp.npz"        # savez сам добавляет .npz, если его нет
+        tmp_meta = meta + ".tmp.npz"        # savez appends .npz itself if it is missing
         np.savez(tmp_meta, **out)
-        # Сначала meta, потом доски: читатель перечисляет куски по boards_*, и
-        # пока этого файла нет, незаконченная пара ему не попадётся.
+        # meta first, then boards: the reader enumerates chunks by boards_*, and while
+        # this file does not exist an unfinished pair will not be found.
         os.replace(tmp_meta, meta)
         if self._raw:
             rr = sorted(self._raw)
@@ -335,13 +333,13 @@ class ArchiveWriter:
 
 
 class Archive:
-    """Чтение и отбор. Столбцы и политика держатся в памяти (столбцы позиций
-    ~18 байт на позицию), доски не читаются, пока их не попросят: `boards()`
-    берёт только выбранные строки через memmap."""
+    """Reading and selection. Columns and policy are kept in memory (position columns
+    ~18 bytes per position), boards are not read until asked for: `boards()`
+    takes only the selected rows through memmap."""
 
     def __init__(self, directory):
         self.dir = directory
-        self.shards = []            # (номер из имени файла, путь к доскам, dict столбцов meta)
+        self.shards = []            # (number from the file name, path to the boards, dict of meta columns)
         games = {k: [] for k in GAME_COLS}
         pos = {k: [] for k in POS_COLS}
         shard_id, row_in_shard, game_off = [], [], 0
@@ -350,15 +348,15 @@ class Archive:
         for si, name in enumerate(names):
             it = int(BOARDS_RE.match(name).group(1))
             meta_path = os.path.join(directory, f"meta_{it:06d}.npz")
-            # Кусок в процессе перевода в .fb лежит в обоих форматах — берём один.
+            # A chunk being converted to .fb exists in both formats — take one.
             if name.endswith(".f16") and os.path.exists(os.path.join(directory, f"boards_{it:06d}.fb")):
                 continue
             if not os.path.exists(meta_path):
                 continue
             with np.load(meta_path) as z:
                 m = {k: z[k] for k in z.files}
-            # Куски, записанные до появления столбца, читаются как «неизвестно»,
-            # а не ломают чтение всего архива.
+            # Chunks written before the column appeared are read as "unknown"
+            # rather than breaking the reading of the whole archive.
             n_rows = m["game"].shape[0]
             for col, dt in POS_COLS.items():
                 if col not in m:
@@ -372,7 +370,7 @@ class Archive:
                 pos[k].append(m[k])
             for k in GAME_COLS:
                 games[k].append(m["g_" + k])
-            # Индексы партий локальны для куска — сдвигаем в сквозную нумерацию.
+            # Game indices are local to the chunk — we shift them into global numbering.
             pos["game"][-1] = pos["game"][-1].astype(np.int64) + game_off
             game_off += m["g_result"].shape[0]
             shard_id.append(np.full(n, len(self.shards) - 1, dtype=np.int32))
@@ -385,22 +383,21 @@ class Archive:
         self._row = np.concatenate(row_in_shard)
         self.board_len = int(self.shards[0][2]["board_len"][0])
 
-    # ── отбор ────────────────────────────────────────────────────────────────
+    # ── selection ────────────────────────────────────────────────────────────
 
     def games_where(self, result=None, term=None, min_plies=None, max_plies=None,
                     plies=None, moves=None, playthrough=None, iters=None,
                     false_resign=None, decisive=None, source=None):
-        """Маска по партиям.
+        """Mask over games.
 
-        result      +1 / 0 / -1 либо список
-        term        TERM_* либо список
-        moves       номер ПОЛНОГО хода, на котором партия кончилась (34 → 67-68
-                    полуходов); можно диапазон (a, b)
-        plies       точная длина в полуходах, число или (a, b)
-        decisive    True — только результативные
-        false_resign True — доигранные партии, где приговор о сдаче оказался
-                    неверным (сторона не проиграла)
-        """
+        result      +1 / 0 / -1 or a list
+        term        TERM_* or a list
+        moves       the number of the FULL move on which the game ended (34 → 67-68
+                    plies); a range (a, b) is allowed
+        plies       exact length in plies, a number or (a, b)
+        decisive    True — decisive games only
+        false_resign True — played-out games where the resign verdict turned out
+                    wrong (the side did not lose)"""
         m = np.ones(self.g["result"].shape[0], dtype=bool)
         def _in(col, val):
             nonlocal m
@@ -425,10 +422,10 @@ class Archive:
             m &= (self.g["plies"] >= lo) & (self.g["plies"] <= hi)
         if moves is not None:
             lo, hi = moves if isinstance(moves, (tuple, list)) else (moves, moves)
-            # Ход n — это полуходы 2n-1 и 2n.
+            # Move n is plies 2n-1 and 2n.
             m &= (self.g["plies"] >= 2 * lo - 1) & (self.g["plies"] <= 2 * hi)
         if false_resign:
-            # Приговор верен, если приговорённая сторона и правда проиграла.
+            # The verdict is correct if the condemned side really lost.
             side = self.g["resign_side"]
             verdict_ok = np.where(side == 0, self.g["result"] < 0,
                                   self.g["result"] > 0)
@@ -438,9 +435,8 @@ class Archive:
 
     def positions_where(self, game_mask=None, full=None, side=None,
                         min_ply=None, max_ply=None, outcome=None):
-        """Маска по позициям. `outcome` — исход с точки зрения ТОГО, КТО ХОДИТ:
-        "win" / "loss" / "draw"; так отбираются «выигранные»/«проигранные»
-        позиции независимо от цвета."""
+        """Mask over positions. `outcome` is the result from the POV of THE SIDE THAT MOVES:
+        "win" / "loss" / "draw"; this way "won"/"lost" positions are selected regardless of colour."""
         m = np.ones(self.p["game"].shape[0], dtype=bool)
         if game_mask is not None:
             m &= game_mask[self.p["game"]]
@@ -454,23 +450,23 @@ class Archive:
             m &= self.p["ply"] <= max_ply
         if outcome is not None:
             r = self.g["result"][self.p["game"]]
-            pov = np.where(self.p["side"] == 0, r, -r)   # исход глазами ходящего
+            pov = np.where(self.p["side"] == 0, r, -r)   # outcome from the side to move's POV
             m &= {"win": pov > 0, "loss": pov < 0, "draw": pov == 0}[outcome]
         return m
 
-    # ── чтение ───────────────────────────────────────────────────────────────
+    # ── reading ──────────────────────────────────────────────────────────────
 
     def boards(self, mask, batch=8192):
-        """Доски выбранных позиций, (k, board_len) float16. Читается через
-        memmap по кускам: в ОЗУ оказывается только результат, сам архив может
-        быть сколь угодно больше памяти."""
+        """Boards of the selected positions, (k, board_len) float16. Read through
+        memmap in chunks: only the result lands in RAM, the archive itself can be
+        arbitrarily larger than memory."""
         idx = np.flatnonzero(mask)
         out = np.empty((idx.size, self.board_len), dtype=np.float16)
         for si in np.unique(self._shard[idx]):
             sel = idx[self._shard[idx] == si]
             path = self.shards[si][1]
             local = self._row[sel]
-            order = np.argsort(local)          # последовательное чтение с диска
+            order = np.argsort(local)          # sequential reading from disk
             dest = np.flatnonzero(np.isin(idx, sel))
             for a in range(0, order.size, batch):
                 sl = order[a:a + batch]
@@ -478,7 +474,7 @@ class Archive:
         return out
 
     def policy(self, mask):
-        """Разреженная политика выбранных позиций: список пар (индексы, веса)."""
+        """Sparse policy of the selected positions: a list of pairs (indices, weights)."""
         idx = np.flatnonzero(mask)
         out = []
         for si in np.unique(self._shard[idx]):
@@ -490,46 +486,45 @@ class Archive:
                 out.append((pi[k], pv[k]))
         return out
 
-    # ── база данных: поиск по позиции ────────────────────────────────────────
+    # ── database: lookup by position ─────────────────────────────────────────
 
     def position_keys(self, mask=None):
-        """Ключ позиции для каждой строки: хеш ТОЛЬКО расстановки фигур, без
-        истории и без счётчиков. Две записи с одним ключом — это одна и та же
-        позиция на доске, пришедшая из разных партий."""
+        """Position key for every row: a hash of the piece placement ONLY, without
+        history and without counters. Two records with one key are the same position
+        on the board reached from different games."""
         import hashlib
         idx = np.flatnonzero(mask) if mask is not None else np.arange(
             self.p["game"].shape[0])
         b = self.boards(np.isin(np.arange(self.p["game"].shape[0]), idx))
-        piece_planes = 16 * 80          # 8 наших + 8 чужих, текущая позиция
+        piece_planes = 16 * 80          # 8 own + 8 opponent, current position
         return idx, np.array([hashlib.blake2b(row[:piece_planes].tobytes(),
                                               digest_size=8).digest()
                               for row in b])
 
     def book_from(self, mask=None, min_games=2):
-        """Дебютная/эндшпильная книга, выведенная из партий.
+        """Opening/endgame book derived from the games.
 
-        Для каждой позиции, встреченной хотя бы `min_games` раз: какие ходы из
-        неё делались, сколько раз и с какой разбивкой побед/ничьих/поражений.
-        Это не список чужих рекомендаций, а статистика того, что действительно
-        игралось и чем кончилось — как эксплорер на шахматных сайтах.
+        For every position seen at least `min_games` times: which moves were played from
+        it, how many times and with what split of wins/draws/losses.
+        This is not a list of someone's recommendations but statistics of what was actually
+        played and how it ended — like the explorer on chess websites.
 
-        Всё считается С ТОЧКИ ЗРЕНИЯ СТОРОНЫ, КОТОРАЯ ХОДИТ: «победа» в записи
-        хода чёрных означает победу чёрных. Иначе смешивать ходы обоих цветов в
-        одной таблице нельзя.
+        Everything is counted FROM THE POV OF THE SIDE THAT MOVES: a "win" in a Black move
+        record means a Black win. Otherwise moves of both colours cannot be mixed in
+        one table.
 
-        Возвращает: ключ позиции → {"n", "w","d","l", "side",
-        "moves": {ход_в_координатах_доски: {"n","w","d","l"}}}.
-        """
+        Returns: position key → {"n", "w","d","l", "side",
+        "moves": {move_in_board_coordinates: {"n","w","d","l"}}}."""
         if mask is None:
             mask = np.ones(self.p["game"].shape[0], dtype=bool)
-        # Записи перебора исхода не имеют — в статистике они были бы ничьими.
+        # Enumeration records have no outcome — in statistics they would count as draws.
         mask = mask & (self.g["source"][self.p["game"]] != SOURCE_BOOK)
         idx, keys = self.position_keys(mask)
         side = self.p["side"][idx]
         raw = self.p["move_raw"][idx]
         move_idx = self.p["move"][idx]
         res = self.g["result"][self.p["game"][idx]]
-        pov = np.where(side == 0, res, -res)        # исход глазами ходящего
+        pov = np.where(side == 0, res, -res)        # outcome from the side to move's POV
         out = {}
         for i, k in enumerate(keys):
             e = out.setdefault(k, {"n": 0, "w": 0, "d": 0, "l": 0,
@@ -539,8 +534,8 @@ class Archive:
             e[kind] += 1
             mv = int(raw[i])
             if mv < 0:
-                # Куски до появления столбца: ход восстанавливается из
-                # канонического индекса, кроме превращений.
+                # Chunks from before the column: the move is reconstructed from the
+                # canonical index, except promotions.
                 mv = idx_to_move(move_idx[i], side[i])
                 if mv is None:
                     continue
@@ -564,12 +559,12 @@ class Archive:
         return "\n".join(lines).replace(",", " ")
 def archive_moves(directory, moves, result, source, white="?", black="?",
                   engine=None, iteration=None):
-    """Записать одну партию по списку ходов UCI. Возвращает число позиций.
+    """Record one game from a list of UCI moves. Returns the number of positions.
 
-    Общий путь для всего, что играет партии, но не считает распределение
-    визитов: часы, CLI, GUI, импорт PGN. Политики у таких позиций нет.
-    Нелегальный ход обрывает запись: лучше пропустить партию, чем записать
-    мусор."""
+    The common path for everything that plays games but does not compute a visit
+    distribution: timed play, CLI, GUI, PGN import. Such positions have no policy.
+    An illegal move aborts the recording: better to skip a game than to write
+    garbage."""
     import time as _t
     from capablanca_engine import CapablancaEngine
     eng = engine or CapablancaEngine()
@@ -611,21 +606,20 @@ def _uci_to_move(eng, uci):
 
 
 def idx_to_move(idx, side):
-    """Канонический индекс политики → ход в координатах доски.
+    """Canonical policy index → move in board coordinates.
 
-    Обычный ход кодируется как `откуда * 80 + куда` по доске, повёрнутой к
-    ходящему, поэтому обратим: развернуть обратно при side == 1. Превращения
-    (индекс ≥ 6400) хранят только вертикали, не поля, и восстановлению не
-    подлежат — для них возвращается None.
+    A normal move is encoded as `from * 80 + to` on the board rotated towards
+    the side to move, so it is reversible: mirror back when side == 1. Promotions
+    (index ≥ 6400) store only files, not squares, and cannot be restored — None is
+    returned for them.
 
-    Нужно, чтобы назвать ходы в кусках архива, записанных до появления столбца
-    `move_raw`: там индекс есть, а координаты доски — нет.
-    """
+    Needed to name moves in archive chunks written before the `move_raw` column
+    existed: there the index is present, the board coordinates are not."""
     idx = int(idx)
     if idx < 0 or idx >= 6400:
         return None
     f, t = idx // 80, idx % 80
-    if side == 1:                       # развернуть канонический поворот
+    if side == 1:                       # undo the canonical flip
         f = (7 - f // 10) * 10 + f % 10
         t = (7 - t // 10) * 10 + t % 10
     return (f << 10) | (t << 3)
@@ -635,8 +629,8 @@ PROMO_CHARS = [None, None, 'n', 'b', 'r', 'q', 'a', 'c']
 
 
 def move_to_uci(m):
-    """Ход в координатах доски → строка вида e2e4 / f7f8q. Доска 10 клеток в
-    ширину, поэтому поле = ряд*10 + вертикаль."""
+    """Move in board coordinates → a string like e2e4 / f7f8q. The board is 10 squares
+    wide, so a square = rank*10 + file."""
     if m is None or m < 0:
         return "?"
     promo = m & 0b111
@@ -644,7 +638,7 @@ def move_to_uci(m):
     f = (m >> 10) & 0x7F
     s = (f"{chr(ord('a') + f % 10)}{f // 10 + 1}"
          f"{chr(ord('a') + t % 10)}{t // 10 + 1}")
-    # Код превращения = индекс фигуры ПЛЮС ОДИН (2 конь … 7 канцлер), поэтому
-    # строка начинается с двух пустых мест. Сдвинутая на единицу таблица
-    # называла коня слоном, а канцлера теряла молча.
+    # The promotion code = piece index PLUS ONE (2 knight … 7 chancellor), so the
+    # string starts with two empty slots. A table shifted by one called a knight a
+    # bishop and silently lost the chancellor.
     return s + PROMO_CHARS[promo] if 0 < promo < len(PROMO_CHARS) else s

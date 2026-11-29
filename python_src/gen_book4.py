@@ -1,16 +1,15 @@
 #!/usr/bin/env python
-"""Полный перебор первых N полуходов с оценкой движка.
+"""Full enumeration of the first N plies with the engine evaluation.
 
     python gen_book4.py book4.jsonl --plies 4 --nodes 1000000 --threads 12
 
-Позиций после 4 полуходов ровно 812 341 (ветвление 28 → 28 → 32.2 → 32.2).
-Пишется построчно в jsonl и возобновляется с места обрыва: шестнадцать часов
-работы нельзя ставить на то, что ничего не случится.
+There are exactly 812,341 positions after 4 plies (branching 28 → 28 → 32.2 → 32.2).
+Written line by line into jsonl and resumed from the break point: sixteen hours of
+work cannot be staked on nothing happening.
 
-Оценка — NNUE (+417 Elo к классической по замеру на 24 партиях). Без неё
-движок в капабланке считает классикой, и прежняя книга на 2 полухода этим и
-страдала: направление оценок было верным, масштаб враньём.
-"""
+The evaluation is NNUE (+417 Elo over the classical one, measured on 24 games). Without it
+the Capablanca engine evaluates classically, and the old 2-ply book suffered from exactly
+that: the direction of the evaluations was right, the scale was a lie."""
 import argparse, json, os, subprocess, sys, time
 import multiprocessing as mp
 
@@ -22,7 +21,7 @@ FSF = os.path.join(HERE, "fairy-stockfish-largeboard_x86-64-bmi2")
 NET = os.path.join(HERE, "capablanca-bb644ef32758.nnue")
 
 
-_PROMO = [None, None, 'n', 'b', 'r', 'q', 'a', 'c']   # код = индекс фигуры + 1
+_PROMO = [None, None, 'n', 'b', 'r', 'q', 'a', 'c']   # code = piece index + 1
 
 
 def uci(m):

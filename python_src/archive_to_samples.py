@@ -1,24 +1,23 @@
-"""Пересборка обучающих образцов из архива.
+"""Rebuilding training samples from the archive.
 
-Архив хранит ФАКТЫ (исход партии, оценка корня, сделанный ход), а не готовые
-цели. Здесь факты превращаются обратно в то, чем кормят сеть, — по тем же
-формулам, что и самоигра. Смысл в том, что цель ПЕРЕСЧИТЫВАЕТСЯ: можно взять
-другой `value_q_weight`, другую нормировку MLH, другой набор партий, и всё это
-не требует переигрывать ни одной партии.
+The archive stores FACTS (game result, root evaluation, the move played), not ready-made
+targets. Here the facts are turned back into what the network is fed — with the same
+formulas as self-play. The point is that the target is RECOMPUTED: you can take
+a different `value_q_weight`, a different MLH normalisation, a different set of games, and none of that
+requires replaying a single game.
 
-Формулы обязаны совпадать с `_finish` в train.py. Проверяется это не чтением, а
-сверкой: `--verify` берёт настоящий кусок буфера за ту же итерацию и сравнивает
-побайтово. Разошлись — значит формулы разъехались.
+The formulas must match `_finish` in train.py. This is checked not by reading but by
+comparison: `--verify` takes a real buffer chunk for the same iteration and compares it
+byte by byte. A mismatch means the formulas have drifted apart.
 
-Осторожно с отбором. Буфер обучения должен быть примерно ON-POLICY, то есть
-состоять из партий, сыгранных ТЕКУЩЕЙ сетью. Набор, отобранный из архива, —
-это уже обучение с учителем на неподвижных данных: сеть сойдётся к тому, кто
-эти партии играл, и перестанет расти. И отдельно опасен отбор ПО ИСХОДУ: если
-оставить только победы, цель value везде +1, и голова разучится отличать
-выигранную позицию от проигранной. Безопасно отбирать по признакам, не
-связанным с меткой (итерация, полный ли поиск, доигранная ли партия) — а брать
-только победы или только маты можно лишь как ДОБАВКУ к обычному буферу.
-"""
+Careful with selection. The training buffer should be roughly ON-POLICY, i.e.
+consist of games played by the CURRENT network. A set selected from the archive is
+already supervised learning on frozen data: the network will converge to whoever
+played those games and stop growing. Selecting BY OUTCOME is separately dangerous: if
+you keep only wins, the value target is +1 everywhere and the head will unlearn how to tell
+a won position from a lost one. It is safe to select by features unrelated to the
+label (iteration, whether the search was full, whether the game was played out) — while
+taking only wins or only mates is fine only as an ADDITION to the normal buffer."""
 import argparse
 import os
 import sys
@@ -29,11 +28,11 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import archive as A         # noqa: E402
 import buffer_io            # noqa: E402
 
-MLH_PLY_NORM = 200.0        # как в train.py
+MLH_PLY_NORM = 200.0        # as in train.py
 
 
 def build(ar, pos_mask, value_q_weight=0.25, mlh_norm=MLH_PLY_NORM):
-    """Образцы в формате буфера: (доска, (idx, val), value, mlh, future, draw)."""
+    """Samples in the buffer format: (board, (idx, val), value, mlh, future, draw)."""
     idx = np.flatnonzero(pos_mask)
     boards = ar.boards(pos_mask)
     pol = ar.policy(pos_mask)
@@ -46,7 +45,7 @@ def build(ar, pos_mask, value_q_weight=0.25, mlh_norm=MLH_PLY_NORM):
     result = ar.g["result"][game].astype(np.float32)
     plies = ar.g["plies"][game].astype(np.int32)
 
-    # z — исход глазами того, кто ходит.
+    # z — the outcome from the side to move's POV.
     z = np.where(side == 0, result, -result)
     v = z.copy()
     draw = np.full(z.shape, -1.0, dtype=np.float32)
@@ -59,9 +58,9 @@ def build(ar, pos_mask, value_q_weight=0.25, mlh_norm=MLH_PLY_NORM):
 
     mlh = np.minimum(1.0, np.maximum(0, plies - ply) / mlh_norm)
 
-    # future — ход через два полухода В ТОЙ ЖЕ партии. Позиции идут по порядку,
-    # поэтому сосед через две строки годится, только если он из той же партии и
-    # действительно на два полухода дальше: быстрые позиции могли быть отсеяны.
+    # future — the move two plies ahead IN THE SAME game. Positions come in order,
+    # so a neighbour two rows away qualifies only if it is from the same game and
+    # really two plies ahead: fast positions could have been filtered out.
     future = np.full(idx.shape, -1, dtype=np.int64)
     key = {(int(g), int(p)): i for i, (g, p) in enumerate(zip(game, ply))}
     for i, (g, p) in enumerate(zip(game, ply)):
@@ -86,7 +85,7 @@ def main():
 
     ar = A.Archive(args.dir)
     gm = ar.games_where(iters=args.iters)
-    # В буфер обучения идут ТОЛЬКО позиции полного поиска — как в самоигре.
+    # ONLY full-search positions go into the training buffer — as in self-play.
     pm = ar.positions_where(gm, full=True)
     print(f"{int(gm.sum())} партий, {int(pm.sum())} позиций полного поиска")
     samples = build(ar, pm, args.value_q_weight)

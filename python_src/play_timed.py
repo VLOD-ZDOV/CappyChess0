@@ -1,22 +1,21 @@
 #!/usr/bin/env python
-"""Партия по часам: сеть против Fairy-Stockfish, с настоящим контролем времени.
+"""A timed game: the network against Fairy-Stockfish, with real time control.
 
-Время считает СУДЬЯ, а не участники: он замеряет по настенным часам, сколько
-прошло от просьбы «ходи» до полученного хода, вычитает это из часов той стороны
-и добавляет прибавку. Так устроены все турнирные менеджеры движков — иначе
-подсудимый ведёт протокол сам.
+Time is counted by the ARBITER, not the players: it measures on a wall clock how much
+time passed from the "move" request to the move received, subtracts it from that side's clock
+and adds the increment. That is how all engine tournament managers work — otherwise
+the defendant keeps the record himself.
 
-Сеть ходит тем же Rust-поиском, что и во всех наших матчах (UltraFastMCTS),
-меняется только условие остановки: вместо «сделай N симуляций» — «думай до
-срока». Сколько симуляций влезет в бюджет, оценивается по фактической скорости
-предыдущих ходов и уточняется по ходу партии.
+The network moves with the same Rust search as in all our matches (UltraFastMCTS);
+only the stopping condition changes: instead of "do N simulations" — "think until
+the deadline". How many simulations fit the budget is estimated from the actual speed
+of previous moves and refined as the game goes.
 
     python play_timed.py <weights.pth> --tc 180+2 --nn-side white
 
-Оговорка о честности: у нашей стороны есть постоянная плата за ход (поднять
-дерево, собрать первую пачку, дождаться видеокарты), которой нет у движка на
-C++. В блице она весит больше, чем в рапиде.
-"""
+A note on honesty: our side has a constant per-move cost (raise the tree,
+collect the first batch, wait for the GPU) that a C++ engine does not have. In blitz it
+weighs more than in rapid."""
 import argparse
 import os
 import sys
@@ -37,14 +36,14 @@ FSF_DEFAULT = os.path.join(os.path.dirname(os.path.abspath(__file__)),
 
 
 class TimedFSF(FairyStockfishWrapper):
-    """Тот же движок, но по часам: получает остатки на обоих и сам решает,
-    сколько думать. Распределение бюджета — его родной режим, он это умеет."""
+    """The same engine, but on the clock: it gets the remaining time on both sides and decides
+    itself how long to think. Budget allocation is its native mode, it knows how."""
 
     def __init__(self, path: str, threads: int = 4, hash_mb: int = 256):
         super().__init__(path)
-        # Сколько ядер даём сопернику — часть условий матча, её надо объявлять
-        # вместе с результатом: наша сторона считает на видеокарте, его — на
-        # процессоре, и «равное железо» тут вопрос договорённости, а не факта.
+        # How many cores we give the opponent is part of the match conditions and must be declared
+        # with the result: our side computes on the GPU, theirs on the
+        # CPU, and "equal hardware" here is a matter of agreement, not of fact.
         self.send(f"setoption name Threads value {threads}")
         self.send(f"setoption name Hash value {hash_mb}")
         self.send("isready")
@@ -62,17 +61,17 @@ class TimedFSF(FairyStockfishWrapper):
 
 
 def budget_seconds(remaining: float, inc: float, moves_made: int) -> float:
-    """Сколько думать над ходом. Классическое правило: доля остатка плюс почти
-    вся прибавка. В дебюте чуть скромнее — там цена ошибки ниже, а позиций,
-    которые сеть уже видела в self-play, больше."""
+    """How long to think about a move. The classical rule: a share of the remainder plus almost
+    the whole increment. In the opening a bit more modestly — the cost of a mistake is lower there, and
+    there are more positions the network has already seen in self-play."""
     share = 30.0 if moves_made > 12 else 40.0
     t = remaining / share + inc * 0.8
     return max(0.05, min(t, remaining * 0.4))
 
 
 def save_pgn(path, history, result, nn_side, tc, threads):
-    """PGN с ходами в UCI: его читает и наш gui.py (кнопка «Открыть партию»), и
-    разбор партий на pychess.org, если указать вариант капабланка."""
+    """PGN with moves in UCI: it is read both by our gui.py (the "Open game" button) and by
+    game analysis on pychess.org, if the Capablanca variant is selected."""
     import datetime
     white = "CapablancaNet" if nn_side == 0 else "Fairy-Stockfish"
     black = "Fairy-Stockfish" if nn_side == 0 else "CapablancaNet"
@@ -122,9 +121,9 @@ def main():
     sd = ck.get("model", ck)
     net = build_net_from_state_dict(sd)
     net = net[0] if isinstance(net, tuple) else net
-    # build_net_from_state_dict только СТРОИТ архитектуру, веса грузит вызывающий.
-    # Пропустить этот шаг — играть случайной сетью, причём молча: ошибок не будет,
-    # просто ходы окажутся бессмысленными.
+    # build_net_from_state_dict only BUILDS the architecture; the caller loads the weights.
+    # Skip this step and you play with a random network, silently: there are no errors,
+    # the moves are just meaningless.
     res = net.load_state_dict(sd, strict=False)
     if res.missing_keys or res.unexpected_keys:
         sys.exit(f"веса не сошлись: пропущено {len(res.missing_keys)}, "
@@ -137,9 +136,9 @@ def main():
 
     engine = CapablancaEngine()
     nn_side = 0 if a.nn_side == "white" else 1
-    clock = [base, base]                       # часы белых и чёрных
+    clock = [base, base]                       # white and black clocks
     history: List[str] = []
-    rate = 300.0                               # симуляций в секунду, уточняется по ходу
+    rate = 300.0                               # simulations per second, refined as it goes
     print(f"Контроль {base:.0f}+{inc:.0f}, сеть играет "
           f"{'белыми' if nn_side == 0 else 'чёрными'}, "
           f"соперник — Fairy-Stockfish на {a.fsf_threads} ядрах")

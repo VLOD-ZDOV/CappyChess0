@@ -1,21 +1,20 @@
 #!/usr/bin/env python
-"""Загрузка партий из PGN (или простого списка ходов) в архив.
+"""Loading games from PGN (or a plain list of moves) into the archive.
 
-    python import_pgn.py checkpoints_v11/archive мои_партии.pgn [ещё.pgn ...]
+    python import_pgn.py checkpoints_v11/archive games.pgn [more.pgn ...]
 
-Зачем отдельным путём: партии, сыгранные человеком в GUI или взятые со стороны,
-приходят как список ходов — без распределения визитов и без оценок поиска. Их
-нельзя использовать как цель для политики, зато они полноценны как ЗАПИСЬ
-ПАРТИИ: позиция, сделанный ход, исход. Этого хватает и для книги, и для
-статистики, и для отбора позиций.
+Why a separate path: games played by a human in the GUI or taken from outside
+arrive as a list of moves — without a visit distribution and without search evaluations. They
+cannot be used as a policy target, but they are a full GAME RECORD:
+position, move played, result. That is enough for the book, for statistics and for
+position selection.
 
-Поэтому они помечаются `source = человек`, а политика у них пустая — читатель
-архива видит это сразу и не спутает их с самоигрой.
+So they are marked as source = human, and their policy is empty — a reader of the
+archive sees it at once and will not confuse them with self-play.
 
-Формат разбирается тот же, что понимает GUI: берутся токены, похожие на ход UCI
-(`e2e4`, `f7f8q`), а номера ходов, заголовки в квадратных скобках, комментарии и
-знаки результата пропускаются.
-"""
+The format parsed is the one the GUI understands: tokens that look like a UCI move
+(`e2e4`, `f7f8q`) are taken, while move numbers, bracket headers, comments and
+result signs are skipped."""
 import os
 import re
 import sys
@@ -31,9 +30,9 @@ RESULT = {"1-0": 1, "0-1": -1, "1/2-1/2": 0, "½-½": 0, "*": None}
 
 
 def parse(text):
-    """→ список (ходы, результат). Партии разделяются строкой результата."""
+    """→ a list of (moves, result). Games are separated by the result line."""
     games, moves, result = [], [], None
-    text = re.sub(r"\{[^}]*\}", " ", text)          # комментарии
+    text = re.sub(r"\{[^}]*\}", " ", text)          # comments
     for tok in text.split():
         if tok.startswith("["):
             continue

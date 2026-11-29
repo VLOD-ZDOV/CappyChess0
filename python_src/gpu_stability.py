@@ -1,21 +1,20 @@
-"""Тихие ошибки вычислений на текущей кривой частота/напряжение карты.
+"""Silent computation errors at the current GPU frequency/voltage curve.
 
-Одно и то же вычисление на фиксированных входах в детерминированном режиме.
-На исправном железе каждый повтор совпадает с первым бит в бит; любое
-расхождение — ошибка вычисления, а не особенность кода. Нужен после каждой
-правки кривой или разгона: пограничная точка андервольта в играх работает, а
-под длительной тензорной нагрузкой даёт не падение, а испорченные числа.
+The same computation on fixed inputs in a deterministic mode.
+On healthy hardware every repeat matches the first bit for bit; any
+discrepancy is a computation error, not a code quirk. Needed after every
+curve change or overclock: a borderline undervolt point works in games but
+under sustained tensor load it does not crash — it produces corrupted numbers.
 
     python gpu_stability.py checkpoints_v9/latest.pth checkpoints_v9/buffer.npz
-    python gpu_stability.py ... --gemm-seconds 1200 --net-seconds 600   # долгий
+    python gpu_stability.py ... --gemm-seconds 1200 --net-seconds 600   # long
 
-Два теста: большое матричное умножение в bf16 на тензорных ядрах и прямой
-проход самой сети по позициям из буфера. Короткий прогон ловит заметную
-нестабильность; редкие ошибки проявляются на прогретой карте за десятки минут.
+Two tests: a large matrix multiplication in bf16 on tensor cores and a forward
+pass of the network over buffer positions. A short run catches noticeable
+instability; rare errors show up on a warm card over tens of minutes.
 
-Пример прогона вместе с обучением: 6335 повторов GEMM и 1395 прогонов сети —
-0 расхождений.
-"""
+An example run alongside training: 6335 GEMM repeats and 1395 network runs —
+0 discrepancies."""
 import argparse
 import os
 import sys
@@ -77,8 +76,8 @@ def main():
     net, sd = build_net_from_state_dict(pick_state_dict(raw, which))
     res = net.load_state_dict(sd, strict=False)
     if res.missing_keys or res.unexpected_keys:
-        # Сеть со случайными весами тоже детерминирована, но тест тогда
-        # гоняет не ту нагрузку — лучше остановиться.
+        # A network with random weights is deterministic too, but then the test
+        # runs the wrong load — better to stop.
         sys.exit(f"{path}: не сошлись веса, пропущено {len(res.missing_keys)}, "
                  f"лишних {len(res.unexpected_keys)}")
     net = net.to(dev).eval()

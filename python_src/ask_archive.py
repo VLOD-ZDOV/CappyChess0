@@ -1,15 +1,14 @@
 #!/usr/bin/env python
-"""Запросы к архиву самоигры из командной строки.
+"""Command-line queries to the self-play archive.
 
     python ask_archive.py checkpoints_v11/archive
-    python ask_archive.py <архив> --result -1 --moves 34
-    python ask_archive.py <архив> --term мат --max-plies 40 --pgn wins.pgn
-    python ask_archive.py <архив> --outcome loss --full --export loss.npz
+    python ask_archive.py <archive> --result -1 --moves 34
+    python ask_archive.py <archive> --term мат --max-plies 40 --pgn wins.pgn
+    python ask_archive.py <archive> --outcome loss --full --export loss.npz
 
-Отбор идёт в два шага: сначала партии по их свойствам, потом позиции внутри
-отобранных партий. Доски читаются только у того, что действительно попросили,
-поэтому запрос к архиву в сотни гигабайт стоит столько же, сколько к маленькому.
-"""
+Selection runs in two steps: first games by their properties, then positions inside
+the selected games. Boards are read only for what was actually asked for,
+so a query against an archive of hundreds of gigabytes costs as much as against a small one."""
 import argparse
 import os
 import sys
@@ -24,7 +23,7 @@ TERMS = {"мат": A.TERM_MATE, "сдача": A.TERM_RESIGN, "ничья": A.TER
 
 
 def pair(s):
-    """`34` или `20-40` — одиночное значение либо диапазон."""
+    """`34` or `20-40` — a single value or a range."""
     if "-" in s.lstrip("-"):
         a, b = s.split("-", 1) if not s.startswith("-") else (s, s)
         return (int(a), int(b))
@@ -105,8 +104,8 @@ def main():
     if args.book:
         book = ar.book_from(pm, min_games=args.book)
         print(f"\nкнига: {len(book)} позиций, встреченных ≥{args.book} раз")
-        # Всё — глазами стороны, которая ходит: иначе ходы белых и чёрных в
-        # одной таблице несопоставимы.
+        # Everything is from the side to move's POV: otherwise White's and Black's moves in
+        # one table are incomparable.
         top = sorted(book.items(), key=lambda kv: -kv[1]["n"])[:args.book_positions]
         for pi, (k, e) in enumerate(top, 1):
             who = "белые" if e["side"] == 0 else "чёрные"

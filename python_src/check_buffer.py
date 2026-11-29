@@ -28,8 +28,8 @@ def main() -> None:
         legacy = path[:-4] + ".pkl"
         if os.path.exists(legacy):
             path = legacy
-    # После перевода на куски buffer.npz переименован — буфер тогда в
-    # соседнем buffer_chunks/, и это не «не найден».
+    # After the move to chunks buffer.npz was renamed — the buffer is then in
+    # the neighbouring buffer_chunks/, and that is not "not found".
     chunks = os.path.join(os.path.dirname(path) or ".", "buffer_chunks")
     if not os.path.exists(path) and not os.path.isdir(chunks):
         print(f"❌ Буфер не найден: {path}")

@@ -1,18 +1,17 @@
-"""Инференс self-play через TensorRT.
+"""Self-play inference through TensorRT.
 
-Зачем: замер 14.09 на этой сети (47M, 384 канала) дал 1.40x на батче 96 и 1.50x
-на 256 против нынешнего пути (копия весов в BF16 + torch.compile), при полном
-совпадении лучшего хода со 100% позиций и расхождении оценки 0.0008. TensorRT
-собирает граф заранее, перебирая реализации каждого слоя на этой конкретной
-карте, и сращивает мелкие операции — а мы упираемся именно в их количество.
+Why: measured 14.09 on this network (47M, 384 channels) it gave 1.40x on batch 96 and 1.50x
+on 256 against the current path (BF16 weight copy + torch.compile), with the best move agreeing in
+100% of positions and an evaluation discrepancy of 0.0008. TensorRT
+builds the graph ahead of time, trying implementations of each layer on this specific
+GPU, and fuses small operations — and we are bound exactly by their number.
 
-Движок пересобирается каждую итерацию: веса меняются после обучения, а
-UltraFastMCTS создаётся заново в generate_games, так что отдельного управления
-временем жизни не нужно.
+The engine is rebuilt every iteration: the weights change after training, and
+UltraFastMCTS is created anew in generate_games, so no separate lifetime
+management is needed.
 
-Точность: граф идёт в FP16. FP8 и FP4 проверены и отвергнуты — 1.19x при ошибке
-оценки 0.035 (в сорок раз хуже FP16), см. project_vram_384ch и разбор в HANDOVER.
-"""
+Precision: the graph runs in FP16. FP8 and FP4 were checked and rejected — 1.19x at an evaluation
+error of 0.035 (forty times worse than FP16), see project_vram_384ch and the analysis in HANDOVER."""
 import os
 import tempfile
 import time
@@ -23,10 +22,10 @@ import torch.nn as nn
 
 
 class _RawOutputs(nn.Module):
-    """Только то, что потребляет поиск: логиты политики, WDL и moves-left.
+    """Only what the search consumes: policy logits, WDL and moves-left.
 
-    Голова future — обучающая, в поиске не нужна; лишние выходы мешают TensorRT
-    сращивать граф."""
+    The future head is training-only and not needed in search; extra outputs stop TensorRT
+    from fusing the graph."""
 
     def __init__(self, net):
         super().__init__()
@@ -42,21 +41,21 @@ class _RawOutputs(nn.Module):
 
 
 class TRTNet:
-    """Обёртка вокруг движка TensorRT, неотличимая для поиска от обычной сети:
-    принимает (B, C, H, W) и возвращает кортеж логитов."""
+    """A wrapper around the TensorRT engine, indistinguishable for the search from a normal network:
+    takes (B, C, H, W) and returns a tuple of logits."""
 
     def __init__(self, net: nn.Module, device, max_batch: int,
                  workspace_gb: float = 2.0, log=print):
-        import tensorrt as trt                      # импорт здесь: не нужен, если TRT не включён
+        import tensorrt as trt                      # import here: not needed when TRT is off
         self._trt = trt
         self._logger = trt.Logger(trt.Logger.WARNING)
         self.device = device
         self.max_batch = int(max_batch)
 
         src = net._orig_mod if hasattr(net, "_orig_mod") else net
-        # Экспорт идёт с ПРОЦЕССОРА: на видеокарте RMSNorm исполняется слитым
-        # ядром aten._fused_rms_norm, для которого в ONNX нет представления и
-        # экспорт падает. На процессоре оно раскладывается на примитивы.
+        # The export runs from the CPU: on the GPU RMSNorm is executed by the fused
+        # aten._fused_rms_norm kernel, which has no ONNX representation and
+        # the export fails. On the CPU it decomposes into primitives.
         import copy as _copy
         wrapper = _RawOutputs(_copy.deepcopy(src).float().cpu()).eval()
 
@@ -83,10 +82,10 @@ class TRTNet:
             f"батч до {self.max_batch})")
 
     def _export(self, wrapper):
-        """FP32-граф средствами torch, затем перевод в FP16.
+        """FP32 graph by torch means, then converted to FP16.
 
-        Прямой экспорт половинной точности из torch на этой модели падает
-        («Translate the graph into ONNX ❌»), а перевод готового графа проходит."""
+        A direct half-precision export from torch on this model fails
+        ("Translate the graph into ONNX ❌"), while converting a ready graph works."""
         import onnx
         from onnxconverter_common import float16
         from model import CapablancaNet
@@ -118,8 +117,8 @@ class TRTNet:
         inp = net.get_input(0)
         c, h, w = inp.shape[1], inp.shape[2], inp.shape[3]
         prof = b.create_optimization_profile()
-        # Поиск подаёт батчи разной длины (адаптивные бакеты плюс добивка
-        # последней пачки), поэтому профиль от единицы до потолка.
+        # The search feeds batches of different lengths (adaptive buckets plus padding
+        # the last batch), hence a profile from one to the ceiling.
         prof.set_shape(inp.name, (1, c, h, w), (self.max_batch, c, h, w),
                        (self.max_batch, c, h, w))
         cfg.add_optimization_profile(prof)

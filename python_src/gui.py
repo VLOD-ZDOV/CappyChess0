@@ -13,8 +13,7 @@ Features:
   * Eval bar, per-game winrate graph and a move list with engine evaluations.
 
 Usage:
-    python gui.py [сеть.onnx|чекпоинт.pth] [партия.pgn] [--archive КАТАЛОГ]
-"""
+    python gui.py [net.onnx|checkpoint.pth] [game.pgn] [--archive DIR]"""
 
 import argparse
 import itertools
@@ -85,9 +84,9 @@ PV_DEPTH = 10
 DEVICES = ("auto", "cuda", "cpu")
 INFOBOX_ROWS = 12
 BOOK_PLY = 32
-# На процессоре один прогон пачки 96 длится ~0.9 с, и столько же ждёт любая
-# реакция на смену позиции; пачка 8 даёт почти ту же скорость (замер: 91 против
-# 108 поз/с) при задержке ~0.1 с.
+# On CPU one batch of 96 takes ~0.9 s, and any reaction to a position change
+# waits the same; a batch of 8 gives almost the same speed (measured: 91 against
+# 108 pos/s) with ~0.1 s latency.
 BATCH_GPU = 96
 BATCH_CPU = 8
 
@@ -103,9 +102,9 @@ DARK_SQ = QColor("#769656")
 HL_LAST = QColor(246, 222, 90, 110)
 HL_SEL = QColor(255, 236, 110, 150)
 
-W_COL = QColor("#3aa655")   # победа
-D_COL = QColor("#7f8c8d")   # ничья
-L_COL = QColor("#cf4f3a")   # поражение
+W_COL = QColor("#3aa655")   # win
+D_COL = QColor("#7f8c8d")   # draw
+L_COL = QColor("#cf4f3a")   # loss
 
 UI_FAMILIES = ["Segoe UI", "Inter", "Noto Sans", "DejaVu Sans", "Arial"]
 MONO_FAMILIES = ["JetBrains Mono", "Consolas", "DejaVu Sans Mono", "Noto Sans Mono",
@@ -159,8 +158,8 @@ def position_key(engine):
 
 
 def replay_legal(moves):
-    """Проиграть ходы с проверкой: возвращает (движок, принятые ходы).
-    Обрывается на первом ходе не по правилам, а не роняет интерфейс."""
+    """Replay moves with validation: returns (engine, accepted moves).
+    Stops at the first illegal move instead of crashing the UI."""
     eng = CapablancaEngine()
     ok = []
     for m in moves:
@@ -171,15 +170,14 @@ def replay_legal(moves):
     return eng, ok
 
 
-# ─────────────────────── Индекс архива и дебютная книга ─────────────────────
+# ─────────────────────── Archive index and opening book ─────────────────────
 
 class ArchiveIndex:
-    """Ходы всех партий и книга дебютов в плоских массивах numpy.
+    """Moves of all games and the opening book in flat numpy arrays.
 
-    Прежняя версия держала миллион списков ходов и словарь на каждую позицию
-    книги — это ~10 ГБ памяти на архиве в миллион партий. Здесь книга — это
-    отсортированные ключи позиций, а статистика по ходам собирается при запросе.
-    """
+    The previous version kept a million move lists and a dict per book
+    position — about 10 GB of memory on a million-game archive. Here the book is the
+    sorted position keys, and the per-move statistics are collected on request."""
 
     def __init__(self, ar, moves, game_start, game_ok, book_keys, book_moves,
                  book_pov, book_side, max_book_ply):
@@ -225,7 +223,7 @@ class ArchiveIndex:
 
 
 class ArchiveLoaderThread(QThread):
-    """Индексирует партии и дебютную книгу без блокировки интерфейса."""
+    """Indexes games and the opening book without blocking the UI."""
     progress = pyqtSignal(str)
     loaded = pyqtSignal(object)
     error = pyqtSignal(str)
@@ -243,8 +241,8 @@ class ArchiveLoaderThread(QThread):
             t0 = time.time()
             self.progress.emit("Архив: чтение метаданных…")
             ar = A.Archive(self.directory)
-            # Archive держит в памяти политики всех позиций (~270 байт на
-            # позицию, 5.5 ГБ на 20 млн); интерфейсу они не нужны.
+            # Archive keeps the policies of all positions in memory (~270 bytes per
+            # position, 5.5 GB for 20M); the UI does not need them.
             for _, _, meta in getattr(ar, "shards", []):
                 meta.pop("pol_idx", None)
                 meta.pop("pol_val", None)
@@ -256,9 +254,9 @@ class ArchiveLoaderThread(QThread):
             self.progress.emit("Архив: восстановление ходов…")
             raw = ar.p["move_raw"].astype(np.int32)
             idx = ar.p["move"].astype(np.int32)
-            # Векторная копия archive.idx_to_move: ход по доске из индекса
-            # политики для старых кусков без move_raw; превращения не
-            # восстанавливаются (-1), и партия на них обрывается.
+            # Vectorized copy of archive.idx_to_move: the move on the board from the policy
+            # index, for old chunks without move_raw; promotions are not
+            # reconstructed (-1), and the game breaks on them.
             f, t = idx // 80, idx % 80
             flip = p_side == 1
             f = np.where(flip, (7 - f // 10) * 10 + f % 10, f)
@@ -276,14 +274,14 @@ class ArchiveLoaderThread(QThread):
             first_ply = np.full(n_games, -1, dtype=np.int64)
             has = counts > 0
             first_ply[has] = p_ply[game_start[:-1][has]]
-            # Единицы партий в архиве начинаются не с нулевого полухода: такие
-            # нельзя проиграть с начальной позиции.
+            # The games in the archive do not start at ply zero: such a game
+            # cannot be replayed from the start position.
             game_ok = has & (first_ply == 0)
 
             source = ar.g["source"]
             book_src = getattr(A, "SOURCE_BOOK", 4)
-            # Записи перебора дебюта — не партии, исхода у них нет: в книге
-            # они стали бы сотнями тысяч мнимых ничьих (как в archive.book_from).
+            # Opening-enumeration records are not games and have no outcome: in the book
+            # they would become hundreds of thousands of phantom draws (as in archive.book_from).
             use = np.flatnonzero(game_ok & (source != book_src))
             lens = np.minimum(counts[use], self.max_book_ply)
             cap = int(lens.sum())
@@ -379,8 +377,8 @@ class SearchThread(QThread):
         self.root_engine = None
         self.root_hash = 0
         self.token = next(_SEARCH_TOKENS)
-        # Остановленный поиск доигрывает свою пачку в фоне; новый ждёт его
-        # здесь, а не в потоке интерфейса, — дерево и сессия сети общие.
+        # A stopped search finishes its batch in the background; the new one waits for it
+        # here, not on the UI thread — the tree and the network session are shared.
         self.prev = prev
 
     def _replay(self, moves):
@@ -450,7 +448,7 @@ class SearchThread(QThread):
             else:
                 self.tt_hits += 1
             children[m] = _TEdge(float(pr), m, node, h)
-        # Словарь подменяется целиком: читатель не должен увидеть его наполовину.
+        # The dict is swapped whole: the reader must not see it half-filled.
         leaf.children = children
         leaf.is_expanded = True
 
@@ -597,8 +595,8 @@ class SearchThread(QThread):
 
 
 def pv_marks(engine, pv):
-    """Знак после каждого хода варианта: "#" мат, "+" шах, "" ничего.
-    Модуль без is_check (старая сборка) даёт только маты."""
+    """Sign after each move of a line: "#" mate, "+" check, "" nothing.
+    A module without is_check (an old build) gives mates only."""
     if engine is None or not pv:
         return []
     e = engine.copy()
@@ -630,7 +628,7 @@ def payload_from_node(root, stm, engine=None):
             continue
         q = -(c.value_sum / n)
         d = min(1.0, max(0.0, c.draw_sum / n))
-        # Ход сразу в терминальную позицию, проигранную для соперника, — мат.
+        # A move straight into a terminal position lost for the opponent — mate.
         mate = c.is_terminal and c.value_sum <= -n + 1e-6
         moves.append({
             "move": e.move,
@@ -674,8 +672,8 @@ class GameLogger:
         self._t = time.time()
 
     def add(self, ply, by, m_int, snapshot, n_legal=None):
-        # Возврат назад и другой ход: журнал должен описывать сыгранную линию,
-        # а не склейку всех попыток.
+        # Going back and playing another move: the log must describe the line played,
+        # not a merge of all attempts.
         self.plies = [r for r in self.plies if r["ply"] < ply]
         now = time.time()
         rec = {"ply": ply, "by": by[0], "uci": move_to_uci(m_int),
@@ -740,15 +738,15 @@ class GameLogger:
 # ───────────────────────────── Piece rendering ────────────────────────────
 
 class PieceSet:
-    """Фигуры как векторные контуры из шрифтовых глифов: чётко на любом размере
-    и на HiDPI. Архиепископ и канцлер — составные значки (конь за слоном /
-    ладьёй), как принято в досках для капабланки."""
+    """Pieces as vector contours from font glyphs: crisp at any size
+    and on HiDPI. Archbishop and Chancellor are composite glyphs (knight over bishop /
+    rook), as is usual on Capablanca boards."""
 
     GLYPHS = {0: '♟', 1: '♞', 2: '♝', 3: '♜', 4: '♛', 7: '♚'}
     FONTS = ["DejaVu Sans", "Segoe UI Symbol", "Noto Sans Symbols2",
              "Noto Sans Symbols 2", "Arial Unicode MS", "FreeSerif"]
-    KING_H = 0.80          # высота короля в долях клетки
-    BASE = 0.40            # низ фигур ниже центра клетки
+    KING_H = 0.80          # king height as a fraction of a cell
+    BASE = 0.40            # the bottom of the pieces below the cell centre
 
     def __init__(self):
         self.family = self._pick_family()
@@ -778,7 +776,7 @@ class PieceSet:
         return self._scale
 
     def _layer(self, ch, scale, cx, bottom):
-        """Глиф → (силуэт, сам глиф) в координатах клетки."""
+        """Glyph → (silhouette, the glyph itself) in cell coordinates."""
         path = self._raw(ch)
         br = path.boundingRect()
         s = self._unit_scale() * scale
@@ -789,8 +787,8 @@ class PieceSet:
         def area(q):
             return 0.5 * sum(q[i].x() * q[(i + 1) % len(q)].y()
                              - q[(i + 1) % len(q)].x() * q[i].y() for i in range(len(q)))
-        # Детали рисунка — контуры с обратным направлением обхода; силуэт
-        # собирается из контуров того же направления, что и самый большой.
+        # Drawing details — contours wound the opposite way; the silhouette
+        # is assembled from contours wound the same way as the largest one.
         areas = [area(q) if len(q) > 2 else 0.0 for q in tr]
         big = max(range(len(tr)), key=lambda i: abs(areas[i]))
         sign = areas[big] > 0
@@ -830,8 +828,8 @@ class PieceSet:
         p.translate(center)
         p.scale(cell, cell)
         for silhouette, glyph in self.layers(ptype):
-            # Белая: белый силуэт и все контуры глифа тёмной линией. Чёрная:
-            # светлый силуэт под тёмным глифом — дыры глифа дают светлые детали.
+            # White: a white silhouette and all glyph contours in a dark line. Black:
+            # a light silhouette under a dark glyph — the glyph's holes give light details.
             p.setPen(QPen(edge, 0.034, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
             p.setBrush(body if white else detail)
             p.drawPath(silhouette)
@@ -895,7 +893,7 @@ class EvalBar(QWidget):
             lead = self.white_wr if white_leads else 1.0 - self.white_wr
             label = f"{lead * 100:.0f}"
         p.setFont(ui_font(8.5, bold=True))
-        # Число — у стороны, которая впереди, и в её цвете.
+        # The number goes to the side that is ahead, in its colour.
         at_bottom = white_leads != self.flipped
         p.setPen(QColor("#1a1a1a") if white_leads else QColor("#ececec"))
         if at_bottom:
@@ -945,7 +943,7 @@ class WinrateGraph(QWidget):
             p.setPen(QColor("#7a7a7a"))
             p.drawText(QRectF(0, y - 7, x0 - 4, 14), Qt.AlignRight | Qt.AlignVCenter,
                        f"{int(wr * 100)}")
-        # Номера ходов по оси X.
+        # Move numbers on the X axis.
         n_moves = self.total_plies / 2
         step = max(1, int(math.ceil(n_moves / max(1, (x1 - x0) / 45) / 5.0)) * 5)
         p.setPen(QColor("#7a7a7a"))
@@ -1124,10 +1122,10 @@ class InfoBox(QWidget):
             p.drawRect(QRectF(bx + ww + dw, by, max(0.0, bw - ww - dw), 4))
 
 
-# ───────────────────── Book Explorer (WDL по ходам) ──────────────────────
+# ───────────────────── Book Explorer (WDL by move) ──────────────────────
 
 class BookBox(QWidget):
-    """Дебютная книга: ходы, сыгранные из текущей позиции, с WDL-процентами."""
+    """Opening book: moves played from the current position, with WDL percentages."""
     play_move = pyqtSignal(int)
     ROW_H = 46
     HEAD_H = 26
@@ -1293,11 +1291,11 @@ class BookBox(QWidget):
                     p.drawText(QRectF(x, by, width, bh), Qt.AlignCenter, f"{pct * 100:.0f}%")
 
 
-# ─────────────────────── Диалог выбора партий архива ───────────────────────
+# ─────────────────────── Archive game picker dialog ───────────────────────
 
 class ArchiveGamesModel(QAbstractTableModel):
-    """Все отобранные партии без ограничения числа строк: ячейки строятся
-    только для видимых строк, сортировка — argsort по столбцу."""
+    """All selected games without a row limit: cells are built
+    only for visible rows, sorting is argsort over a column."""
     HEADERS = ["№", "Итерация", "Исход", "Полуходов", "Окончание", "Источник"]
     COLS = [None, "iter", "result", "plies", "term", "source"]
 
@@ -1375,7 +1373,7 @@ class ArchiveGamesModel(QAbstractTableModel):
 
 
 class ArchiveDialog(QDialog):
-    """Окно просмотра и фильтрации партий из архива."""
+    """Window for browsing and filtering archive games."""
     load_game = pyqtSignal(int)
 
     def __init__(self, main_win, parent=None):
@@ -1549,8 +1547,8 @@ class BoardWidget(QWidget):
         self.drag_from = None
         self.drag_pos = None
         self._press_pos = None
-        # Выбор превращения прямо на доске, как в Nibbler: столбец фигур на
-        # вертикали хода от края доски внутрь. [(поле, ход, тип фигуры), ...]
+        # Promotion choice right on the board, as in Nibbler: a column of pieces on the
+        # file of the move, from the board edge inward. [(square, move, piece type), ...]
         self.promo = None
         self.promo_hover = None
         self.setMouseTracking(True)
@@ -1721,8 +1719,8 @@ class BoardWidget(QWidget):
         tip = QPointF(e.x() - math.cos(ang) * cell * 0.06, e.y() - math.sin(ang) * cell * 0.06)
         base = QPointF(tip.x() - math.cos(ang) * head, tip.y() - math.sin(ang) * head)
         nx, ny = -math.sin(ang), math.cos(ang)
-        # Стрелка одним контуром: у полупрозрачных линии и наконечника
-        # иначе видно тёмное наложение.
+        # An arrow as a single contour: with semi-transparent lines and heads
+        # the dark overlap is otherwise visible.
         hw, hh = width / 2, head * 0.62
         start = QPointF(s.x() + math.cos(ang) * cell * 0.12,
                         s.y() + math.sin(ang) * cell * 0.12)
@@ -1756,7 +1754,7 @@ class BoardWidget(QWidget):
         p.drawText(box, Qt.AlignCenter, label)
 
     def _draw_preview(self, p, cell):
-        """Главная линия выбранного хода: стрелки с номерами полуходов."""
+        """Main line of the selected move: arrows with ply numbers."""
         stm = self.engine.side_to_move()
         pv = self.preview[:8]
         for k in range(len(pv) - 1, -1, -1):
@@ -1786,7 +1784,7 @@ class BoardWidget(QWidget):
             p.drawText(QRectF(mid.x() - r, mid.y() - r, 2 * r, 2 * r), Qt.AlignCenter,
                        str(k + 1))
 
-    # ---- мышь: щелчок-щелчок и перетаскивание ----
+    # ---- mouse: click-click and drag ----
     def _movable(self, sq):
         return any(decode_move(m)[0] == sq for m in self.legal_moves)
 
@@ -1894,7 +1892,7 @@ class NibblerGUI(QMainWindow):
         self.search_started = 0.0
         self._retired = []
 
-        # Архив и дебютная книга
+        # Archive and opening book
         self.archive = None
         self.archive_dir = ""
         self.archive_loader = None
@@ -1926,7 +1924,7 @@ class NibblerGUI(QMainWindow):
         if game:
             self.open_game_file(game)
         self.refresh()
-        # Иначе фокус получает первое поле ввода и забирает стрелки у навигации.
+        # Otherwise the first input gets focus and steals the arrows from navigation.
         self.board.setFocus()
 
     # ---- UI construction ----
@@ -2204,7 +2202,7 @@ class NibblerGUI(QMainWindow):
         if self._archive_loading():
             self.archive_loader.cancelled = True
             self.archive_loader.wait()
-        # Тот же каталог используется и для записи сыгранных здесь партий.
+        # The same directory is used to write games played here.
         self.archive_dir = directory
         self.book_box.set_state("loading", "Архив загружается…")
         self.statusBar().showMessage(f"Загрузка архива: {directory}…")
@@ -2282,7 +2280,7 @@ class NibblerGUI(QMainWindow):
         except OSError as e:
             QMessageBox.warning(self, "Не открылось", str(e))
             return
-        # Теги и комментарии PGN могут содержать что угодно похожее на ход.
+        # PGN tags and comments can contain anything that looks like a move.
         body = re.sub(r"\[[^\]]*\]|\{[^}]*\}|;[^\n]*", " ", text)
         tokens = re.findall(r"\b([a-j][1-8][a-j][1-8][qrbnacQRBNAC]?)\b", body)
         if not tokens:
@@ -2336,7 +2334,7 @@ class NibblerGUI(QMainWindow):
         dst = os.path.splitext(pth)[0] + ".onnx"
         if os.access(os.path.dirname(os.path.abspath(pth)), os.W_OK):
             return dst
-        # Каталог чекпоинта только для чтения — кладём копию в кэш пользователя.
+        # The checkpoint directory is read-only — we put a copy into the user cache.
         cache = os.path.join(os.path.expanduser("~"), ".cache", "capablanca_gui")
         os.makedirs(cache, exist_ok=True)
         return os.path.join(cache, os.path.basename(dst))
@@ -2380,9 +2378,9 @@ class NibblerGUI(QMainWindow):
         self._join_retired()
         QApplication.setOverrideCursor(Qt.WaitCursor)
         try:
-            # Кэш оценок по полному входу почти не попадает: во входе история
-            # из 8 полуходов, а повторы позиций и так общие через ttable. При
-            # этом каждая запись весила ~72 КБ — до 4.6 ГБ на 64 тыс. записей.
+            # An evaluation cache keyed by the full input almost never hits: the input has 8
+            # plies of history, and repeated positions are shared through the ttable anyway. At
+            # the same time each entry weighed ~72 KB — up to 4.6 GB for 64k entries.
             eng = OnnxEngine(path, c_puct=self.spin_cpuct.value() / 1000.0,
                              batch_size=BATCH_GPU, nn_cache=False,
                              device=self.device)
@@ -2531,7 +2529,7 @@ class NibblerGUI(QMainWindow):
         if m not in self.board.legal_moves:
             return
         if self.cursor < len(self.history) and self.history[self.cursor] == m:
-            # Тот же ход, что в партии, — просто шаг вперёд без потери продолжения.
+            # The same move as in the game — just a step forward without losing the continuation.
             self.seek_ply(self.cursor + 1)
             return
         self.push_move(m)
@@ -2563,9 +2561,9 @@ class NibblerGUI(QMainWindow):
 
     # ---- search lifecycle ----
     def stop_search(self):
-        """Не ждёт поток: он доиграет текущую пачку в фоне, а следующий поиск
-        дождётся его сам. Иначе каждое нажатие стрелки подвешивало окно на
-        время прогона пачки (на процессоре — до секунды)."""
+        """Does not wait for the thread: it finishes the current batch in the background, and the next search
+        waits for it itself. Otherwise every arrow press froze the window for
+        the duration of a batch run (up to a second on CPU)."""
         s = self.search
         if s is None:
             return
@@ -2678,8 +2676,8 @@ class NibblerGUI(QMainWindow):
         try:
             lg.finish(r)
             out += f"  ·  записано: games/{os.path.basename(lg.txt_path)}"
-            # В архив — только партия, сыгранная здесь с начальной позиции,
-            # и целиком, а не ходы с момента создания журнала.
+            # Into the archive — only a game played here from the start position,
+            # and whole, not the moves since the log was created.
             if A is not None and self.archive_dir and not self.history_loaded:
                 n = A.archive_moves(
                     self.archive_dir, [move_to_uci(m) for m in self.history],
@@ -2756,7 +2754,7 @@ class NibblerGUI(QMainWindow):
     def on_update(self, payload):
         s = self.search
         if s is None or payload.get("token") != s.token:
-            return      # опоздавший сигнал уже остановленного поиска
+            return      # a late signal from an already stopped search
         if payload.get("game_over"):
             return
         self.snapshots[self.cursor] = payload
@@ -2769,7 +2767,7 @@ class NibblerGUI(QMainWindow):
                 and self.engine_should_move()):
             self.push_move(payload["moves"][0]["move"], by="engine")
 
-    # ---- список ходов ----
+    # ---- move list ----
     def _sync_move_list(self):
         sig = tuple(self.history)
         if sig != self._moves_sig:

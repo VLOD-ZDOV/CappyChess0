@@ -13,7 +13,8 @@ of .npy members, exactly what np.savez writes:
     boards   (N, ...) f16      pol_idx (N, K) i16, -1 padding
     values   (N,)     f16      pol_val (N, K) f16,  0 padding
     mlhs     (N,)     f16      futures (N,)   i32
-    draws    (N,)     f16      meta    [ptr, full]
+    draws    (N,)     f16      legal_idx (N, L) i16, -1 padding
+    meta     [ptr, full]
 
 Tools that are handed `…/buffer.npz` keep working after a run has moved to
 chunks: `resolve` falls back to the sibling `buffer_chunks/` directory, and the
@@ -28,7 +29,8 @@ import numpy as np
 
 CHUNK_DIR = "buffer_chunks"
 _CHUNK_RE = re.compile(r"^iter_(\d+)(_base)?\.npz$")
-_ROWS = ("boards", "pol_idx", "pol_val", "values", "mlhs", "futures", "draws")
+_ROWS = ("boards", "pol_idx", "pol_val", "values", "mlhs", "futures", "draws",
+         "legal_idx")
 
 
 # ── one archive ───────────────────────────────────────────────────────────────
@@ -61,6 +63,12 @@ def write_samples(path, samples, meta):
     # Full-WDL Q-blend draw target (-1 = none → reconstruct from value).
     draws = np.fromiter((float(s[5]) if len(s) > 5 else -1.0 for s in samples),
                         dtype=np.float16, count=n)
+    legal_width = max((len(s[6]) if len(s) > 6 else 0 for s in samples), default=0)
+    legal_idx = np.full((n, legal_width), -1, dtype=np.int16)
+    for i, s in enumerate(samples):
+        legal = np.asarray(s[6] if len(s) > 6 else [], dtype=np.int16)
+        if len(legal):
+            legal_idx[i, :len(legal)] = legal
 
     def member(zf, name, arr):
         with zf.open(name + ".npy", "w", force_zip64=True) as f:
@@ -85,6 +93,7 @@ def write_samples(path, samples, meta):
         member(zf, "mlhs", mlhs)
         member(zf, "futures", futures)
         member(zf, "draws", draws)
+        member(zf, "legal_idx", legal_idx)
         member(zf, "meta", np.asarray(meta, dtype=np.int64))
     os.replace(tmp, path)
     return True
@@ -105,9 +114,12 @@ def arrays_to_samples(a):
     boards, pol_idx, pol_val = a["boards"], a["pol_idx"], a["pol_val"]
     values, mlhs, futures = a["values"], a["mlhs"], a["futures"]
     draws = a.get("draws")      # older archives predate the Q-blend draw axis
+    legal_idx = a.get("legal_idx")
     out = []
     for i in range(boards.shape[0]):
         mask = pol_idx[i] >= 0
+        legal = (legal_idx[i][legal_idx[i] >= 0].astype(np.int16, copy=False)
+                 if legal_idx is not None else np.empty(0, dtype=np.int16))
         out.append((
             boards[i],
             (pol_idx[i][mask].astype(np.int16, copy=False),
@@ -116,6 +128,7 @@ def arrays_to_samples(a):
             float(mlhs[i]),
             int(futures[i]),
             float(draws[i]) if draws is not None else -1.0,
+            legal,
         ))
     return out
 
@@ -205,11 +218,15 @@ def load_arrays(path):
     heads = []
     for p in chunks:
         with np.load(p) as z:
-            heads.append((int(z["values"].shape[0]), int(z["pol_idx"].shape[1])))
-    n, k = sum(h[0] for h in heads), max(h[1] for h in heads)
+            legal_width = int(z["legal_idx"].shape[1]) if "legal_idx" in z.files else 0
+            heads.append((int(z["values"].shape[0]),
+                          int(z["pol_idx"].shape[1]), legal_width))
+    n = sum(h[0] for h in heads)
+    k = max(h[1] for h in heads)
+    lk = max(h[2] for h in heads)
     out: dict[str, np.ndarray] = {}
     at = 0
-    for p, (rows, kk) in zip(chunks, heads):
+    for p, (rows, kk, ll) in zip(chunks, heads):
         a = read_archive(p)
         if not out:
             for f in _ROWS:
@@ -217,11 +234,17 @@ def load_arrays(path):
                     out[f] = np.full((n, k), -1, dtype=np.int16)
                 elif f == "pol_val":
                     out[f] = np.zeros((n, k), dtype=np.float16)
+                elif f == "legal_idx":
+                    out[f] = np.full((n, lk), -1, dtype=np.int16)
                 else:
                     out[f] = np.empty((n,) + a[f].shape[1:], dtype=a[f].dtype)
         for f in _ROWS:
+            if f not in a:
+                continue
             if f in ("pol_idx", "pol_val"):
                 out[f][at:at + rows, :kk] = a[f]
+            elif f == "legal_idx":
+                out[f][at:at + rows, :ll] = a[f]
             else:
                 out[f][at:at + rows] = a[f]
         at += rows

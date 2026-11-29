@@ -27,15 +27,15 @@ def parse_args():
     parser.add_argument("--output-buffer", type=str, default="checkpoints/buffer.pkl",
                         help="Путь к буферу для обновления")
     return parser.parse_args()
-# Настройки
+# Settings
 GAMES_TO_PLAY = 150
 FSF_NODES_LIMIT = 300
 MCTS_SIMULATIONS = 300
 MAX_MOVES = 200
-FSF_PATH = "./fairy-stockfish-largeboard_x86-64-bmi2" # Укажи свой путь
+FSF_PATH = "./fairy-stockfish-largeboard_x86-64-bmi2" # Put your path here
 
-# Индексы из Rust: 0=PAWN, 1=KNIGHT, 2=BISHOP, 3=ROOK, 4=QUEEN, 5=ARCH, 6=CHANC
-# Rust передает p_val = promo_idx + 1
+# Indices from Rust: 0=PAWN, 1=KNIGHT, 2=BISHOP, 3=ROOK, 4=QUEEN, 5=ARCH, 6=CHANC
+# Rust passes p_val = promo_idx + 1
 PROMO_CHARS = {
     2: 'n', # KNIGHT (1) + 1
     3: 'b', # BISHOP (2) + 1
@@ -46,8 +46,8 @@ PROMO_CHARS = {
 }
 
 def int_to_uci(m: int) -> str:
-    """Преобразует интовый ход Rust в строку UCI (например, e2e4 или f7f8q)"""
-    p_val = m & 0b111 # Тип превращения
+    """Converts an integer Rust move into a UCI string (for example e2e4 or f7f8q)"""
+    p_val = m & 0b111 # Promotion type
     t = (m >> 3) & 0x7F
     f = (m >> 10) & 0x7F
 
@@ -56,7 +56,7 @@ def int_to_uci(m: int) -> str:
 
     uci = f"{chr(ord('a') + file_f)}{rank_f + 1}{chr(ord('a') + file_t)}{rank_t + 1}"
 
-    # Если это превращение, добавляем букву из словаря
+    # For a promotion, append the letter from the dict
     if p_val in PROMO_CHARS:
         uci += PROMO_CHARS[p_val]
 
@@ -65,17 +65,17 @@ def int_to_uci(m: int) -> str:
 def uci_to_int(uci: str, engine: CapablancaEngine) -> int:
     legal_moves = engine.get_legal_moves_int()
 
-    # 1. Пробуем найти прямое совпадение
+    # 1. Try an exact match
     for m in legal_moves:
         if int_to_uci(m) == uci:
             return m
 
-    # 2. Если не нашли, выводим дебаг-информацию (только для первой ошибки)
+    # 2. If not found, print debug info (only for the first error)
     print(f"\n❓ Ход Стокфиша '{uci}' не найден в Rust-движке!")
     print(f"Доступные ходы движка: {[int_to_uci(m) for m in legal_moves[:10]]}...")
 
-    # Спец-проверка для рокировки (если Стокфиш шлет e1g1, а у нас f1i1)
-    # Здесь можно добавить ручной маппинг, если форматы разные
+    # Special case for castling (if Stockfish sends e1g1 while we have f1i1)
+    # A manual mapping can be added here if the formats differ
 
     return None
 
@@ -94,12 +94,12 @@ def save_pgn(history: List[str], result: str, iteration: int, game_id: int, nn_s
         f.write(f'[Black "{black}"]\n')
         f.write(f'[Result "{result}"]\n')
         f.write(f'[Variant "capablanca"]\n')
-        # ВАЖНО: Используем FEN, который понимает PyChess (10 колонок)
+        # IMPORTANT: use a FEN that PyChess understands (10 columns)
         f.write(f'[FEN "rnabqkcbnr/pppppppppp/10/10/10/10/PPPPPPPPPP/RNABQKCBNR w KQkq - 0 1"]\n')
         f.write(f'[SetUp "1"]\n\n')
 
-        # Записываем UCI ходы. Чтобы PyChess их съел,
-        # лучше вставлять их в режиме "UCI" или использовать Analysis/Import.
+        # Write UCI moves. For PyChess to accept them,
+        # better paste them in "UCI" mode or use Analysis/Import.
         pgn_text = ""
         for i in range(0, len(history), 2):
             move_num = i // 2 + 1
@@ -144,10 +144,10 @@ class FairyStockfishWrapper:
         self.proc.wait()
 
 # ==========================================
-# Главный цикл
+# Main loop
 # ==========================================
 def generate_fsf_games(args):
-    cfg = Config(num_channels=256, num_res_blocks=15) # Твои настройки сети
+    cfg = Config(num_channels=256, num_res_blocks=15) # Your network settings
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
     GAMES_TO_PLAY = args.games
@@ -155,7 +155,7 @@ def generate_fsf_games(args):
     MCTS_SIMULATIONS = args.mcts_sims
     MAX_MOVES = args.max_moves
 
-    # Выбор чекпоинта: либо явный --model, либо последний из cfg.checkpoint_dir
+    # Checkpoint choice: either an explicit --model or the latest from cfg.checkpoint_dir
     if args.model is not None:
         latest_ckpt = args.model
         if not os.path.exists(latest_ckpt):
@@ -186,7 +186,7 @@ def generate_fsf_games(args):
 
     print(f"🤖 Сеть загружена: {latest_ckpt}")
 
-    # 2. Инициализация MCTS и Stockfish
+    # 2. Initialise MCTS and Stockfish
     mcts = UltraFastMCTS(net, device, c_puct=1.25, batch_size=1, parallel_sims=1)
     try:
         fsf = FairyStockfishWrapper(FSF_PATH)
@@ -217,11 +217,11 @@ def generate_fsf_games(args):
             board_np = np.array(engine.get_board_tensor(), dtype=np.float32)
 
             if side == nn_side:
-                # --- ХОД НЕЙРОСЕТИ ---
+                # --- NETWORK MOVE ---
                 pol = mcts.search_games([engine], MCTS_SIMULATIONS)[0]
                 history_tensors.append((board_np, pol.copy(), side))
 
-                # Выбор хода (температура 0.8 для разнообразия)
+                # Move choice (temperature 0.8 for variety)
                 move_indices = [engine.move_int_to_policy_idx(m) for m in legal_moves]
                 raw = np.array([pol[idx] if idx is not None else 0.0 for idx in move_indices])
                 raw = np.power(np.maximum(raw, 1e-8), 1.0 / 0.8)
@@ -229,7 +229,7 @@ def generate_fsf_games(args):
                 best_move = int(np.random.choice(legal_moves, p=probs))
                 best_uci = int_to_uci(best_move)
             else:
-                # --- ХОД FAIRY-STOCKFISH ---
+                # --- FAIRY-STOCKFISH MOVE ---
                 best_uci = fsf.get_best_move(uci_history, nodes=FSF_NODES_LIMIT)
                 if best_uci == "(none)":
                     break
@@ -241,16 +241,16 @@ def generate_fsf_games(args):
                     print(f"Стокфиш предложил ход: {best_uci}")
                     print(f"История игры (UCI): {' '.join(uci_history)}")
 
-                    # Печатаем доску только при ошибке!
+                    # Print the board only on error!
                     if hasattr(engine, 'print_board'):
                         engine.print_board()
                     elif hasattr(engine, 'render'):
                         print(engine.render())
 
                     error_occurred = True
-                    break  # Прерываем партию только если ход не найден
+                    break  # Abort the game only if the move was not found
 
-                # Создаем One-Hot вектор (учится на ходах Стокфиша)
+                # Build a one-hot vector (learns from Stockfish's moves)
                 pol = np.zeros(7000, dtype=np.float32)
                 pol_idx = engine.move_int_to_policy_idx(best_move)
                 if pol_idx is not None:
@@ -264,7 +264,7 @@ def generate_fsf_games(args):
         if error_occurred:
             continue
 
-        # Оценка результата и сохранение PGN
+        # Score the result and save the PGN
         result = engine.game_result()
         res_str = "1-0" if result == 1.0 else "0-1" if result == -1.0 else "1/2-1/2"
 
@@ -272,22 +272,22 @@ def generate_fsf_games(args):
         elif result == -1.0: black_wins += 1
         else: draws += 1
 
-        # Сохраняем партию в файл
+        # Save the game to a file
         save_pgn(uci_history, res_str, ckpt.get('iteration', 0), game_idx, nn_side)
 
-        # Упаковка позиций для обучения
+        # Pack the positions for training
         for board, pol, side_t in history_tensors:
             v = result if side_t == 0 else -result
             all_samples.append(pack_sample(board, pol, float(v)))
 
         print(f"  [{game_idx+1}/{GAMES_TO_PLAY}] Сеть ({side_str}) vs FSF. Ходов: {move_num}. Итог: {res_str}")
 
-    fsf.send("quit") # Корректно закрываем процесс Стокфиша
+    fsf.send("quit") # Close the Stockfish process properly
     elapsed = time.time() - start_time
     print(f"\n✅ Завершено за {elapsed:.1f} сек. Сгенерировано позиций: {len(all_samples)}")
     print(f"Счет: Белые={white_wins}, Черные={black_wins}, Ничьи={draws}")
 
-    # 3. Обновление буфера (buffer.pkl)
+    # 3. Update the buffer (buffer.pkl)
     if len(all_samples) > 0:
         buffer_path = args.output_buffer
         os.makedirs(os.path.dirname(buffer_path) or ".", exist_ok=True)
@@ -310,7 +310,7 @@ def generate_fsf_games(args):
 
         print(f"💾 Буфер обновлен: {old_size:,} -> {new_size:,} позиций")
 def update_buffer(new_samples, buffer_path="checkpoints/buffer.pkl"):
-    """Добавляет новые позиции в существующий буфер."""
+    """Adds new positions to an existing buffer."""
     import pickle
 
     if os.path.exists(buffer_path):
@@ -319,7 +319,7 @@ def update_buffer(new_samples, buffer_path="checkpoints/buffer.pkl"):
     else:
         data, ptr, full = [], 0, False
 
-    # Добавляем новые позиции (с value от FSF — обычно ±1.0)
+    # Add the new positions (with value from FSF — usually ±1.0)
     for sample in new_samples:
         if not full:
             data.append(sample)

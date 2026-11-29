@@ -44,20 +44,20 @@ class OnnxEngine:
 
     def __init__(self, onnx_path, c_puct=1.745, batch_size=96,
                  nn_cache=True, nn_cache_max=20_000, device="auto"):
-        """device: "auto" — CUDA, если есть, иначе процессор; "cuda"; "cpu"."""
+        """device: "auto" — CUDA if available, otherwise CPU; "cuda"; "cpu"."""
         so = ort.SessionOptions()
         so.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
-        # GUI запускает каждый поиск на новом потоке, а memory-pattern ORT
-        # заводит свой набор буферов на каждый поток и не отдаёт их: замерено
-        # 1 → 15 ГБ видеопамяти за 60 поисков даже при постоянном батче 96.
-        # Без него — ровно 1 ГБ, скорость та же
+        # The GUI runs every search on a new thread, and ORT's memory pattern
+        # allocates its own set of buffers per thread and never frees them: measured
+        # 1 → 15 GB of video memory over 60 searches even at a constant batch of 96.
+        # Without it — exactly 1 GB, the same speed
         # (experiments/perf/diag_gui_vram.py).
         so.enable_mem_pattern = False
         # CUDA first, CPU as fallback.
-        # Арена CUDA-провайдера по умолчанию расширяется степенями двойки и
-        # обратно память НЕ отдаёт: замерено 1.3 ГБ на батче 96, 11.6 ГБ на
-        # 1024, и после большого батча она такой и остаётся до конца работы.
-        # kSameAsRequested берёт ровно столько, сколько попросили.
+        # The CUDA provider arena grows in powers of two by default and does NOT
+        # give the memory back: measured 1.3 GB at batch 96, 11.6 GB at
+        # 1024, and after a large batch it stays that way until the process ends.
+        # kSameAsRequested takes exactly as much as requested.
         cuda_opts = {"arena_extend_strategy": "kSameAsRequested"}
         providers = (["CPUExecutionProvider"] if device == "cpu" else
                      [("CUDAExecutionProvider", cuda_opts), "CPUExecutionProvider"])
@@ -130,8 +130,8 @@ class OnnxEngine:
         if not self.nn_cache_enabled:
             return self._run(batch)
 
-        # Ключ — хеш входа, а не сами байты: вход весит 44 КБ, с политикой
-        # (28 КБ) запись ~72 КБ; на 600 тыс. записей вышло бы 43 ГБ.
+        # The key is a hash of the input, not the bytes: the input weighs 44 KB, with the policy
+        # (28 KB) an entry is ~72 KB; at 600k entries that would be 43 GB.
         if hashes is not None and len(hashes) == n:
             keys = list(hashes)
         else:

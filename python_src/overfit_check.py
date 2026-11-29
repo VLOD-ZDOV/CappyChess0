@@ -1,25 +1,23 @@
-"""Заучивает сеть буфер или учится обобщать.
+"""Does the network memorise the buffer or generalise.
 
-Позиции в буфере лежат в порядке появления: старые прошли через много шагов
-градиента, свежие — почти ни через один. Одна и та же сеть на тех и других.
-Большой разрыв = заучивание; тогда `value_loss` в логе обучения измеряет
-память, а не силу, и доверять ему нельзя.
+Positions in the buffer are stored in order of appearance: the old ones have been through many gradient
+steps, the fresh ones almost none. The same network on both.
+A large gap = memorisation; then `value_loss` in the training log measures
+memory, not strength, and cannot be trusted.
 
-Замер 2026-09-09 на прогоне v6 (он потерял 198 Elo за 30 итераций):
-    старые 0.163 / свежие 0.891 — разрыв 5.5x
-    configA, не видевшая ни одной позиции: 0.708 / 0.836 — разрыва нет
+Measured 2026-09-09 on run v6 (which lost 198 Elo in 30 iterations):
+    old 0.163 / fresh 0.891 — a 5.5x gap
+    configA, which had seen none of the positions: 0.708 / 0.836 — no gap
 
-Две ошибки первой версии, найденные 2026-09-10 — выводы по v7 из-за них
-недействительны:
-  * Буфер кольцевой. Когда он заполнен, новая позиция пишется поверх самой
-    старой по указателю, и физическая строка 0 уже не самая старая. Первая
-    версия брала первые и последние строки файла, то есть на заполненном
-    буфере сравнивала два произвольных куска. Порядок по возрасту теперь
-    восстанавливается из meta = [ptr, full]: самая старая строка — ptr.
-  * Веса брались `ema or model`, тогда как eval.py мерит живые. На v7 тень
-    почти не отличалась от стартовой сети, и «разрыв 1.0x» был гарантирован.
-    Теперь по умолчанию живые веса, тень — суффиксом `путь.pth:ema`.
-"""
+Two bugs of the first version, found 2026-09-10 — the conclusions about v7 are invalid
+because of them:
+  * The buffer is a ring. When it is full, a new position is written over the oldest
+    one at the pointer, and physical row 0 is no longer the oldest. The first
+    version took the first and last rows of the file, i.e. on a full buffer it compared two
+    arbitrary pieces. The order by age is now restored from meta = [ptr, full]: the oldest row is ptr.
+  * The weights were taken as `ema or model`, while eval.py measures the live ones. On v7 the shadow
+    was almost the same as the initial network, and "a 1.0x gap" was guaranteed.
+    Now the default is live weights, the shadow is selected with the `path.pth:ema` suffix."""
 import argparse, sys
 import numpy as np, torch, torch.nn.functional as F
 import os, shutil, tempfile
@@ -38,11 +36,11 @@ def slice_rows(d, rows):
 
 
 def age_order(d):
-    """Индексы строк буфера от самой старой к самой свежей.
+    """Row indices of the buffer from oldest to freshest.
 
-    push() пишет в data[ptr] и сдвигает ptr; пока буфер не заполнен, это
-    обычное дописывание в конец. После заполнения data[ptr] — самая старая
-    позиция (следующая на перезапись), data[ptr-1] — самая свежая."""
+    push() writes into data[ptr] and advances ptr; while the buffer is not full this is
+    the usual append to the end. After it fills, data[ptr] is the oldest
+    position (the next to be overwritten), data[ptr-1] is the freshest."""
     n = d["values"].shape[0]
     ptr, full = (int(x) for x in d["meta"][:2])
     if not full:
@@ -51,7 +49,7 @@ def age_order(d):
 
 
 def _load_ends(path, need):
-    """Буфер, урезанный до кусков с обоих краёв: хватит на `need` строк с каждого."""
+    """The buffer trimmed to chunks from both edges: enough for `need` rows from each."""
     src, kind = buffer_io.resolve(path)
     if kind == "file":
         d = buffer_io.read_archive(src)
@@ -86,8 +84,8 @@ def load(path, dev):
     net, sd = build_net_from_state_dict(w)
     res = net.load_state_dict(sd, strict=False)
     if res.missing_keys or res.unexpected_keys:
-        # Молчаливая потеря тензоров уже стоила проекту ложного вывода
-        # «голова мертва»: сеть тогда осталась со случайными весами.
+        # A silent loss of tensors has already cost the project a false conclusion
+        # "the head is dead": the network back then was left with random weights.
         sys.exit(f"{path}: не сошлись веса, пропущено {len(res.missing_keys)}, "
                  f"лишних {len(res.unexpected_keys)}")
     return net.to(dev).eval()
@@ -98,7 +96,7 @@ def losses(net, data, dev):
     b, pol, wdl = data
     ps, vs = [], []
     for i in range(0, b.shape[0], 256):
-        # На CPU bf16-автокаст только замедляет, да и точность там не жмёт.
+        # On CPU bf16 autocast only slows things down, and precision is not tight there.
         with torch.amp.autocast("cuda", dtype=torch.bfloat16,
                                 enabled=(str(dev) != "cpu")):
             logits, wdl_logits, _, _ = net(b[i:i + 256].to(dev))
@@ -112,15 +110,15 @@ def main():
     ap.add_argument("buffer")
     ap.add_argument("checkpoints", nargs="+")
     ap.add_argument("--n", type=int, default=3072)
-    # Прогон на 384 канала занимает карту целиком, поэтому проверка идёт на CPU:
-    # рядом с обучением она иначе падает с CUDA OOM.
+    # A run at 384 channels takes the whole GPU, so the check runs on CPU:
+    # next to training it would otherwise fail with CUDA OOM.
     ap.add_argument("--device", default="cuda")
     a = ap.parse_args()
 
     dev = a.device if (a.device != "cuda" or torch.cuda.is_available()) else "cpu"
-    # Нужны только N самых старых и N самых свежих строк, а load_arrays тянет
-    # весь буфер: на миллионе позиций это 16 ГБ ради 3072 строк. Берём только
-    # куски с краёв — через каталог со ссылками, чтобы не трогать разбор формата.
+    # Only the N oldest and N newest rows are needed, while load_arrays pulls
+    # the whole buffer: at a million positions that is 16 GB for 3072 rows. We take only
+    # the chunks from the edges — through a directory of links, so the format parser is untouched.
     d, n_total = _load_ends(a.buffer, a.n)
     n = d["values"].shape[0]
     N = min(a.n, n // 3)

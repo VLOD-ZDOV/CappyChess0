@@ -23,8 +23,8 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
-from model import (CapablancaNet, build_net_from_state_dict, describe_arch,
-                   reachable_policy_indices)
+from model import (CapablancaNet, architecture_dict, architecture_hash,
+                   build_net_from_state_dict, describe_arch, reachable_policy_indices)
 
 PLANES, H, W = 139, 8, 10
 
@@ -85,6 +85,11 @@ def main():
     ap.add_argument("--wide-value", action="store_true")
     ap.add_argument("--attn-policy", action="store_true")
     ap.add_argument("--no-future", dest="enable_future", action="store_false")
+    ap.add_argument("--dca-k", type=int, default=0)
+    ap.add_argument("--res-block-type", choices=["default", "bottleneck"],
+                    default="default")
+    ap.add_argument("--global-pool-interval", type=int, default=0)
+    ap.add_argument("--res-branch-zero-init", action="store_true")
     ap.add_argument("--epochs", type=int, default=8)
     ap.add_argument("--steps-per-epoch", type=int, default=900)
     ap.add_argument("--batch", type=int, default=512)
@@ -109,13 +114,16 @@ def main():
         swiglu=True, qk_norm=True, use_rmsnorm=True, qkv_bias=False,
         enable_future=a.enable_future,
         restricted_policy=a.restricted_policy, abs_pos_embed=a.abs_pos_embed,
-        wide_value=a.wide_value, attn_policy=a.attn_policy).to(dev)
+        wide_value=a.wide_value, attn_policy=a.attn_policy, dca_k=a.dca_k,
+        res_block_type=a.res_block_type,
+        global_pool_interval=a.global_pool_interval,
+        res_branch_zero_init=a.res_branch_zero_init).to(dev)
     print(f"студент:  {describe_arch(student)}")
     with torch.no_grad():
         c, s = warm_start(student, tsd)
     print(f"тёплый старт: перенесено {c} тензоров, заново {s}")
 
-    # mmap_mode на .npz NumPy молча игнорирует — поле всегда читалось целиком.
+    # NumPy silently ignores mmap_mode on .npz — the field was always read whole.
     import buffer_io
     boards = buffer_io.read_field(a.buffer, "boards")
     n = len(boards) if a.positions <= 0 else min(a.positions, len(boards))
@@ -123,8 +131,8 @@ def main():
 
     idx = torch.tensor(reachable_policy_indices(), dtype=torch.long, device=dev)
     K = len(idx)
-    # Цели учителя считаем один раз: только по достижимым индексам (2672 из
-    # 7000) — это и память втрое, и ровно то, что студент способен выдать.
+    # Teacher targets are computed once: only over reachable indices (2672 of
+    # 7000) — that is three times the memory saved and exactly what the student can output.
     t_pol = torch.empty((n, K), dtype=torch.float16)
     t_wdl = torch.empty((n, 3), dtype=torch.float16)
     t0 = time.time()
@@ -158,8 +166,8 @@ def main():
             tw = t_wdl[sel].to(dev).float()
             with amp:
                 pl, wl, _, _ = student(xb)
-            # Лоссы — в fp32: log_softmax по 2672 классам в bf16 теряет точность
-            # там, где она и нужна, на хвосте распределения.
+            # Losses in fp32: log_softmax over 2672 classes in bf16 loses precision
+            # exactly where it matters, in the tail of the distribution.
             logp = F.log_softmax(pl.float().index_select(1, idx), dim=1)
             p_loss = -(tp * logp).sum(dim=1).mean()
             v_loss = -(tw * F.log_softmax(wl.float(), dim=1)).sum(dim=1).mean()
@@ -173,7 +181,9 @@ def main():
               f"value_CE={vl_sum/a.steps_per_epoch:.4f} lr={sched.get_last_lr()[0]:.2e}",
               flush=True)
 
-    torch.save({"iteration": 0, "model": student.state_dict(),
+    arch = architecture_dict(student)
+    torch.save({"iteration": 0, "arch": arch, "arch_hash": architecture_hash(arch),
+                "model": student.state_dict(),
                 "ema": {k: v.clone() for k, v in student.state_dict().items()},
                 "metrics": {}}, a.out)
     print(f"\nсохранено: {a.out}")

@@ -1,15 +1,14 @@
 #!/usr/bin/env python
-"""Перенос перебора дебюта из jsonl в архив.
+"""Moving the opening enumeration from jsonl into the archive.
 
-    python import_book.py <архив> experiments/book4.jsonl
+    python import_book.py <archive> experiments/book4.jsonl
 
-Возобновляемо: уже перенесённые линии пропускаются, так что можно запускать
-хоть каждый час, пока генератор ещё считает.
+Resumable: lines already imported are skipped, so it can be run
+every hour while the generator is still counting.
 
-Оценка движка кладётся в root_q последней позиции линии, переведённая в шкалу
-[-1, 1] логистикой с масштабом 300 сантипешек. Исхода у этих записей нет —
-они помечены `перебор дебюта` и из статистики книги исключаются.
-"""
+The engine evaluation goes into root_q of the last position of the line, converted to the
+[-1, 1] scale by a logistic with a scale of 300 centipawns. These records have no
+outcome — they are marked as an opening enumeration and excluded from book statistics."""
 import argparse, json, math, os, sys
 import numpy as np
 
@@ -29,7 +28,7 @@ def cp_to_v(cp, mate):
 
 
 def already(adir):
-    """Линии, уже лежащие в архиве: ключ — ходы в координатах доски."""
+    """Lines already in the archive: the key is the moves in board coordinates."""
     try:
         ar = A.Archive(adir)
     except FileNotFoundError:
