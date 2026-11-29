@@ -56,9 +56,9 @@ fn knight_attacks(sq: u32) -> BB {
     ATTACK_TABLES.get_or_init(init_attack_tables).0[sq as usize]
 }
 
-// Лучи на пустой доске, по направлениям DIRS. Первый блокер ищется одной
-// инструкцией (tz/lz) вместо пошагового обхода — это половина цены gen_legal.
-const DIRS: [i32; 8] = [10, 1, 11, 9, -10, -1, -9, -11];  // первые 4 растут по индексу
+// Lazy rays on an empty board, along DIRS. The first blocker is found with one
+// instruction (tz/lz) instead of a step-by-step walk — that is half the cost of gen_legal.
+const DIRS: [i32; 8] = [10, 1, 11, 9, -10, -1, -9, -11];  // the first 4 grow with the index
 static RAYS: OnceLock<[[BB; 80]; 8]> = OnceLock::new();
 
 fn init_rays() -> [[BB; 80]; 8] {
@@ -170,16 +170,16 @@ impl Board {
         att
     }
 
-    // Эквивалент `pieces[color][KING] & attacks_by(1 - color) != 0`, но лучи
-    // пускаются от короля, а не от всех фигур соперника (атаки симметричны).
+    // Equivalent to `pieces[color][KING] & attacks_by(1 - color) != 0`, but the rays
+    // start from the king rather than from all enemy pieces (attacks are symmetric).
     fn in_check(&self, color: usize) -> bool {
         let kings = self.pieces[color][KING];
         if kings == 0 { return false; }
         Self::attacked_by_set(&self.pieces[1 - color], 1 - color, kings, self.occupancy(), !0)
     }
 
-    // Бьёт ли сторона `them` (учитываются только фигуры `t` на полях `keep`)
-    // хоть одно поле из `targets` при занятости `occ`.
+    // Does side `them` (only pieces of type `t` on squares in `keep`) attack
+    // any square from `targets` given occupancy `occ`.
     #[inline(always)]
     fn attacked_by_set(t: &[BB; 8], them: usize, targets: BB, occ: BB, keep: BB) -> bool {
         let pawns = t[PAWN] & keep;
@@ -199,9 +199,9 @@ impl Board {
         false
     }
 
-    // Тот же ответ, что `clone + apply_move + !in_check(side)`, без копии доски.
-    // Рокировка и взятие на проходе снимают больше одной фигуры — для них
-    // остаётся честный путь через apply_move.
+    // The same answer as `clone + apply_move + !in_check(side)`, without copying the board.
+    // Castling and en passant remove more than one piece — for those the
+    // honest path through apply_move remains.
     fn move_is_legal(&self, f: u32, t: u32, p: Option<usize>) -> bool {
         let us = self.side;
         let fbb = 1u128 << f; let tbb = 1u128 << t;
@@ -237,7 +237,7 @@ impl Board {
             let cap_l = ((pawns & not_file_a()) << 9)  & their_pieces;
             for to in bb_iter(push1) { add_pawn_move(to - 10, to, us, &mut moves); }
             for to in bb_iter(push2) { moves.push((to - 20, to, None)); }
-            // Отдельные циклы: две пешки могут бить одно поле, через OR ход терялся бы
+            // Separate loops: two pawns can attack the same square, with OR a move would be lost
             for to in bb_iter(cap_r) { add_pawn_move(to - 11, to, us, &mut moves); }
             for to in bb_iter(cap_l) { add_pawn_move(to - 9, to, us, &mut moves); }
             if let Some(ep) = self.ep_square {
@@ -251,7 +251,7 @@ impl Board {
             let cap_l = ((pawns & not_file_a()) >> 11) & their_pieces;
             for to in bb_iter(push1) { add_pawn_move(to + 10, to, us, &mut moves); }
             for to in bb_iter(push2) { moves.push((to + 20, to, None)); }
-            // Отдельные циклы: две пешки могут бить одно поле, через OR ход терялся бы
+            // Separate loops: two pawns can attack the same square, with OR a move would be lost
             for to in bb_iter(cap_r) { add_pawn_move(to + 9, to, us, &mut moves); }
             for to in bb_iter(cap_l) { add_pawn_move(to + 11, to, us, &mut moves); }
             if let Some(ep) = self.ep_square {
@@ -272,16 +272,19 @@ impl Board {
     }
 
     fn gen_castling(&self, moves: &mut Vec<(u32, u32, Option<usize>)>) {
-        // Король f(5) идёт на 3 клетки: в i(8) (ладья j→h) или в c(2) (ладья a→d).
-        // Пусты g,h,i / b,c,d,e; под боем не должны быть f и пройденные поля.
-        let us = self.side; let occ = self.occupancy(); let opp_att = self.attacks_by(1 - us);
+        // King f(5) moves 3 squares: to i(8) (rook j→h) or to c(2) (rook a→d).
+        // g,h,i / b,c,d,e must be empty; f and the squares passed must not be attacked.
+        let us = self.side;
+        if self.castling & (3 << (us * 2)) == 0 { return; }
         let back_rank = if us == 0 { 0u32 } else { 7u32 };
         let b = back_rank * 10;
         let king_sq = b + 5;
         if self.pieces[us][KING] & (1u128 << king_sq) == 0 { return; }
+        let occ = self.occupancy();
+        let opp_att = self.attacks_by(1 - us);
         if opp_att & (1u128 << king_sq) != 0 { return; }
 
-        // Короткая
+        // Short
         if self.castling & (1 << (us * 2)) != 0 {
             let must_empty = (1u128 << (b+6)) | (1u128 << (b+7)) | (1u128 << (b+8));
             let king_path  = (1u128 << (b+6)) | (1u128 << (b+7)) | (1u128 << (b+8));
@@ -291,7 +294,7 @@ impl Board {
             }
         }
 
-        // Длинная
+        // Long
         if self.castling & (1 << (us * 2 + 1)) != 0 {
             let must_empty = (1u128 << (b+1)) | (1u128 << (b+2)) | (1u128 << (b+3)) | (1u128 << (b+4));
             let king_path  = (1u128 << (b+4)) | (1u128 << (b+3)) | (1u128 << (b+2));
@@ -314,12 +317,19 @@ impl Board {
     }
 
     fn apply_move(&mut self, from: u32, to: u32, promo: Option<usize>) {
+        debug_assert!(from < 80 && to < 80, "move squares must be on the 10x8 board");
         let us = self.side; let them = 1 - us;
         let from_bb = 1u128 << from; let to_bb = 1u128 << to;
-        // is_capture считать до очистки pieces[them]
+        // compute is_capture before clearing pieces[them]
         let is_capture = self.all_pieces(them) & to_bb != 0;
-        let mut moving_piece = PAWN;
-        for p in 0..8 { if self.pieces[us][p] & from_bb != 0 { moving_piece = p; break; } }
+        let mut moving_piece = None;
+        for p in 0..8 {
+            if self.pieces[us][p] & from_bb != 0 {
+                moving_piece = Some(p);
+                break;
+            }
+        }
+        let moving_piece = moving_piece.expect("apply_move requires our own piece on `from`");
         for p in 0..8 { self.pieces[them][p] &= !to_bb; }
         if moving_piece == PAWN {
             if let Some(ep) = self.ep_square { if to == ep as u32 { self.pieces[them][PAWN] &= !(1u128 << (if us == 0 { to - 10 } else { to + 10 })); } }
@@ -332,12 +342,12 @@ impl Board {
         if moving_piece == KING {
             let back = if us == 0 { 0u32 } else { 70u32 };
             if from == back + 5 {
-                // Короткая: ладья j→h
+                // Short: rook j→h
                 if to == back + 8 {
                     self.pieces[us][ROOK] &= !(1u128 << (back + 9));
                     self.pieces[us][ROOK] |=   1u128 << (back + 7);
                 }
-                // Длинная: ладья a→d
+                // Long: rook a→d
                 else if to == back + 2 {
                     self.pieces[us][ROOK] &= !(1u128 << (back + 0));
                     self.pieces[us][ROOK] |=   1u128 << (back + 3);
@@ -345,7 +355,7 @@ impl Board {
             }
             self.castling &= !(3 << (us * 2));
         }
-        // Биты как в gen_castling: us*2 = короткая (ладья 9 / 79), us*2+1 = длинная (ладья 0 / 70)
+        // Bits as in gen_castling: us*2 = short (rook 9 / 79), us*2+1 = long (rook 0 / 70)
         let rook_sqs = [(9u32, 0u8), (0, 1), (79, 2), (70, 3)];
         for (sq, bit) in rook_sqs { if from == sq as u32 || to == sq as u32 { self.castling &= !(1 << bit); } }
         self.ep_square = None;
@@ -358,9 +368,9 @@ impl Board {
         self.side = them;
     }
 
-    /// Ничья по материалу. Пешка, ладья, ферзь, архиепископ или канцлер у любой
-    /// стороны — не ничья. Ничья только при одних лёгких фигурах: K vs K,
-    /// K+минор vs K, K+минор vs K+минор, K+NN vs K, K+BB одного цвета vs K.
+    /// Draw by material. A pawn, rook, queen, archbishop or chancellor on either
+    /// side — not a draw. A draw only with light pieces alone: K vs K,
+    /// K+minor vs K, K+minor vs K+minor, K+NN vs K, K+BB of one colour vs K.
     fn is_insufficient_material(&self) -> bool {
         for c in 0..2 {
             if self.pieces[c][PAWN]  != 0 { return false; }
@@ -370,7 +380,7 @@ impl Board {
             if self.pieces[c][CHANC] != 0 { return false; }
         }
 
-        // Остались короли и лёгкие фигуры
+        // Only kings and light pieces are left
         let w_knights = self.pieces[0][KNIGHT].count_ones();
         let w_bishops = self.pieces[0][BISHOP].count_ones();
         let b_knights = self.pieces[1][KNIGHT].count_ones();
@@ -383,14 +393,14 @@ impl Board {
             (0, 0) => true,
             // K+1 vs K  or  K vs K+1
             (1, 0) | (0, 1) => true,
-            // K+N+N vs K: два коня мат не форсируют
+            // K+N+N vs K: two knights do not force mate
             (2, 0) if w_knights == 2 => true,
             (0, 2) if b_knights == 2 => true,
-            // K+B+B одного цвета vs K: голый король прячется на другом цвете.
-            // Слоны разных цветов мат ставят и попадают в `false`.
+            // K+B+B of one colour vs K: the bare king hides on the other colour.
+            // Bishops of different colours do mate and fall into `false`.
             (2, 0) if w_bishops == 2 && bishops_same_color(self.pieces[0][BISHOP]) => true,
             (0, 2) if b_bishops == 2 && bishops_same_color(self.pieces[1][BISHOP]) => true,
-            // K+минор vs K+минор
+            // K+minor vs K+minor
             (1, 1) => true,
             _ => false,
         }
@@ -415,16 +425,16 @@ impl Board {
         score
     }
 
-    /// Индекс хода в policy-векторе в КАНОНИЧЕСКИХ координатах: для чёрных
-    /// from/to предварительно отражаются по вертикали.
+    /// Move index in the policy vector in CANONICAL coordinates: for Black
+    /// from/to are pre-mirrored vertically.
     fn move_to_idx(from: u32, to: u32, promo: Option<usize>, side: usize) -> usize {
         let (f, t) = if side == 1 { (flip_sq(from), flip_sq(to)) } else { (from, to) };
         match promo {
             None => (f * 80 + t) as usize,
             Some(p) => {
                 let pi = match p { QUEEN => 0, ROOK => 1, BISHOP => 2, KNIGHT => 3, ARCH => 4, CHANC => 5, _ => 0 };
-                // file_from нужен, чтобы различать две пешки соседних вертикалей,
-                // идущие на одно поле превращения. Максимум 6400 + 99*6 + 5 = 6999.
+                // file_from is needed to distinguish two pawns on adjacent files
+                // going to the same promotion square. Maximum 6400 + 99*6 + 5 = 6999.
                 let base = ((f % 10) * 10 + (t % 10)) as usize;
                 6400 + base * 6 + pi
             }
@@ -500,7 +510,7 @@ fn boards_to_tensor_into(out: &mut Vec<f32>, history: &[Board], rep_flags: &[boo
     boards_to_tensor_slice(&mut out[base0..], history, rep_flags, current_side, halfmove, castling);
 }
 
-/// `t` должен быть заранее обнулён: пишутся только ненулевые значения.
+/// `t` must be zeroed beforehand: only non-zero values are written.
 fn boards_to_tensor_slice(t: &mut [f32], history: &[Board], rep_flags: &[bool],
                           current_side: usize, halfmove: u32, castling: u8) {
     let t = &mut t[..TOTAL_INPUT_PLANES * 80];
@@ -631,7 +641,13 @@ impl CapablancaEngine {
         let p_val = m & 0b111;
         let t = (m >> 3) & 0x7F;
         let f = (m >> 10) & 0x7F;
+        if f >= 80 || t >= 80 { return false; }
         let p = if p_val == 0 { None } else { Some((p_val - 1) as usize) };
+        self.ensure_legal_cache();
+        if !self.legal_cache.as_ref().unwrap().iter()
+            .any(|&(lf, lt, lp)| (lf, lt, lp) == (f, t, p)) {
+            return false;
+        }
         self.board.apply_move(f, t, p);
         self.legal_cache = None; // reset cache after move
         // Irreversible move (halfmove_clock=0): earlier positions can't repeat.
@@ -933,9 +949,9 @@ mod tests {
 
     #[test]
     fn test_fast_movegen_matches_slow() {
-        // Случайные партии: быстрые лучи, in_check и gen_legal обязаны совпасть
-        // с пошаговыми эталонами, включая порядок ходов (от него зависит
-        // сортировка детей при равных приорах).
+        // Random games: the fast rays, in_check and gen_legal must match
+        // the step-by-step references, including move order (it drives
+        // child sorting on equal priors).
         let mut rng = 0x1234_5678_9abc_def0u64;
         let mut positions = 0;
         for _game in 0..300 {
@@ -956,7 +972,7 @@ mod tests {
                 b.apply_move(f, t, p);
             }
         }
-        // Флип плоскостей: быстрый сдвиг рядов против поклеточного.
+        // Plane flip: fast row shift against a per-square one.
         for _ in 0..10000 {
             let bb = ((xorshift64(&mut rng).to_bits() as u128) << 64 | xorshift64(&mut rng).to_bits() as u128) & BOARD_MASK;
             let mut slow: BB = 0;
@@ -970,7 +986,7 @@ mod tests {
     fn test_startpos_legal_moves() {
         let board = Board::start();
         let legal = board.gen_legal();
-        // Старт: 20 ходов пешками + 4 коня = 24 (архиепископ и канцлер заперты)
+        // Start: 20 pawn moves + 4 knight moves = 24 (archbishop and chancellor are locked in)
         assert!(legal.len() >= 20, "Too few legal moves at startpos: {}", legal.len());
         assert!(legal.len() <= 50, "Too many legal moves at startpos: {}", legal.len());
         println!("Legal moves at start: {}", legal.len());
@@ -1359,6 +1375,83 @@ mod tests {
         assert!(!ml2.iter().any(|&(fr, to, _)| fr == 30 && (to % 10) == 9),
             "black edge e.p. must not wrap to the J file");
     }
+
+    #[test]
+    fn test_make_move_int_rejects_illegal_moves() {
+        let mut eng = CapablancaEngine::new();
+        let before = eng.board.clone();
+        // Empty e5→e6 must not fabricate a pawn.
+        assert!(!eng.make_move_int((44 << 10) | (54 << 3)));
+        assert!(!eng.make_move_int((100 << 10) | (80 << 3)));
+        assert_eq!(eng.board.pieces, before.pieces);
+        assert_eq!(eng.board.side, before.side);
+        let legal = eng.get_legal_moves_int();
+        assert!(eng.make_move_int(legal[0]));
+    }
+
+    #[test]
+    fn test_fpu_ignores_virtual_loss() {
+        let mut mcts = SingleMcts::new(Board::start());
+        let root = mcts.root;
+        let visited = mcts.arena.add(MctsNode::new(1 << 10, 0.5, 1, Some(root)));
+        let unvisited = mcts.arena.add(MctsNode::new(2 << 10, 0.5, 1, Some(root)));
+        mcts.arena.get_mut(visited).visits = 10;
+        {
+            let r = mcts.arena.get_mut(root);
+            r.children = vec![visited, unvisited];
+            r.is_expanded = true;
+            r.visits = 20;
+            r.wl = -0.25;
+        }
+        let before = mcts.fpu_at(root);
+        mcts.arena.get_mut(root).virtual_loss = 3 * VIRTUAL_LOSS_V;
+        let after = mcts.fpu_at(root);
+        assert_eq!(before, after, "in-flight leaves must not change the FPU baseline");
+        assert!(mcts.arena.get(root).q() != mcts.arena.get(root).wl,
+            "the test itself must have active virtual loss");
+    }
+
+    #[test]
+    fn test_gumbel_stats_use_raw_network_priors() {
+        let mut mcts = SingleMcts::new(Board::start());
+        let root = mcts.root;
+        let board = mcts.root_board.clone();
+        let policy = vec![1.0f32; POLICY_SIZE_MCTS];
+        let mut rng = 0x1234_5678_9abc_def0;
+        mcts.expand(root, &board, &policy, true, &mut rng);
+        let n = mcts.arena.get(root).children.len();
+        let (_, raw, _, _) = mcts.get_root_children_stats();
+        assert_eq!(raw.len(), n);
+        assert!(raw.iter().all(|p| (*p - 1.0 / n as f32).abs() < 1e-6),
+            "Gumbel targets must not learn the per-run Dirichlet sample");
+        assert!(mcts.arena.get(root).children.iter().any(|&ci| {
+            (mcts.arena.get(ci).prior - 1.0 / n as f32).abs() > 1e-6
+        }), "the test itself must have noisy selection priors");
+    }
+
+    #[test]
+    fn test_proven_root_does_not_accumulate_empty_visits() {
+        let mut mcts = SingleMcts::new(Board::start());
+        let root = mcts.root;
+        {
+            let r = mcts.arena.get_mut(root);
+            r.is_terminal = true;
+            r.is_expanded = true;
+            r.visits = 7;
+            r.wl = 1.0;
+        }
+        assert!(mcts.select_leaves(8).is_empty());
+        assert_eq!(mcts.arena.get(root).visits, 7);
+    }
+
+    #[test]
+    fn test_new_root_always_gets_position_hash() {
+        let mut mcts = SingleMcts::new(Board::start());
+        let m = (1 << 10) | (22 << 3);  // Nb1-c3, deliberately absent from the tree
+        mcts.make_move(m);
+        assert_eq!(mcts.arena.get(mcts.root).position_hash,
+                   compute_board_hash(&mcts.root_board));
+    }
 }
 
 // ═══════════════════════════════════════════════════════════════════════════════
@@ -1369,7 +1462,7 @@ const POLICY_SIZE_MCTS: usize = 7000;
 const VIRTUAL_LOSS_V: i32 = 3;
 // MCTS parameters from lc0 params.cc.
 const C_PUCT_V: f32 = 1.745;
-const FPU_REDUCTION_V: f32 = 0.330;        // насколько пессимистичен непосещённый ход (lc0)
+const FPU_REDUCTION_V: f32 = 0.330;        // how pessimistic an unvisited move is (lc0)
 const C_PUCT_FACTOR: f32 = 3.894;   // CPuctFactor: log-growth multiplier
 const C_PUCT_BASE: f32 = 38739.0;   // CPuctBase
 // Dirichlet alpha computed dynamically: max(10/n_children, 0.1). See expand().
@@ -1402,7 +1495,8 @@ const TERMINAL_KIND_TWOFOLD: u8 = 2;  // 2-fold inside tree — path-dependent
 
 struct MctsNode {
     move_from_parent: u32,  // move used to reach this node
-    prior: f32,
+    prior: f32,             // selection prior, possibly mixed with root noise
+    prior_raw: f32,         // normalized network prior, used for Gumbel targets
     visits: i32,
     wl: f32,               // running average Q (lc0: FinalizeScoreUpdate)
     d: f32,                // running average Draw probability (for contempt: Q = WL + draw_score*D)
@@ -1424,7 +1518,7 @@ struct MctsNode {
 impl MctsNode {
     fn new(move_from_parent: u32, prior: f32, side: u8, parent: Option<usize>) -> Self {
         MctsNode {
-            move_from_parent, prior, side,
+            move_from_parent, prior, prior_raw: prior, side,
             visits: 0, wl: 0.0, d: 0.0, m: 0.0, virtual_loss: 0,
             children: Vec::new(),
             is_expanded: false, is_terminal: false,
@@ -1506,9 +1600,9 @@ fn dirichlet_noise(alpha: f64, n: usize, rng: &mut u64) -> Vec<f64> {
 }
 
 struct SingleMcts {
-    // Диагностика веток выхода select(): [терминал, нераскрытый, БЕЗ ДЕТЕЙ].
-    // Третья ветка возвращает None не откатывая ничего — если поиск встал,
-    // виновата она.
+    // Diagnostics of select() exit branches: [terminal, unexpanded, NO CHILDREN].
+    // The third branch returns None without rolling anything back — if the search stalls,
+    // that branch is to blame.
     dbg: [u64; 3],
     arena: Arena,
     root: usize,
@@ -1537,25 +1631,26 @@ struct SingleMcts {
     // Dirichlet noise on root priors: on for self-play, off for eval / FSF / lagged
     // play (deterministic measurement of the network's choice).
     add_dirichlet: bool,
+    dirichlet_eps: f32,
     // Per-slot repetition planes in search (as in training's get_board_tensor).
     // Default false = slot-0-only. See ROADMAP / KNOWN_QUIRKS.
     rep_search_perslot: bool,
     // Python-side "game is done" (resigned / adjudicated / dropped), invisible to
     // is_over(). Without it collect_leaves kept spending batch slots on dead games.
     finished: bool,
-    // is_over() зовётся на каждом шаге и гоняет gen_legal корня; корень и
-    // position_history меняет только make_move, он кэш и сбрасывает.
+    // is_over() is called on every step and runs gen_legal on the root; only
+    // make_move changes the root and position_history, and it resets the cache.
     over_cache: Option<bool>,
 }
 
-/// Выбранный лист до кодирования: history[0] — сам лист.
+/// The chosen leaf before encoding: history[0] is the leaf itself.
 struct LeafEnc { history: Vec<Board>, rep: Vec<bool> }
 
-// Партии пула независимы, поэтому выбор листьев и применение выводов сети идут
-// по партиям параллельно. Свой пул, а не глобальный rayon: число потоков не
-// должно зависеть от того, кто ещё в процессе пользуется rayon.
-// Потоки пула не переживают fork: дочерний процесс, получивший пул родителя,
-// повис бы навсегда. Поэтому пул привязан к pid и в потомке строится заново.
+// Pool games are independent, so leaf selection and applying the network outputs run
+// per game in parallel. An own pool, not a global rayon one: the thread count must
+// not depend on who else in the process uses rayon.
+// Pool threads do not survive fork: a child process that inherited the parent's pool
+// would hang forever. So the pool is tied to the pid and rebuilt in a child.
 static POOL: std::sync::Mutex<Option<(u32, &'static rayon::ThreadPool)>> = std::sync::Mutex::new(None);
 fn pool() -> &'static rayon::ThreadPool {
     let mut g = POOL.lock().unwrap_or_else(|e| e.into_inner());
@@ -1622,6 +1717,7 @@ impl SingleMcts {
             c_puct: C_PUCT_V,
             fpu_reduction: FPU_REDUCTION_V,
             add_dirichlet: true,
+            dirichlet_eps: DIRICHLET_EPS_V as f32,
             rep_search_perslot: false,
             finished: false,
             over_cache: None,
@@ -1782,6 +1878,16 @@ impl SingleMcts {
         (leaf, history)
     }
 
+    fn fpu_at(&self, idx: usize) -> f32 {
+        let parent = self.arena.get(idx);
+        let mut visited_pol = 0.0f32;
+        for &ci in &parent.children {
+            let c = self.arena.get(ci);
+            if c.visits > 0 || c.virtual_loss > 0 { visited_pol += c.prior; }
+        }
+        (parent.wl - self.fpu_reduction * visited_pol.sqrt()).max(-1.0)
+    }
+
     fn select(&mut self) -> Option<usize> {
         let mut idx = self.root;
         loop {
@@ -1799,8 +1905,6 @@ impl SingleMcts {
             let no_kids = self.arena.get(idx).children.is_empty();
             if !is_exp { self.dbg[1] += 1; return Some(idx); }
             if no_kids { self.dbg[2] += 1; return None; }
-            let node = self.arena.get(idx);
-
             let parent_visits = (self.arena.get(idx).visits + self.arena.get(idx).virtual_loss).max(1);
             let sqrt_n = (parent_visits as f32).sqrt();
 
@@ -1816,18 +1920,12 @@ impl SingleMcts {
             // visited one, forcing a sweep of all ~42 root moves (2.3 visits/move at
             // 100 sims) and a uniform policy target. Fixed 2026-09-08,
             // see docs/experiments/policy_target_collapse.md.
-            let parent_q = self.arena.get(idx).q();
+            // FPU describes the position itself, not the parent's view of
+            // in-flight children. q() includes virtual loss and would invent a
+            // positive baseline for unvisited moves throughout a parallel batch.
+            let parent_q = self.arena.get(idx).wl;
             let n_ch = self.arena.get(idx).children.len();
-            let fpu = {
-                let fpu_reduction = self.fpu_reduction;
-                let mut visited_pol = 0.0f32;
-                for ci_pos in 0..n_ch {
-                    let ci = self.arena.get(idx).children[ci_pos];
-                    let c = self.arena.get(ci);
-                    if c.visits > 0 || c.virtual_loss > 0 { visited_pol += c.prior; }
-                }
-                (parent_q - fpu_reduction * visited_pol.sqrt()).max(-1.0)
-            };
+            let fpu = self.fpu_at(idx);
 
             let mut best = f32::NEG_INFINITY;
             let mut best_ci = self.arena.get(idx).children[0];
@@ -1845,8 +1943,9 @@ impl SingleMcts {
                 let ci = self.arena.get(idx).children[ci_pos];
                 let c = self.arena.get(ci);
                 let started = c.visits + c.virtual_loss;
-                if started == 0 {
-                    // later unvisited children have <= prior, cannot beat this one
+                if started == 0 && (c.lower, c.upper) == (-1, 1) {
+                    // Later ordinary unvisited children have <= prior and the
+                    // same FPU. Non-default bounds, however, must still be read.
                     if seen_unvisited { continue; }
                     seen_unvisited = true;
                 }
@@ -1962,11 +2061,13 @@ impl SingleMcts {
         let sum: f32 = priors.iter().sum();
         if sum <= 1e-12 { priors.iter_mut().for_each(|x| *x = 1.0/n as f32); }
         else { priors.iter_mut().for_each(|x| *x /= sum); }
+        let raw_priors = priors.clone();
+        let dirichlet_eps = self.dirichlet_eps;
         if add_noise {
             let dynamic_alpha = (10.0_f64 / n as f64).max(0.1);
             let noise = dirichlet_noise(dynamic_alpha, n, rng);
             for (p, &nd) in priors.iter_mut().zip(noise.iter()) {
-                *p = (1.0 - DIRICHLET_EPS_V as f32) * *p + DIRICHLET_EPS_V as f32 * nd as f32;
+                *p = (1.0 - dirichlet_eps) * *p + dirichlet_eps * nd as f32;
             }
         }
         let parent_side = board.side;
@@ -1975,6 +2076,7 @@ impl SingleMcts {
         for (i, &(f, t, p)) in legal.iter().enumerate() {
             let m = (f << 10) | (t << 3) | p.map(|pr| pr as u32 + 1).unwrap_or(0);
             let ci = self.arena.add(MctsNode::new(m, priors[i], child_side, Some(idx)));
+            self.arena.get_mut(ci).prior_raw = raw_priors[i];
             child_ids.push(ci);
         }
         // Sort by prior descending (LC0 SortEdges); select() relies on it to skip
@@ -2096,11 +2198,16 @@ impl SingleMcts {
         second + sims_remaining < best
     }
 
-    // Выбор листьев без кодирования: кодирование идёт отдельным параллельным
-    // проходом прямо в общий буфер пачки.
+    // Leaf selection without encoding: encoding runs as a separate parallel
+    // pass straight into the shared batch buffer.
     fn select_leaves(&mut self, parallel: usize) -> Vec<LeafEnc> {
         self.pending.clear();
         self.pending_boards.clear();
+        // A bounds-proven root needs no more simulations. Backing it up on every
+        // empty selection would inflate visit counts and trigger early stopping.
+        if self.arena.get(self.root).is_terminal {
+            return Vec::new();
+        }
         let mut out = Vec::with_capacity(parallel);
         for _ in 0..parallel {
             if let Some(leaf) = self.select() {
@@ -2128,10 +2235,18 @@ impl SingleMcts {
 
     fn apply_inference_flat(&mut self, pol_flat: &[f32], policy_size: usize,
                             values: &[f32], draws: &[f32], mlhs: &[f32], rng: &mut u64) {
+        debug_assert_eq!(self.pending.len(), values.len());
+        if self.pending.len() != values.len() {
+            eprintln!("apply_inference_flat: pending/value length mismatch — draining virtual loss");
+            for leaf in std::mem::take(&mut self.pending) {
+                self.apply_vloss(leaf, -VIRTUAL_LOSS_V);
+            }
+            self.pending_boards.clear();
+            return;
+        }
         let pending = std::mem::take(&mut self.pending);
         let boards  = std::mem::take(&mut self.pending_boards);
         for (i, leaf) in pending.into_iter().enumerate() {
-            if i >= values.len() { break; }
             self.apply_vloss(leaf, -VIRTUAL_LOSS_V);
             let is_root = leaf == self.root && self.add_dirichlet;
             let was_unexpanded = !self.arena.get(leaf).is_expanded;
@@ -2160,23 +2275,23 @@ impl SingleMcts {
         }
     }
 
-    /// Лучший корневой ход по правилу lc0 (search.cc:727 GetBestChildrenNoTemperature):
-    /// СНАЧАЛА класс исхода, и только внутри класса — визиты. Доказанный мат
-    /// набирает три посещения и по одним визитам проигрывает ходу, который
-    /// крутили двести раз, — так терялось 9 доказанных выигрышей из 12.
-    /// Среди выигрышей берётся кратчайший по m, среди проигрышей — длиннейший.
-    /// Возвращает индекс политики или -1.
+    /// Best root move by the lc0 rule (search.cc:727 GetBestChildrenNoTemperature):
+    /// FIRST the outcome class, and only inside the class the visits. A proven mate
+    /// gets three visits and by visits alone loses to a move that was
+    /// spun two hundred times — that is how 9 proven wins out of 12 were lost.
+    /// Among wins the shortest by m is taken, among losses the longest.
+    /// Returns the policy index or -1.
     fn best_move_idx(&self) -> i32 {
         let root = self.arena.get(self.root);
         if root.children.is_empty() { return -1; }
-        // 2 = доказанный выигрыш, 1 = неизвестно, 0 = доказанный проигрыш
+        // 2 = proven win, 1 = unknown, 0 = proven loss
         let rank = |c: &MctsNode| -> u8 {
             if c.upper == -1 { 2 } else if c.lower == 1 { 0 } else { 1 }
         };
-        // Если ничего не доказано — вернуть -1 и не вмешиваться: иначе подмена
-        // затёрла бы выборку с температурой в дебюте.
-        // Доказанный проигрыш одного из ходов — тоже не повод: вмешиваемся, только
-        // если есть доказанный выигрыш или проиграно всё.
+        // If nothing is proven — return -1 and do not interfere: otherwise the substitution
+        // would overwrite the temperature sampling in the opening.
+        // A proven loss of one of the moves is not a reason either: we interfere only
+        // if there is a proven win or everything is lost.
         let rs: Vec<u8> = root.children.iter().map(|&ci| rank(self.arena.get(ci))).collect();
         if !rs.contains(&2) && !rs.iter().all(|&r| r == 0) { return -1; }
         let mut best: Option<usize> = None;
@@ -2185,8 +2300,8 @@ impl SingleMcts {
             let (c, o) = (self.arena.get(ci), self.arena.get(b));
             let (rc, ro) = (rank(c), rank(o));
             let better = if rc != ro { rc > ro }
-                else if rc == 2 { c.m < o.m }              // кратчайший выигрыш
-                else if rc == 0 { c.m > o.m }              // длиннейший проигрыш
+                else if rc == 2 { c.m < o.m }              // shortest win
+                else if rc == 0 { c.m > o.m }              // longest loss
                 else if c.visits != o.visits { c.visits > o.visits }
                 else if c.visits > 0 { -c.q() > -o.q() }
                 else { c.prior > o.prior };
@@ -2247,7 +2362,7 @@ impl SingleMcts {
             let idx = Board::move_to_idx(f, t, p, side);
             if idx < POLICY_SIZE_MCTS {
                 idxs.push(idx as i32);
-                priors.push(c.prior);
+                priors.push(c.prior_raw);
                 visits.push(c.visits);
                 // -child.q(): value of the move in the parent's POV
                 qs.push(-c.q());
@@ -2312,7 +2427,8 @@ impl SingleMcts {
             old_node.side,
             new_parent,
         );
-            new_node.visits        = old_node.visits;
+        new_node.prior_raw     = old_node.prior_raw;
+        new_node.visits        = old_node.visits;
         new_node.wl            = old_node.wl;
         new_node.d             = old_node.d;
         new_node.m             = old_node.m;
@@ -2359,6 +2475,7 @@ impl SingleMcts {
         self.pending_boards.clear();
         // An irreversible move (halfmove_clock == 0) makes older positions unrepeatable.
         let new_hash = Self::board_hash(&self.root_board);
+        self.arena.get_mut(self.root).position_hash = new_hash;
         if self.root_board.halfmove_clock == 0 {
             self.position_history.clear();
         }
@@ -2426,10 +2543,13 @@ impl SingleMcts {
         if n == 0 { return; }
         let dynamic_alpha = (10.0_f64 / n as f64).max(0.1);
         let noise = dirichlet_noise(dynamic_alpha, n, rng);
+        let dirichlet_eps = self.dirichlet_eps;
         for (i, ci) in children.iter().enumerate() {
-            let p = self.arena.get(*ci).prior;
-            let mixed = (1.0 - DIRICHLET_EPS_V as f32) * p
-                      + DIRICHLET_EPS_V as f32 * noise[i] as f32;
+            // Always mix the immutable network prior. Feeding the previous noisy
+            // mixture back in would accumulate noise and corrupt re-noising.
+            let p = self.arena.get(*ci).prior_raw;
+            let mixed = (1.0 - dirichlet_eps) * p
+                      + dirichlet_eps * noise[i] as f32;
             self.arena.get_mut(*ci).prior = mixed;
         }
         // Re-sort by the new priors: select() relies on the order.
@@ -2506,6 +2626,13 @@ impl RustMCTS {
         for g in self.games.iter_mut() { g.add_dirichlet = enabled; }
     }
 
+    /// Root Dirichlet mixture weight (0 = pure network priors, 1 = pure noise).
+    pub fn set_dirichlet_eps(&mut self, eps: f32) {
+        assert!(eps.is_finite() && (0.0..=1.0).contains(&eps),
+                "dirichlet_eps must be finite and in [0, 1]");
+        for g in self.games.iter_mut() { g.dirichlet_eps = eps; }
+    }
+
     /// Per-slot repetition planes in search (default false = slot-0-only).
     pub fn set_rep_search_perslot(&mut self, enabled: bool) {
         for g in self.games.iter_mut() { g.rep_search_perslot = enabled; }
@@ -2527,9 +2654,9 @@ impl RustMCTS {
     pub fn reset_game(&mut self, game_idx: usize, engine: PyRef<CapablancaEngine>) {
         if game_idx >= self.games.len() { return; }
         let old = &self.games[game_idx];
-        let (contempt, c_puct, fpu, dirichlet, perslot) =
+        let (contempt, c_puct, fpu, dirichlet, dirichlet_eps, perslot) =
             (old.contempt, old.c_puct, old.fpu_reduction, old.add_dirichlet,
-             old.rep_search_perslot);
+             old.dirichlet_eps, old.rep_search_perslot);
         let mut fresh = SingleMcts::new_with_history(
             engine.board.clone(), engine.board_history.clone(),
             engine.position_history.clone());
@@ -2537,6 +2664,7 @@ impl RustMCTS {
         fresh.c_puct = c_puct;
         fresh.fpu_reduction = fpu;
         fresh.add_dirichlet = dirichlet;
+        fresh.dirichlet_eps = dirichlet_eps;
         fresh.rep_search_perslot = perslot;
         self.games[game_idx] = fresh;
         if game_idx < self.leaf_counts.len() { self.leaf_counts[game_idx] = 0; }
@@ -2569,12 +2697,12 @@ impl RustMCTS {
             flat.spare_capacity_mut()[..n].par_chunks_mut(cols).zip(leaves.par_iter())
                 .for_each(|(chunk, l)| {
                     chunk.fill(std::mem::MaybeUninit::new(0.0));
-                    // SAFETY: весь кусок только что инициализирован.
+                    // SAFETY: the whole block was just initialised.
                     let t: &mut [f32] = unsafe { &mut *(chunk as *mut [std::mem::MaybeUninit<f32>] as *mut [f32]) };
                     let b = &l.history[0];
                     boards_to_tensor_slice(t, &l.history, &l.rep, b.side, b.halfmove_clock, b.castling);
                 });
-            // SAFETY: все n элементов записаны выше.
+            // SAFETY: all n elements were written above.
             unsafe { flat.set_len(n); }
             (per_game, flat)
         }));
@@ -2678,9 +2806,9 @@ impl RustMCTS {
                 &val[off..off + count], &drw[off..off + count], &mlh[off..off + count], rng,
             );
         };
-        // Шум Дирихле берётся из общего rng только при раскрытии корня. Такие
-        // партии идут последовательно в прежнем порядке — поток случайных чисел
-        // тот же, что без параллелизма; остальным rng не нужен.
+        // Dirichlet noise is taken from the shared rng only when the root is expanded. Such
+        // games run sequentially in the old order — the random stream is
+        // the same as without parallelism; the others do not need the rng.
         let needs_rng = |game: &SingleMcts| game.add_dirichlet
             && !game.arena.get(game.root).is_expanded && game.pending.contains(&game.root);
         for g in 0..self.games.len() {
@@ -2723,15 +2851,15 @@ impl RustMCTS {
         self.games.iter().map(|g| g.root_value()).collect()
     }
 
-    /// Лучший ход на КАЖДУЮ игру с учётом доказанных исходов. Цель обучения
-    /// при этом остаётся распределением визитов — подменяется только сыгранный
-    /// ход, как это делает книга стартов.
+    /// Best move for EACH game taking proven outcomes into account. The training target
+    /// stays the visit distribution — only the played move is
+    /// substituted, the way the opening book does.
     pub fn get_best_moves(&self) -> Vec<i32> {
         self.games.iter().map(|g| g.best_move_idx()).collect()
     }
 
-    /// Помечен ли корень терминальным (доказан границами) и границы детей:
-    /// upper == -1 у ребёнка = ребёнок проигрывает = МЫ выигрываем этим ходом.
+    /// Whether the root is marked terminal (proven by bounds) and the children's bounds:
+    /// upper == -1 on a child = the child loses = WE win with this move.
     pub fn get_root_proof(&self) -> Vec<(bool, Vec<i32>, Vec<i8>, Vec<i8>, Vec<i32>)> {
         self.games.iter().map(|g| {
             let r = g.arena.get(g.root);
@@ -2750,7 +2878,7 @@ impl RustMCTS {
         }).collect()
     }
 
-    /// Счётчики веток выхода select(): [терминал, нераскрытый, без детей].
+    /// Counters of select() exit branches: [terminal, unexpanded, no children].
     pub fn get_select_exits(&self) -> Vec<(u64, u64, u64)> {
         self.games.iter().map(|g| (g.dbg[0], g.dbg[1], g.dbg[2])).collect()
     }
@@ -2792,9 +2920,9 @@ impl RustMCTS {
         let mut max_kl = 0.0_f32;
         let mut has_prev = true;
         for g in &mut self.games {
-            // Доигранные слоты пропускаем. Их корень терминален или без визитов,
-            // а `kld_compute_gain` на таком возвращает бесконечность — и одна
-            // законченная партия отключала ранний выход всей пачке до конца.
+            // Skip games that are already finished. Their root is terminal or has no visits,
+            // and `kld_compute_gain` returns infinity on such a root — and one
+            // finished game disabled the early exit for the whole batch until the end.
             if g.finished || g.is_over() { continue; }
             let kl = g.kld_compute_gain();
             if kl.is_infinite() {
