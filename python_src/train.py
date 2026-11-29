@@ -14,6 +14,7 @@ import shutil
 import signal
 import time
 import pickle
+import random
 import subprocess
 import numpy as np
 
@@ -59,7 +60,7 @@ class ModelEMA:
                 else:
                     os_.append(self.shadow[k])
                     ov.append(v.detach())
-            # Одним foreach вместо сотни мелких ядер: тот же lerp, побитно.
+            # One foreach instead of a hundred tiny kernels: the same lerp, bit-exact.
             if fs:
                 torch._foreach_lerp_(fs, fv, 1.0 - self.decay)
             for s, v in zip(os_, ov):
@@ -120,15 +121,17 @@ class LaggedOpponentPool:
 def get_fsf_schedule(iteration: int, base_self_play: int):
     """Returns (self_games, fsf_games_this_iter, fsf_every) for the given iteration.
 
-    Schedule:
-      iter 0-29:  1152 self games; 269 FSF games every 3rd iteration
-      iter 30-49: 2304 self games; 288 FSF games every 5th iteration
-      iter 50+:   base_self_play, no FSF
+    The historical counts were tuned at base_self_play=128. Scale them with the
+    configured budget instead of silently overriding --games.
     """
     if iteration < 30:
-        return 1152, (269 if iteration % 3 == 0 else 0), 3
+        self_games = 9 * base_self_play
+        fsf_games = max(1, round(base_self_play * 269 / 128)) if base_self_play > 0 else 0
+        return self_games, (fsf_games if iteration % 3 == 0 else 0), 3
     elif iteration < 50:
-        return 2304, (288 if iteration % 5 == 0 else 0), 5
+        self_games = 18 * base_self_play
+        fsf_games = max(1, round(base_self_play * 288 / 128)) if base_self_play > 0 else 0
+        return self_games, (fsf_games if iteration % 5 == 0 else 0), 5
     else:
         return base_self_play, 0, 0
 
@@ -156,14 +159,13 @@ def _uci_to_int(uci: str, engine):
 class FairyStockfishWrapper:
     """UCI wrapper around Fairy-Stockfish for the Capablanca variant."""
     def __init__(self, path: str, skill: int = None, elo: int = None):
-        """skill / elo — настоящие ручки силы движка.
+        """skill / elo — the real strength knobs of the engine.
 
-        `go nodes N` силу почти не снижает: даже при N=1 движок отвечает
-        статической оценкой с qsearch и обыгрывает всё, что мы обучали, всухую
-        (0 из 64 при 96% против Random). Ступеней между Random и FSF там нет.
-        `Skill Level` (-20..20) и `UCI_LimitStrength`+`UCI_Elo` (500..2850) дают
-        нормальную лестницу. См. docs/experiments/fsf_ladder.md.
-        """
+        `go nodes N` barely weakens it: even at N=1 the engine answers with a
+        static evaluation plus qsearch and beats everything we trained, clean
+        (0 of 64 at 96% against Random). There are no steps between Random and FSF.
+        `Skill Level` (-20..20) and `UCI_LimitStrength`+`UCI_Elo` (500..2850) give
+        a proper ladder. See docs/experiments/fsf_ladder.md."""
         if not os.path.exists(path):
             raise FileNotFoundError(f"Fairy-Stockfish не найден: {path}")
         self.proc = subprocess.Popen(
@@ -172,8 +174,8 @@ class FairyStockfishWrapper:
         )
         self._send("uci");          self._wait("uciok")
         self._send("setoption name UCI_Variant value capablanca")
-        # Без сети движок считает классикой и слабее себя же на +417 Elo
-        # (замер 19.09, 22 победы из 24). Файл лежит рядом с бинарником.
+        # Without the NNUE file the engine evaluates classically and is +417 Elo weaker
+        # than itself (measured 19.09, 22 wins out of 24). The file sits next to the binary.
         _net = os.path.join(os.path.dirname(os.path.abspath(path)),
                             "capablanca-bb644ef32758.nnue")
         if os.path.exists(_net):
@@ -204,7 +206,10 @@ class FairyStockfishWrapper:
         self._send(f"go nodes {nodes}")
         score_cp = 0
         while True:
-            line = self.proc.stdout.readline().strip()
+            raw = self.proc.stdout.readline()
+            if not raw:
+                raise RuntimeError("Fairy-Stockfish process closed unexpectedly")
+            line = raw.strip()
             if line.startswith("info"):
                 parts = line.split()
                 if "score" in parts:
@@ -225,14 +230,12 @@ class FairyStockfishWrapper:
 
 
 def _load_book_openings(cfg, count: int):
-    """Книжные линии, в которых у БЕЛЫХ перевес по оценке движка.
+    """Book lines where WHITE is ahead by the engine evaluation.
 
-    Оценка движка завышена по величине, но направление у неё верное (проверено
-    партиями движка против себя: 80% у белых против 30% в контроле). Поэтому
-    для отбора она годится, а в метки её пускать нельзя.
-    """
+    The engine evaluation is overstated in magnitude, but its direction is right (checked
+    with engine-vs-itself games: 80% for White against 30% in the control). So it is fine
+    for selection, but must not go into the labels."""
     import json
-    import random
     try:
         with open(cfg.book_path) as f:
             lines = json.load(f)["lines"]
@@ -245,9 +248,13 @@ def _load_book_openings(cfg, count: int):
     return [random.choice(bad_for_black) for _ in range(count)]
 
 
+_CONFIG_DEFAULT = object()
+
+
 def generate_fsf_games(net, device, cfg, num_games: int, fsf_path: str,
                        fsf_nodes: int, mcts_sims: int = 100,
-                       openings=None, nn_side_fixed=None, value_alpha=None):
+                       openings=None, nn_side_fixed=None, value_alpha=None,
+                       fsf_skill=_CONFIG_DEFAULT, fsf_elo=_CONFIG_DEFAULT):
     """Plays num_games against an external opponent; only the NN's positions are saved.
 
     fsf_nodes == 0 : random mover. Value = game result.
@@ -260,17 +267,17 @@ def generate_fsf_games(net, device, cfg, num_games: int, fsf_path: str,
     All games in a batch share `nn_side`; the side alternates between batches.
     Returns (samples, nn_wins, nn_draws, nn_losses).
     """
-    # Вес оценки движка в цели для value. Для книжных стартов вызывающий ставит
-    # ноль: замер 16.09 — оценки движка в дебюте завышены примерно вдесятеро
-    # (+7.22 там, где реально около +240 Elo), в метках они портят value-голову.
+    # Weight of the engine evaluation in the value target. For book starts the caller
+    # sets zero: measured 16.09 — engine evaluations in the opening are overstated
+    # about tenfold (+7.22 where the truth is ~+240 Elo), and in the labels they spoil the value head.
     fsf_value_alpha = (value_alpha if value_alpha is not None
                        else getattr(cfg, 'fsf_value_alpha', 0.7))
     fsf_noise_prob  = getattr(cfg, 'fsf_noise_prob', 0.0)
     use_random = (fsf_nodes == 0)
     opp_label = "Random" if use_random else f"FSF-{fsf_nodes}"
-    # Партии против движка — тоже партии: в архив они идут помеченными как
-    # чужие, чтобы их не спутали с самоигрой. Политика есть только на ходах
-    # СЕТИ: за движок распределения визитов у нас нет.
+    # Games against the engine are games too: they go into the archive marked as
+    # foreign so they are not confused with self-play. A policy exists only on the
+    # NETWORK's moves: we have no visit distribution for the engine.
     arch_fsf = None
     if getattr(cfg, "archive_dir", ""):
         arch_fsf = archive_mod.ArchiveWriter(
@@ -279,20 +286,21 @@ def generate_fsf_games(net, device, cfg, num_games: int, fsf_path: str,
     fsf = None
     if not use_random:
         try:
-            fsf = FairyStockfishWrapper(fsf_path,
-                                        skill=getattr(cfg, 'fsf_skill', None),
-                                        elo=getattr(cfg, 'fsf_elo', None))
+            skill = (getattr(cfg, 'fsf_skill', None)
+                     if fsf_skill is _CONFIG_DEFAULT else fsf_skill)
+            elo = (getattr(cfg, 'fsf_elo', None)
+                   if fsf_elo is _CONFIG_DEFAULT else fsf_elo)
+            fsf = FairyStockfishWrapper(fsf_path, skill=skill, elo=elo)
         except Exception as e:
             print(f"  ❌ FSF: {e}")
+            if arch_fsf is not None:
+                arch_fsf.close()
             return [], 0, 0, 0
 
     # >=2 batches so `nn_side = b % 2` still splits the colours ~50/50;
     # one giant batch would play every game as the same side.
     batch_sz = max(1, min(cfg.mcts_batch, (num_games + 1) // 2))
-    mcts = UltraFastMCTS(net, device, c_puct=1.745, batch_size=batch_sz,
-                         add_dirichlet=False, parallel_sims=cfg.mcts_parallel_sims,
-                         contempt=cfg.contempt,
-                         rep_search_perslot=cfg.rep_search_perslot)
+    mcts = _make_mcts(net, cfg, device, batch_sz, add_dirichlet=False)
 
     all_samples = []
     wins = draws = losses = errors = 0
@@ -301,11 +309,11 @@ def generate_fsf_games(net, device, cfg, num_games: int, fsf_path: str,
 
     for b in range(num_batches):
         n = min(batch_sz, num_games - b * batch_sz)
-        # Сторона сети: обычно чередуется по пачкам, но для книжных стартов
-        # задаётся снаружи — там сеть всегда садится за ХУДШУЮ сторону, чтобы
-        # учитель показал ей проигрыш. За лучшую сажать нельзя: сеть перевес не
-        # реализует (замер 16.09: 60% там, где движок берёт 80%), и выучила бы
-        # «хорошая позиция плохая».
+        # Network side: usually alternates per batch, but for book starts it is
+        # set from outside — there the network always takes the WORSE side so the
+        # teacher shows it a loss. It must not take the better side: the network does not
+        # convert an advantage (measured 16.09: 60% where the engine takes 80%), and it
+        # would learn "a good position is a bad one".
         nn_side = nn_side_fixed if nn_side_fixed is not None else b % 2
         engines = [CapablancaEngine() for _ in range(n)]
         uci_history = [[] for _ in range(n)]
@@ -318,15 +326,26 @@ def generate_fsf_games(net, device, cfg, num_games: int, fsf_path: str,
                         break
                     engines[g].make_move_int(mv)
                     uci_history[g].append(uci)
-                start_ply = max(start_ply, len(uci_history[g]))
+            # A single game-wide ply chooses which side the network plays in this
+            # batch. Trim every line to the shortest valid prefix so an illegal UCI
+            # move (or just a different line length) cannot desynchronise sides/MLH.
+            start_ply = min((len(h) for h in uci_history), default=0)
+            if any(len(h) != start_ply for h in uci_history):
+                engines = [CapablancaEngine() for _ in range(n)]
+                for g in range(n):
+                    prefix = uci_history[g][:start_ply]
+                    for uci in prefix:
+                        mv = _uci_to_int(uci, engines[g])
+                        assert mv is not None and engines[g].make_move_int(mv)
+                    uci_history[g] = prefix
         tree = mcts.new_tree(engines)
 
         # NN positions only: [board, sparse_pol, side, ply, root_q, root_d, fsf_eval, move].
         # fsf_eval is filled when the opponent replies; score_cp > 0 means the
         # mover (FSF) is winning, so the NN's view is -tanh(cp/400).
         positions = [[] for _ in range(n)]
-        # Счётчики стартуют с книжного полухода, иначе цель moves-left съедет
-        # на длину дебюта: она считается как total_plies - ply.
+        # Counters start at the book ply, otherwise the moves-left target drifts
+        # by the length of the opening: it is computed as total_plies - ply.
         game_plies = [start_ply] * n
         adjudicated = [None] * n
         broken = [False] * n
@@ -354,6 +373,10 @@ def generate_fsf_games(net, device, cfg, num_games: int, fsf_path: str,
                     side = eng.side_to_move()
                     pol_idx, pol_val = sparse_pols[g]
                     pol_lookup = {int(i): float(v) for i, v in zip(pol_idx, pol_val)}
+                    legal_idx = np.asarray([
+                        eng.move_int_to_policy_idx(m) for m in legal
+                        if eng.move_int_to_policy_idx(m) is not None
+                    ], dtype=np.int16)
                     positions[g].append([
                         np.asarray(eng.get_board_tensor(), dtype=np.float32),
                         (np.asarray(pol_idx, dtype=np.int16),
@@ -361,9 +384,9 @@ def generate_fsf_games(net, device, cfg, num_games: int, fsf_path: str,
                         side, move_num,
                         float(vals[g]) if g < len(vals) else None,
                         float(draw_ps[g]) if g < len(draw_ps) else None,
-                        None, -1,
+                        None, -1, legal_idx,
                     ])
-                    move = _sample_move_from_policy(eng, pol_lookup, legal)
+                    move = _sample_move_from_policy(eng, pol_lookup, legal, tau=cfg.opponent_temperature)
                     positions[g][-1][7] = int(move)
                 elif use_random:
                     move = int(np.random.choice(legal))
@@ -395,6 +418,16 @@ def generate_fsf_games(net, device, cfg, num_games: int, fsf_path: str,
                     tree.set_game_finished(g)
                     continue
                 adj = eng.adjudication_result() if cfg.adjudicate else None
+                if adj is not None and cfg.adjudicate_q_gate > 0.0:
+                    # Gate only on positions evaluated by the network this ply;
+                    # after an opponent move the next NN search will re-check it.
+                    if not is_nn:
+                        adj = None
+                    else:
+                        root_v_raw = float(vals[g]) if g < len(vals) else 0.0
+                        root_v_white = root_v_raw if side == 0 else -root_v_raw
+                        if root_v_white * adj < cfg.adjudicate_q_gate:
+                            adj = None
                 if adj is not None:
                     adjudicated[g] = adj
                     tree.set_game_finished(g)
@@ -434,7 +467,7 @@ def generate_fsf_games(net, device, cfg, num_games: int, fsf_path: str,
                                           ply=row[3], side=row[2], full=True,
                                           root_q=row[4] or 0.0, root_d=row[5],
                                           move=-1, move_raw=row[7])
-            for board_np, pol_sparse, side, ply, root_q, root_d, fsf_eval, _mv in positions[g]:
+            for board_np, pol_sparse, side, ply, root_q, root_d, fsf_eval, _mv, legal_idx in positions[g]:
                 z = result if side == 0 else -result
                 if not use_random and fsf_eval is not None:
                     # Mix FSF's dense positional eval with the game result.
@@ -444,7 +477,7 @@ def generate_fsf_games(net, device, cfg, num_games: int, fsf_path: str,
                 mlh_norm = min(1.0, remaining / MLH_PLY_NORM)
                 all_samples.append(pack_sample_sparse(
                     board_np, pol_sparse, float(v), float(mlh_norm),
-                    -1, float(draw_target)))
+                    -1, float(draw_target), legal_idx))
 
     if arch_fsf is not None:
         n_a = arch_fsf.close()
@@ -515,39 +548,15 @@ def generate_lagged_games(net, lagged_sd: dict, cfg, device: "torch.device",
 
     from model import CapablancaNet
 
-    lagged_net = CapablancaNet(
-        cfg.num_channels, cfg.num_res_blocks,
-        enable_mlh=cfg.enable_mlh,
-        num_transformer_blocks=cfg.num_transformer_blocks,
-        transformer_heads=cfg.transformer_heads,
-        enable_future=cfg.enable_future,
-        qkv_bias=cfg.qkv_bias,
-        use_rmsnorm=cfg.use_rmsnorm,
-        piece_embed_dim=cfg.piece_embed_dim,
-        qk_norm=cfg.qk_norm,
-        swiglu=cfg.swiglu,
-        attn_policy=cfg.attn_policy,
-        smolgen_dim=cfg.smolgen_dim,
-        ffn_mult=cfg.ffn_mult,
-        restricted_policy=cfg.restricted_policy,
-        abs_pos_embed=cfg.abs_pos_embed,
-        wide_value=cfg.wide_value,
-        num_registers=cfg.num_registers,
-        value_residual=cfg.value_residual,
-        hyper_streams=cfg.hyper_streams,
-    ).to(device)
+    lagged_net = CapablancaNet(**cfg.model_kwargs()).to(device)
     lagged_net.load_state_dict(lagged_sd, strict=False)
     lagged_net.eval()
 
     # >=2 batches so `nn_side = b % 2` still splits the colours ~50/50;
     # one giant batch would play every game as the same side.
     batch_sz = max(1, min(cfg.mcts_batch, (num_games + 1) // 2))
-    mcts_cur = UltraFastMCTS(net, device, c_puct=1.745, batch_size=batch_sz,
-                             add_dirichlet=True, parallel_sims=cfg.mcts_parallel_sims,
-                             rep_search_perslot=cfg.rep_search_perslot)
-    mcts_lag = UltraFastMCTS(lagged_net, device, c_puct=1.745, batch_size=batch_sz,
-                             add_dirichlet=False, parallel_sims=cfg.mcts_parallel_sims,
-                             rep_search_perslot=cfg.rep_search_perslot)
+    mcts_cur = _make_mcts(net, cfg, device, batch_sz, add_dirichlet=True)
+    mcts_lag = _make_mcts(lagged_net, cfg, device, batch_sz, add_dirichlet=False)
 
     all_samples = []
     cur_wins = cur_draws = cur_losses = 0
@@ -589,6 +598,10 @@ def generate_lagged_games(net, lagged_sd: dict, cfg, device: "torch.device",
                 pol_lookup = {int(i): float(v) for i, v in zip(pol_idx, pol_val)}
 
                 if is_current:
+                    legal_idx = np.asarray([
+                        eng.move_int_to_policy_idx(m) for m in legal
+                        if eng.move_int_to_policy_idx(m) is not None
+                    ], dtype=np.int16)
                     positions[g].append((
                         np.asarray(eng.get_board_tensor(), dtype=np.float32),
                         (np.asarray(pol_idx, dtype=np.int16),
@@ -596,9 +609,10 @@ def generate_lagged_games(net, lagged_sd: dict, cfg, device: "torch.device",
                         side, move_num,
                         float(vals[g]) if g < len(vals) else None,
                         float(draws[g]) if g < len(draws) else None,
+                        legal_idx,
                     ))
 
-                move = _sample_move_from_policy(eng, pol_lookup, legal)
+                move = _sample_move_from_policy(eng, pol_lookup, legal, tau=cfg.opponent_temperature)
                 eng.make_move_int(move)
                 game_plies[g] += 1
                 tree_cur.make_move(g, move)   # keep BOTH trees on the real position
@@ -607,6 +621,11 @@ def generate_lagged_games(net, lagged_sd: dict, cfg, device: "torch.device",
                     tree_cur.set_game_finished(g); tree_lag.set_game_finished(g)
                     continue
                 adj = eng.adjudication_result() if cfg.adjudicate else None
+                if adj is not None and cfg.adjudicate_q_gate > 0.0:
+                    root_v_raw = float(vals[g]) if g < len(vals) else 0.0
+                    root_v_white = root_v_raw if side == 0 else -root_v_raw
+                    if root_v_white * adj < cfg.adjudicate_q_gate:
+                        adj = None
                 if adj is not None:
                     adjudicated[g] = adj
                     tree_cur.set_game_finished(g); tree_lag.set_game_finished(g)
@@ -639,14 +658,14 @@ def generate_lagged_games(net, lagged_sd: dict, cfg, device: "torch.device",
                     arch_fsf.add_position(row[0], row[1][0], row[1][1], game=g_id,
                                           ply=row[3], side=row[2], full=True,
                                           root_q=row[4] or 0.0, root_d=row[5])
-            for board_np, pol_sparse, side, ply, root_q, root_d in positions[g]:
+            for board_np, pol_sparse, side, ply, root_q, root_d, legal_idx in positions[g]:
                 z = result if side == 0 else -result
                 v, draw_target = _blend_value(cfg, z, root_q, root_d, result)
                 remaining = max(0, total_plies - ply)
                 mlh_norm = min(1.0, remaining / MLH_PLY_NORM)
                 all_samples.append(pack_sample_sparse(
                     board_np, pol_sparse, float(v), float(mlh_norm),
-                    -1, float(draw_target)))
+                    -1, float(draw_target), legal_idx))
 
     if arch_fsf is not None:
         n_a = arch_fsf.close()
@@ -658,7 +677,8 @@ def generate_lagged_games(net, lagged_sd: dict, cfg, device: "torch.device",
           f"| wr={wr:.1%} | {len(all_samples)} позиций")
     return all_samples, cur_wins, cur_draws, cur_losses
 
-from model import CapablancaNet
+from model import (CapablancaNet, architecture_dict, architecture_hash,
+                   architecture_mismatch)
 from mcts import UltraFastMCTS
 
 try:
@@ -704,8 +724,9 @@ class Config:
     # Modern-transformer stack from LLM practice. All default-off (they change
     # the architecture: fresh run or distillation only).
     qk_norm: bool = False        # RMSNorm on Q and K before the dot product
+    gated_attention: bool = False  # per-head sigmoid gate after SDPA
     swiglu: bool = False         # gated FFN instead of Linear→Mish→Linear
-    smolgen_dim: int = 0         # >0 → Smolgen с вектором такого размера
+    smolgen_dim: int = 0         # >0 → Smolgen with a vector of this size
     attn_policy: bool = False    # bilinear from→to policy head instead of Linear(C*80, 7000)
     ffn_mult: int = 2                # FFN multiplier in transformer blocks
     restricted_policy: bool = False  # policy head only on the 2672 reachable indices
@@ -714,6 +735,10 @@ class Config:
     num_registers: int = 0       # extra learnable non-square tokens for the transformer
     value_residual: bool = False # ResFormer: mix layer-0 values into later layers
     hyper_streams: int = 0       # mHC: widen the residual into N streams (0 = plain residual)
+    dca_k: int = 0               # DeepCrossAttention: first + pooled + last-k outputs (0 = off)
+    res_block_type: str = "default"  # "default" or nested "bottleneck"
+    global_pool_interval: int = 0     # add pooled channel mixing every N ResBlocks
+    res_branch_zero_init: bool = False  # zero the last norm of each ResBlock branch
     # "adamw" or "muon" (Muon on 2D weights, AdamW on everything else).
     optimizer: str = "adamw"
     # Muon's update is unit-scale, so its LR (~1e-2) is on a different scale
@@ -729,38 +754,38 @@ class Config:
     fast_simulations: int = 80
     fast_sim_fraction: float = 0.75
     playout_cap_train_only_full: bool = True
-    c_puct: float = 1.25
-    opening_plies: int = 0            # форсировать первые N полуходов перебором
-    random_plies: int = 0             # случайных полуходов поверх переборных
+    c_puct: float = 1.745  # Rust engine default; applied explicitly in every generator
+    opening_plies: int = 0            # force the first N plies by enumeration
+    random_plies: int = 0             # random plies on top of the enumerated ones
     random_plies_fraction: float = 0.5
     temperature_moves: int = 50       # more exploration early in the game
     temperature: float = 1.0          # tau for first temperature_moves moves (1.0 = proportional to visit counts)
     temperature_late: float = 0.0     # tau after a 20-ply linear ramp past temperature_moves; 0.0 = hard argmax
     games_per_iter: int = 128
     max_game_length: int = 300  # ply
-    # Партию, отыгравшую столько полуходов подряд, снять с пула и отложить в
-    # очередь: она доигрывается позже, а слот тем временем занимает другая.
-    # 0 = выключено. Замер 15.09: порог 150 даёт ~6% скорости сам по себе,
-    # а вместе с доливом слотов — до потолка в 19%.
+    # A game that has played this many plies in a row is removed from the pool and
+    # queued: it is finished later while another game takes the slot.
+    # 0 = off. Measured 15.09: threshold 150 gives ~6% speed by itself,
+    # and together with slot refill up to a 19% ceiling.
     park_after_plies: int = 0
-    # Доля партий итерации, которые начинаются с книжной позиции, ЗАВЕДОМО
-    # плохой для сети, и играются против движка-учителя. Лечит измеренную
-    # слепоту value-головы в дебюте: сеть считает равными позиции, между
-    # которыми на деле около 390 Elo. 0 = выключено.
+    # Share of the iteration's games that start from a book position KNOWN to be
+    # bad for the network and are played against the engine teacher. Cures the
+    # measured blindness of the value head in the opening: the network calls equal
+    # positions that are really about 390 Elo apart. 0 = off.
     book_path: str = ""
     book_fraction: float = 0.0
-    book_min_eval: float = 1.5      # какие линии считать плохими для чёрных
-    book_fsf_nodes: int = 20000     # учитель должен выигрывать, но не громить
-    # Отдельный путь к движку: общий `fsf_path` включает старый курс с фазами.
+    book_min_eval: float = 1.5      # which lines count as bad for Black
+    book_fsf_nodes: int = 20000     # the teacher must win but not crush
+    # Separate path to the engine: the shared `fsf_path` enables the old phased curriculum.
     book_fsf_path: str = "fairy-stockfish-largeboard_x86-64-bmi2"
-    # Отложить остаток пула, когда новых партий в итерации уже нет, а живых
-    # слотов осталось меньше половины: в этом режиме лист стоит вдвое дороже.
+    # Park the rest of the pool when there are no new games in the iteration and
+    # fewer than half the slots are alive: in that mode a leaf costs twice as much.
     park_tail: bool = False
     mcts_batch: int = 128
-    # Групп партий по mcts_batch в каждой, со своим деревом: пока карта считает
-    # пачку одной, процессор готовит другую. 1 = прежний последовательный цикл.
+    # Groups of games by mcts_batch, each with its own tree: while the GPU computes
+    # one batch, the CPU prepares the next. 1 = the old sequential loop.
     selfplay_groups: int = 1
-    mcts_parallel_sims: int = 32  # leaves per MCTS step (more = fewer round-trips Python↔GPU)
+    mcts_parallel_sims: int = 8  # keep >= 12 sequential PUCT rounds at the default 100 sims
     # torch.compile mode for inference net: None / 'default' / 'reduce-overhead' / 'max-autotune'.
     # None = no compilation (fast start). NOT 'reduce-overhead' on Blackwell: CUDA graphs crash there.
     compile_inference: Optional[str] = None
@@ -795,6 +820,9 @@ class Config:
     # improved policy, Danihelka 2022). Only the stored TARGET changes; move
     # selection stays on visit counts.
     policy_target_mode: str = "visits"
+    # Mask policy logits to the legal moves stored with each sample. Old samples
+    # without the mask keep the legacy full-7000 softmax.
+    legal_policy_mask: bool = False
     # Adjudicate clearly-decided games early (Rust adjudication_result: material
     # balance ≥8, halfmove clock ≥20, ≥15 full moves). Changes training data.
     adjudicate: bool = False
@@ -805,6 +833,10 @@ class Config:
     # Per-slot repetition planes during search (matches the training encoding).
     # False = slot-0-only. Changes search-time NN inputs.
     rep_search_perslot: bool = False
+    # Root Dirichlet mixture weight used by Rust MCTS.
+    dirichlet_eps: float = 0.35
+    # Move-sampling temperature in FSF and lagged games (kept separate from self-play).
+    opponent_temperature: float = 0.8
     # LC0 MLH loss weight (0.1 is the lc0 value).
     mlh_loss_weight: float = 0.1
     # Future move loss weight. Auxiliary — keep small.
@@ -815,16 +847,16 @@ class Config:
     pretrain_epochs: int = 0
     pretrain_only: bool = False  # exit immediately after distillation (skip self-play loop)
 
-    # Инференс self-play через TensorRT вместо torch.compile: 1.40x на замере
-    # 14.09, лучший ход совпадает в 100% позиций. Движок пересобирается каждую
-    # итерацию под свежие веса (экспорт + сборка — десятки секунд). В самоигре
-    # итог −18% (project_trt_selfplay), поэтому выключено.
+    # Self-play inference through TensorRT instead of torch.compile: 1.40x measured
+    # on 14.09, the best move agrees in 100% of positions. The engine is rebuilt every
+    # iteration for the fresh weights (export + build — tens of seconds). In self-play
+    # the result is −18% (project_trt_selfplay), hence off.
     trt_inference: bool = False
-    # Пессимизм поиска к непосещённым ходам. None = умолчание движка (0.33).
-    # В ИГРЕ высокое значение доказано матчем (15.09: 1.0 против 0.33 — 60.2%,
-    # около +72 Elo). В SELF-PLAY это НЕ то же самое: цель для политики — само
-    # распределение посещений, и делая его резче, мы приближаем цель к тому, что
-    # сеть и так думает. Менять только после отдельного замера.
+    # Search pessimism towards unvisited moves. None = the engine default (0.33).
+    # IN PLAY a high value is proven by a match (15.09: 1.0 against 0.33 — 60.2%,
+    # about +72 Elo). In SELF-PLAY this is NOT the same thing: the policy target is
+    # the visit distribution itself, and sharpening it moves the target towards what
+    # the network already thinks. Change only after a separate measurement.
     fpu: float = None
     policy_temp: float = 1.0
     buffer_max: int = 1_000_000
@@ -845,15 +877,15 @@ class Config:
     resign_wdl_early: float = 0.95    # stricter on early iterations
     lr_restarts: bool = False
     # Resign playthrough (LC0 tournament.cc:388).
-    # Доля партий, играемых БЕЗ права сдаться. Нужна вдвойне: такие партии дают
-    # эндшпили, которых сеть иначе не видит (матом кончается 8% партий, сдачей
-    # 82%), и по ним же меряется доля ложных сдач. Цена — партии в них втрое
-    # длиннее: сдача обрывает партию в среднем за 137 полуходов до конца.
+    # Share of games played WITHOUT the right to resign. Needed twice over: they give
+    # endgames the network would not otherwise see (8% of games end by mate, 82% by
+    # resignation), and they also measure the share of false resignations. The price is
+    # games three times longer: resignation cuts a game ~137 plies before the end.
     resign_playthrough: float = 0.10
-    # Каталог архива самоигры. Пусто — архив не ведётся (поведение как раньше).
+    # Archive directory for self-play. Empty — no archive (behaviour as before).
     archive_dir: str = ""
-    # Зерно генератора в Rust-поиске. None — от часов, как и было. Задаётся
-    # только тестами и A/B, где два прогона надо сравнить напрямую.
+    # Seed of the Rust search RNG. None — from the clock, as before. Set only
+    # by tests and A/B runs where two runs must be compared directly.
     search_seed: Optional[int] = None
 
     # Infrastructure
@@ -878,18 +910,22 @@ class Config:
     # When changing --lr on restart, pass --reset-scheduler so the scheduler
     # starts a new cycle rather than continuing mid-cycle
     reset_scheduler: bool = False
+    reset_optimizer: bool = False
+    # New checkpoints store the architecture. Intentional architecture A/B runs
+    # may warm-start from a different shape only with this explicit override.
+    allow_arch_mismatch: bool = False
 
     # policy_loss below this threshold = collapse — checkpoint not saved
     collapse_threshold: float = 0.01
 
     # EMA of model weights for self-play
     use_ema: bool = True
-    # Распад EMA задаётся НА ШАГ обучения, а осмысленная величина — окно в
-    # ИТЕРАЦИЯХ. Фиксированный 0.9999 давал окно ~10 итераций только при
-    # ~1000 шагах на итерацию; при 40 шагах окно растягивалось до 250 итераций,
-    # и self-play 20 итераций подряд играла почти стартовая сеть (замерено на
-    # v7: к iter30 EMA ушла от старта на 7% того, куда ушли живые веса).
-    # 0 = вывести из ema_window_iters и числа шагов; >0 = задать явно.
+    # EMA decay is defined PER TRAINING STEP, while the meaningful quantity is a
+    # window in ITERATIONS. A fixed 0.9999 gave a ~10-iteration window only at
+    # ~1000 steps per iteration; at 40 steps the window stretched to 250
+    # iterations, and self-play for 20 iterations in a row was played by an almost
+    # initial network (measured on v7: at iter30 EMA had moved 7% of the way the
+    # live weights had). 0 = derive from ema_window_iters and the step count; >0 = set explicitly.
     ema_decay: float = 0.0
     ema_window_iters: float = 10.0
     # EMA is not used for self-play before this iteration (early EMA = average
@@ -899,23 +935,29 @@ class Config:
 
     # Fairy-Stockfish opponent. Empty path = pure self-play (FSF branches off).
     fsf_path: Optional[str] = None
-    fsf_nodes: int = 500              # node limit for FSF in the non-curriculum schedule
+    fsf_nodes: int = 500              # fixed node limit for FSF games
     fsf_mcts_sims: int = 100          # MCTS sims for our net when playing FSF
+    fsf_skill: Optional[int] = None   # Fairy-Stockfish Skill Level (-20..20)
+    fsf_elo: Optional[int] = None     # UCI_LimitStrength + UCI_Elo
     reset_ema: bool = False           # re-seed EMA from the live net on checkpoint load
 
     # Share of fsf_eval = -tanh(score_cp/400) (NN's POV, after the NN move) in
     # the value target; the rest is the game result.
     fsf_value_alpha: float = 0.7
 
-    # Curriculum training: FSF as adaptive teacher (--curriculum --fsf-path ...).
-    # Level 0 = random mover; promote x2 above the promote threshold, halve below demote.
+    # Curriculum training: FSF skill changes while its node limit stays fixed.
+    # None = random mover; integer values are Fairy-Stockfish Skill Level.
     curriculum_mode: bool = False
-    fsf_nodes_current: int = 1        # current FSF level (auto-adapts)
-    curriculum_nodes_min: int = 0  # 0 = Random mover (lower bound)
-    curriculum_nodes_max: int = 10000
+    fsf_nodes_current: int = 1        # legacy checkpoint field; not a strength ladder
+    curriculum_nodes_min: int = 0     # legacy checkpoint field
+    curriculum_nodes_max: int = 10000 # legacy checkpoint field
+    curriculum_skill_current: Optional[int] = None
+    curriculum_skill_min: int = -20
+    curriculum_skill_max: int = 20
+    curriculum_skill_step: int = 2
     curriculum_self_play_ratio: float = 0.0   # 0.0 = FSF only, 0.2 = 20% self-play
-    curriculum_promote_threshold: float = 0.55  # avg winrate above → increase nodes
-    curriculum_demote_threshold: float = 0.35   # avg winrate below → decrease nodes
+    curriculum_promote_threshold: float = 0.55  # avg winrate above → raise skill
+    curriculum_demote_threshold: float = 0.35   # avg winrate below → lower skill
     curriculum_window: int = 3        # iterations for winrate averaging
 
     # Lagged opponent: play against an older snapshot, no external engine needed.
@@ -936,36 +978,145 @@ class Config:
     # -N → accept them. Both sides apply it in self-play, so keep 0.0 there.
     contempt: float = 0.0
 
+    def model_kwargs(self) -> dict:
+        """Single source of truth for CapablancaNet construction."""
+        return {
+            "num_channels": self.num_channels,
+            "num_res_blocks": self.num_res_blocks,
+            "num_transformer_blocks": self.num_transformer_blocks,
+            "transformer_heads": self.transformer_heads,
+            "enable_mlh": self.enable_mlh,
+            "enable_future": self.enable_future,
+            "qkv_bias": self.qkv_bias,
+            "use_rmsnorm": self.use_rmsnorm,
+            "piece_embed_dim": self.piece_embed_dim,
+            "qk_norm": self.qk_norm,
+            "gated_attention": self.gated_attention,
+            "swiglu": self.swiglu,
+            "attn_policy": self.attn_policy,
+            "smolgen_dim": self.smolgen_dim,
+            "ffn_mult": self.ffn_mult,
+            "restricted_policy": self.restricted_policy,
+            "abs_pos_embed": self.abs_pos_embed,
+            "wide_value": self.wide_value,
+            "num_registers": self.num_registers,
+            "value_residual": self.value_residual,
+            "hyper_streams": self.hyper_streams,
+            "dca_k": self.dca_k,
+            "res_block_type": self.res_block_type,
+            "global_pool_interval": self.global_pool_interval,
+            "res_branch_zero_init": self.res_branch_zero_init,
+        }
 
-# (board, (pol_idx, pol_val), value, mlh_norm, future_idx, draw_target)
+    def __post_init__(self):
+        if self.res_block_type not in ("default", "bottleneck"):
+            raise ValueError("res_block_type must be 'default' or 'bottleneck'")
+        if self.global_pool_interval < 0:
+            raise ValueError("global_pool_interval must be non-negative")
+        if self.save_every <= 0:
+            raise ValueError("save_every must be positive")
+        if self.mcts_parallel_sims <= 0:
+            raise ValueError("mcts_parallel_sims must be positive")
+        if not 0 <= self.opening_plies <= 3:
+            raise ValueError("opening_plies must be in [0, 3]: exhaustive opening trees grow exponentially")
+        if self.num_transformer_blocks > 0 and self.num_channels % self.transformer_heads != 0:
+            raise ValueError("num_channels must be divisible by transformer_heads")
+        if self.dca_k < 0:
+            raise ValueError("dca_k must be non-negative")
+        if self.dca_k > 0 and self.num_transformer_blocks <= 0:
+            raise ValueError("dca_k requires transformer blocks")
+        if self.dca_k > 0 and (self.hyper_streams > 0 or self.value_residual):
+            raise ValueError("dca_k is mutually exclusive with hyper_streams and value_residual")
+        if self.attn_policy and self.restricted_policy:
+            raise ValueError("attn_policy and restricted_policy are mutually exclusive")
+        if not 0.0 <= self.dirichlet_eps <= 1.0:
+            raise ValueError("dirichlet_eps must be in [0, 1]")
+        if self.opponent_temperature <= 0.0:
+            raise ValueError("opponent_temperature must be positive")
+        if not 0.0 <= self.book_fraction <= 1.0:
+            raise ValueError("book_fraction must be in [0, 1]")
+        if self.fsf_skill is not None and not -20 <= self.fsf_skill <= 20:
+            raise ValueError("fsf_skill must be in [-20, 20]")
+        if self.fsf_skill is not None and self.fsf_elo is not None:
+            raise ValueError("fsf_skill and fsf_elo are mutually exclusive")
+        if self.curriculum_skill_step <= 0:
+            raise ValueError("curriculum_skill_step must be positive")
+        if not -20 <= self.curriculum_skill_min <= self.curriculum_skill_max <= 20:
+            raise ValueError("curriculum skill range must lie within [-20, 20]")
+        if (self.curriculum_skill_current is not None
+                and not self.curriculum_skill_min <= self.curriculum_skill_current
+                <= self.curriculum_skill_max):
+            raise ValueError("curriculum_skill_current is outside the configured range")
+
+
+def _make_mcts(net, cfg: Config, device: torch.device, batch_size: int,
+               add_dirichlet: bool) -> UltraFastMCTS:
+    """Build every game generator with the same search and inference settings."""
+    return UltraFastMCTS(
+        net, device, c_puct=cfg.c_puct, batch_size=batch_size,
+        add_dirichlet=add_dirichlet, parallel_sims=cfg.mcts_parallel_sims,
+        compile_mode=cfg.compile_inference,
+        kld_threshold=cfg.kld_threshold if cfg.kld_enabled else 0.0,
+        kld_check_every=cfg.kld_check_every,
+        kld_min_sims_frac=cfg.kld_min_sims_frac,
+        contempt=cfg.contempt,
+        rep_search_perslot=cfg.rep_search_perslot,
+        rust_c_puct=cfg.c_puct, trt_inference=cfg.trt_inference,
+        rust_fpu=cfg.fpu, policy_temp=cfg.policy_temp,
+        dirichlet_eps=cfg.dirichlet_eps,
+    )
+
+
+def _advance_curriculum_skill(cfg: Config, promote: bool) -> None:
+    """Move Random ↔ Skill Level without using ineffective `go nodes 1` levels."""
+    cur = cfg.curriculum_skill_current
+    if promote:
+        cfg.curriculum_skill_current = (
+            cfg.curriculum_skill_min if cur is None else
+            min(cfg.curriculum_skill_max, cur + cfg.curriculum_skill_step))
+    elif cur is not None:
+        cfg.curriculum_skill_current = (
+            None if cur <= cfg.curriculum_skill_min else
+            max(cfg.curriculum_skill_min, cur - cfg.curriculum_skill_step))
+
+
+# (board, (pol_idx, pol_val), value, mlh_norm, future_idx, draw_target, legal_idx)
 # mlh_norm = remaining_plies / MLH_PLY_NORM ∈ [0, 1]; 0.0 for old samples without MLH.
 # draw_target = -1.0 → WDL reconstructed from value; ≥0 → full-WDL blend.
-CompactSample = Tuple[np.ndarray, Tuple[np.ndarray, np.ndarray], float, float, int, float]
+# legal_idx is sparse and empty for legacy samples.
+CompactSample = Tuple[np.ndarray, Tuple[np.ndarray, np.ndarray], float, float, int,
+                      float, np.ndarray]
 Sample = CompactSample
 MLH_PLY_NORM = 200.0   # must match CapablancaNet.MLH_PLY_NORM
 
 
 def pack_sample(board: np.ndarray, policy: np.ndarray, value: float,
                 mlh_norm: float = 0.0, future_idx: int = -1,
-                draw: float = -1.0) -> CompactSample:
+                draw: float = -1.0, legal_idx=None) -> CompactSample:
     """future_idx: policy index of our move 2 half-moves ahead (-1 = unknown/none).
     draw: explicit WDL draw target ∈[0,1] for the full-WDL Q-blend; -1 = none
-    (WDL reconstructed from value)."""
+    (WDL reconstructed from value). legal_idx: all legal policy indices, if known."""
     board_f16 = board.astype(np.float16)
     nz = np.nonzero(policy)[0]
     pol_idx = nz.astype(np.int16)
     pol_val = policy[nz].astype(np.float16)
+    if legal_idx is None:
+        legal_idx = np.empty(0, dtype=np.int16)
     return (board_f16, (pol_idx, pol_val), np.float32(value),
-            np.float32(mlh_norm), np.int32(future_idx), np.float32(draw))
+            np.float32(mlh_norm), np.int32(future_idx), np.float32(draw),
+            np.asarray(legal_idx, dtype=np.int16))
 
 
 def pack_sample_sparse(board: np.ndarray, pol_sparse: Tuple[np.ndarray, np.ndarray],
                        value: float, mlh_norm: float = 0.0,
-                       future_idx: int = -1, draw: float = -1.0) -> CompactSample:
+                       future_idx: int = -1, draw: float = -1.0,
+                       legal_idx=None) -> CompactSample:
     """Pack a sample when MCTS already returned sparse visit probabilities.
     draw: explicit WDL draw target ∈[0,1] (full-WDL Q-blend); -1 = none."""
     board_f16 = board.astype(np.float16)
     pol_idx, pol_val = pol_sparse
+    if legal_idx is None:
+        legal_idx = np.empty(0, dtype=np.int16)
     return (
         board_f16,
         (pol_idx.astype(np.int16, copy=False),
@@ -974,6 +1125,7 @@ def pack_sample_sparse(board: np.ndarray, pol_sparse: Tuple[np.ndarray, np.ndarr
         np.float32(mlh_norm),
         np.int32(future_idx),
         np.float32(draw),
+        np.asarray(legal_idx, dtype=np.int16),
     )
 
 
@@ -1145,12 +1297,16 @@ def build_optimizer(net, cfg, device):
         return torch.optim.AdamW(net.parameters(), lr=cfg.learning_rate,
                                  weight_decay=cfg.weight_decay, fused=fused)
     matrices, others = [], []
-    for name, p in net.named_parameters():
+    linear_weight_ids = {
+        id(module.weight) for module in net.modules()
+        if isinstance(module, nn.Linear)
+    }
+    for _, p in net.named_parameters():
         if not p.requires_grad:
             continue
-        # 2D matrices (Linear weights, piece embeddings) go to Muon; conv kernels
-        # are 4D and stay with AdamW.
-        (matrices if p.ndim == 2 and min(p.shape) > 1 else others).append(p)
+        # Role, not just rank: RPB bias tables and HyperConnection mixing logits
+        # are also 2D, but orthogonalising their updates is semantically wrong.
+        (matrices if id(p) in linear_weight_ids and min(p.shape) > 1 else others).append(p)
     adamw = torch.optim.AdamW(others, lr=cfg.learning_rate,
                               weight_decay=cfg.weight_decay, fused=fused)
     muon = Muon(matrices, lr=cfg.muon_lr, weight_decay=cfg.weight_decay)
@@ -1163,8 +1319,8 @@ def build_optimizer(net, cfg, device):
 # ── Replay Buffer ─────────────────────────────────────────────────────────────
 
 class _RowsView:
-    """Старый интерфейс `buffer.data`: последовательность кортежей CompactSample,
-    собираемых из массивов по запросу. Индексы — физические строки кольца."""
+    """The old `buffer.data` interface: a sequence of CompactSample tuples
+    assembled from the arrays on request. Indices are physical ring rows."""
 
     def __init__(self, buf):
         self._buf = buf
@@ -1190,13 +1346,13 @@ class _RowsView:
 
 
 class ReplayBuffer:
-    """Кольцо позиций в предвыделенных массивах, а не списком кортежей.
+    """A ring of positions in preallocated arrays instead of a list of tuples.
 
-    Доски хранятся битами: все плоскости кодировщика, кроме halfmove/100,
-    бинарные, и 1M позиций занимают 1.5 ГБ вместо 22 ГБ. Строки, где
-    бинарная плоскость всё-таки не 0/1 (или -0.0), лежат целиком в _raw_boards,
-    так что хранение без потерь для любой доски той же длины. Батч собирается
-    векторно и распаковывается уже на карте (collate_indices)."""
+    Boards are stored as bits: every encoder plane except halfmove/100 is
+    binary, and 1M positions take 1.5 GB instead of 22 GB. Rows where
+    a binary plane is not 0/1 after all (or is -0.0) live whole in _raw_boards,
+    so storage is lossless for any board of the same length. The batch is assembled
+    vectorized and unpacked already on the GPU (collate_indices)."""
 
     _HM_PLANE = CapablancaNet.HISTORY_LEN * CapablancaNet.PLANES_PER_BOARD + 1
     _SQ = CapablancaNet.BOARD_H * CapablancaNet.BOARD_W
@@ -1208,7 +1364,7 @@ class ReplayBuffer:
 
     def __init__(self, max_size: int):
         self.max_size = max_size
-        # np.zeros не трогает страницы: пустой буфер на 1M памяти не ест.
+        # np.zeros does not touch pages: an empty 1M buffer costs no memory.
         self._bits = np.zeros((max_size, self._NBYTES), dtype=np.uint8)
         self._hm = np.zeros((max_size, self._SQ), dtype=np.float16)
         self._raw_boards = {}
@@ -1216,8 +1372,11 @@ class ReplayBuffer:
         self._pol_idx = np.zeros((max_size, 0), dtype=np.int16)
         self._pol_val = np.zeros((max_size, 0), dtype=np.float16)
         self._pol_n = np.zeros(max_size, dtype=np.int32)
-        # float64: цель WDL считается в double из того, что лежало в кортеже,
-        # а там бывает и python float — округление до f32 здесь дало бы другой батч.
+        self._legal_k = 0
+        self._legal_idx = np.zeros((max_size, 0), dtype=np.int16)
+        self._legal_n = np.zeros(max_size, dtype=np.int32)
+        # float64: the WDL target is computed in double from what sat in the tuple,
+        # and that can be a python float — rounding to f32 here would give a different batch.
         self._value = np.zeros(max_size, dtype=np.float64)
         self._mlh = np.zeros(max_size, dtype=np.float64)
         self._future = np.zeros(max_size, dtype=np.int64)
@@ -1227,13 +1386,13 @@ class ReplayBuffer:
         self._trimmed = False
         # float32 copy of value for fast W/D/L stratification.
         self._val_arr = np.zeros(max_size, dtype=np.float32)
-        # Сколько раз строку брали в батч. Считается с начала процесса: строки,
-        # загруженные с диска, стартуют с нуля, и до оборота буфера число занижено.
+        # How many times the row was drawn into a batch. Counted from process start:
+        # rows loaded from disk start at zero, so until the buffer wraps the number is understated.
         self._draws = np.zeros(max_size, dtype=np.uint32)
         self._ptr = 0
         self._full = False
 
-    # ── хранение ─────────────────────────────────────────────────────────────
+    # ── storage ──────────────────────────────────────────────────────────────
 
     def _grow_policy(self, k: int):
         if k <= self._pol_k:
@@ -1246,9 +1405,19 @@ class ReplayBuffer:
             val[:self._n, :self._pol_k] = self._pol_val[:self._n]
         self._pol_idx, self._pol_val, self._pol_k = idx, val, k
 
-    def _store(self, rows, boards, pol_idx, pol_val, pol_n, value, mlh, future, draw):
-        """Записать строки в физические позиции `rows` (без повторов).
-        boards: (m, BOARD_LEN) float16; pol_*: (m, k) с дополнением, pol_n — длины."""
+    def _grow_legal(self, k: int):
+        if k <= self._legal_k:
+            return
+        k = max(64, -(-k // 32) * 32)
+        idx = np.full((self.max_size, k), -1, dtype=np.int16)
+        if self._legal_k:
+            idx[:self._n, :self._legal_k] = self._legal_idx[:self._n]
+        self._legal_idx, self._legal_k = idx, k
+
+    def _store(self, rows, boards, pol_idx, pol_val, pol_n, value, mlh, future, draw,
+               legal_idx, legal_n):
+        """Write rows into physical positions `rows` (no duplicates).
+        boards: (m, BOARD_LEN) float16; pol_*: (m, k) with padding, pol_n — the lengths."""
         b = np.ascontiguousarray(boards, dtype=np.float16).reshape(len(rows), -1)
         if b.shape[1] != self.BOARD_LEN:
             raise ValueError(f"доска {b.shape[1]} элементов, ожидалось {self.BOARD_LEN}")
@@ -1269,6 +1438,11 @@ class ReplayBuffer:
         self._pol_idx[rows, :k] = pol_idx
         self._pol_val[rows, :k] = pol_val
         self._pol_n[rows] = pol_n
+        self._grow_legal(legal_idx.shape[1])
+        lk = legal_idx.shape[1]
+        self._legal_idx[rows] = -1
+        self._legal_idx[rows, :lk] = legal_idx
+        self._legal_n[rows] = legal_n
         self._value[rows] = value
         self._mlh[rows] = mlh
         self._future[rows] = future
@@ -1277,7 +1451,7 @@ class ReplayBuffer:
         self._draws[rows] = 0
 
     def _next_rows(self, m: int) -> np.ndarray:
-        """Те же физические позиции, что дал бы поштучный push старого буфера."""
+        """The same physical positions the old buffer's per-item push would give."""
         rows = np.empty(m, dtype=np.int64)
         for j in range(m):
             self._ptr = self._ptr % self.max_size
@@ -1291,12 +1465,13 @@ class ReplayBuffer:
             self._ptr = (self._ptr + 1) % self.max_size
         return rows
 
-    def _push_block(self, boards, pol_idx, pol_val, pol_n, value, mlh, future, draw):
+    def _push_block(self, boards, pol_idx, pol_val, pol_n, value, mlh, future, draw,
+                    legal_idx, legal_n):
         m = len(value)
         if m == 0:
             return
         rows = self._next_rows(m)
-        # Кольцо короче блока: в физическую позицию пишется последняя из строк.
+        # The ring is shorter than a block: the last of the rows goes into the physical slot.
         _, last = np.unique(rows[::-1], return_index=True)
         keep = np.sort(m - 1 - last)
         if len(keep) < m:
@@ -1304,7 +1479,9 @@ class ReplayBuffer:
             boards, pol_idx, pol_val = boards[keep], pol_idx[keep], pol_val[keep]
             pol_n, value, mlh = pol_n[keep], value[keep], mlh[keep]
             future, draw = future[keep], draw[keep]
-        self._store(rows, boards, pol_idx, pol_val, pol_n, value, mlh, future, draw)
+            legal_idx, legal_n = legal_idx[keep], legal_n[keep]
+        self._store(rows, boards, pol_idx, pol_val, pol_n, value, mlh, future, draw,
+                    legal_idx, legal_n)
 
     @staticmethod
     def _samples_to_arrays(samples):
@@ -1328,7 +1505,16 @@ class ReplayBuffer:
                           dtype=np.int64)
         draw = np.array([float(s[5]) if len(s) > 5 else -1.0 for s in samples],
                         dtype=np.float64)
-        return boards, pol_idx, pol_val, pol_n, value, mlh, future, draw
+        legal_width = max((len(s[6]) if len(s) > 6 else 0 for s in samples), default=0)
+        legal_idx = np.full((m, legal_width), -1, dtype=np.int16)
+        legal_n = np.zeros(m, dtype=np.int32)
+        for j, s in enumerate(samples):
+            legal = np.asarray(s[6] if len(s) > 6 else [], dtype=np.int16)
+            legal_n[j] = len(legal)
+            if len(legal):
+                legal_idx[j, :len(legal)] = legal
+        return (boards, pol_idx, pol_val, pol_n, value, mlh, future, draw,
+                legal_idx, legal_n)
 
     def push(self, samples: List[Sample]):
         if samples and self._board_shape == (self.BOARD_LEN,):
@@ -1337,13 +1523,14 @@ class ReplayBuffer:
             self._push_block(*self._samples_to_arrays(samples[a:a + 4096]))
 
     def push_arrays(self, a: dict):
-        """Строки архива buffer_io (read_archive) — без кортежей в середине."""
+        """Rows of the buffer_io archive (read_archive) — without tuples in the middle."""
         boards = a["boards"]
         n = boards.shape[0]
         if n == 0:
             return
         self._board_shape = tuple(boards.shape[1:])
         draws = a.get("draws")
+        legal_all = a.get("legal_idx")
         for s in range(0, n, 4096):
             e = min(n, s + 4096)
             pi = a["pol_idx"][s:e]
@@ -1356,7 +1543,11 @@ class ReplayBuffer:
                 a["mlhs"][s:e].astype(np.float64),
                 a["futures"][s:e].astype(np.int64),
                 (draws[s:e].astype(np.float64) if draws is not None
-                 else np.full(e - s, -1.0)))
+                 else np.full(e - s, -1.0)),
+                (np.where(legal_all[s:e] >= 0, legal_all[s:e], 0).astype(np.int16)
+                 if legal_all is not None else np.full((e - s, 0), -1, dtype=np.int16)),
+                ((legal_all[s:e] >= 0).sum(axis=1).astype(np.int32)
+                 if legal_all is not None else np.zeros(e - s, dtype=np.int32)))
 
     def _board_rows(self, rows) -> np.ndarray:
         rows = np.asarray(rows, dtype=np.int64)
@@ -1374,10 +1565,13 @@ class ReplayBuffer:
 
     def row(self, i: int) -> Sample:
         k = int(self._pol_n[i])
+        lk = int(self._legal_n[i])
+        legal = self._legal_idx[i, :lk].copy() if lk else np.empty(0, dtype=np.int16)
         return (self._board_rows([i])[0].reshape(self._board_shape),
                 (self._pol_idx[i, :k].copy(), self._pol_val[i, :k].copy()),
                 float(self._value[i]),
-                float(self._mlh[i]), int(self._future[i]), float(self._draw[i]))
+                float(self._mlh[i]), int(self._future[i]), float(self._draw[i]),
+                legal)
 
     @property
     def data(self):
@@ -1385,7 +1579,7 @@ class ReplayBuffer:
 
     @data.setter
     def data(self, samples):
-        """Старые пути (pickle) присваивают список целиком: строка i — позиция i."""
+        """Old (pickle) paths assign the list whole: row i is position i."""
         samples = list(samples)
         self._trimmed = len(samples) > self.max_size
         if self._trimmed:
@@ -1397,8 +1591,8 @@ class ReplayBuffer:
         self.push(samples)
 
     def rebuild_val_arr(self):
-        """Совместимость со старым интерфейсом: _val_arr ведётся при записи.
-        Остался только разворот после присваивания data длиннее кольца."""
+        """Compatibility with the old interface: _val_arr is maintained on write.
+        Only the unrolling after assigning data longer than the ring is left."""
         if self._trimmed:
             self._ptr = 0
             self._full = True
@@ -1414,11 +1608,11 @@ class ReplayBuffer:
         a = buffer_io.read_archive(path)
         saved_ptr, saved_full = int(a["meta"][0]), bool(a["meta"][1])
         n = a["boards"].shape[0]
-        # Файл хранит кольцо в физическом порядке: у заполненного буфера самая
-        # старая позиция — на сохранённом ptr. Разворачиваем в порядок по
-        # возрасту и решаем, заполнен ли буфер, по ТЕКУЩЕМУ max_size, а не по
-        # флагу из файла (иначе продолжение с --buffer-max побольше не росло,
-        # а перезаписывало старое по кругу).
+        # The file stores the ring in physical order: in a full buffer the oldest
+        # position sits at the saved ptr. We unroll into age order and decide whether
+        # the buffer is full from the CURRENT max_size, not from the flag in the file
+        # (otherwise a resume with a larger --buffer-max did not grow but kept
+        # overwriting the old data in a ring).
         order = np.arange(n)
         if saved_full and n:
             k = saved_ptr % n
@@ -1436,7 +1630,7 @@ class ReplayBuffer:
         for _, path in buffer_io.list_chunks(d):
             self.push_arrays(buffer_io.read_archive(path))
 
-    # ── выборка ──────────────────────────────────────────────────────────────
+    # ── sampling ─────────────────────────────────────────────────────────────
 
     def sample_indices(self, batch_size: int) -> np.ndarray:
         n = self._n
@@ -1450,8 +1644,8 @@ class ReplayBuffer:
         return [self.row(i) for i in self.sample_indices(batch_size)]
 
     def draw_stats(self):
-        """(среднее по буферу, среднее у старейших 5%). Старейшие — это строки
-        на выходе из буфера, их число и есть проходов за жизнь позиции."""
+        """(average over the buffer, average over the oldest 5%). The oldest are the rows
+        on their way out of the buffer; their number is exactly the passes a position lives through."""
         n = self._n
         if n == 0:
             return 0.0, 0.0
@@ -1498,18 +1692,20 @@ class ReplayBuffer:
         big_bin = max(bins, key=len)
         while len(result) < batch_size:
             result.append(int(big_bin[np.random.randint(len(big_bin))]))
-        # Список, а не массив: np.random.shuffle тратит случайность одинаково,
-        # но так порядок гарантированно тот же, что у старой выборки кортежей.
+        # A list, not an array: np.random.shuffle spends randomness the same way,
+        # but this way the order is guaranteed to match the old tuple sampling.
         np.random.shuffle(result)
-        return np.asarray(result[:batch_size], dtype=np.int64)
+        out = np.asarray(result[:batch_size], dtype=np.int64)
+        np.add.at(self._draws, out, 1)
+        return out
 
     def sample_balanced(self, batch_size: int) -> List[Sample]:
         return [self.row(i) for i in self.sample_balanced_indices(batch_size)]
 
     def collate_indices(self, indices, device):
-        """Батч по физическим строкам — те же тензоры, что _collate_batch над
-        кортежами этих строк, но биты досок и разреженная политика едут на
-        карту как есть (~0.9 МБ вместо ~37 МБ) и раскрываются там."""
+        """Batch by physical rows — the same tensors as _collate_batch over the tuples
+        of those rows, but board bits and the sparse policy travel to the GPU as they are
+        (~0.9 MB instead of ~37 MB) and are unpacked there."""
         idx = np.asarray(indices, dtype=np.int64)
         B = len(idx)
         dev = torch.device(device)
@@ -1532,13 +1728,25 @@ class ReplayBuffer:
         boards = boards.reshape(B, CapablancaNet.INPUT_PLANES,
                                 CapablancaNet.BOARD_H, CapablancaNet.BOARD_W)
 
-        # Дополнение уходит в индекс 0 с нулём: scatter_add прибавляет 0.0 и
-        # не может затереть настоящее значение в той же клетке.
+        # The padding goes to index 0 with a zero: scatter_add adds 0.0 and
+        # cannot overwrite a real value in the same cell.
         policies = torch.zeros(B, 7000, dtype=torch.float32, device=dev)
         if k:
             policies.scatter_add_(1, pol_idx, pol_val.to(torch.float32))
 
-        # value_draw_to_wdl / value_to_wdl по всем строкам сразу, в double.
+        legal_width = int(self._legal_n[idx].max()) if B else 0
+        legal_mask = torch.ones(B, 7000, dtype=torch.bool, device=dev)
+        if legal_width:
+            legal_idx_t = torch.from_numpy(
+                self._legal_idx[idx, :legal_width]).to(dev, non_blocking=True).long()
+            masked_rows = torch.from_numpy(
+                np.flatnonzero(self._legal_n[idx] > 0)).to(dev)
+            legal_mask[masked_rows] = False
+            valid = legal_idx_t >= 0
+            row_ids = torch.arange(B, device=dev).unsqueeze(1).expand_as(legal_idx_t)
+            legal_mask[row_ids[valid], legal_idx_t[valid]] = True
+
+        # value_draw_to_wdl / value_to_wdl over all rows at once, in double.
         v = np.clip(self._value[idx], -1.0, 1.0)
         d = self._draw[idx]
         has_d = ~(d < 0.0)
@@ -1559,6 +1767,7 @@ class ReplayBuffer:
             torch.from_numpy(wdl).to(dev, non_blocking=True),
             torch.from_numpy(self._mlh[idx].astype(np.float32)).to(dev, non_blocking=True),
             torch.from_numpy(self._future[idx]).to(dev, non_blocking=True),
+            legal_mask,
         )
 
     def __len__(self):
@@ -1616,56 +1825,46 @@ def print_diversity(stats: dict, prefix: str = "  Diversity"):
 
 # ── Self-play ─────────────────────────────────────────────────────────────────
 
-# Партии, снятые с пачки на пороге длины и ждущие доигрывания. Живут между
-# итерациями: слот освобождается сразу, а партия доигрывается там, где для неё
-# найдётся место. Содержимое — состояние слота, см. _park ниже.
+# Games taken off a batch at the length threshold and waiting to be finished. They
+# live between iterations: the slot is freed at once, and the game is finished
+# where room is found. The content is the slot state, see _park below.
 _PARKED_GAMES: List[dict] = []
 
-# Итог последней калибровки порога сдачи — чтобы тест мог сверить счётчик
-# самоигры с тем, что отвечает архив на тех же партиях.
+# Result of the last resign-threshold calibration — so a test can compare the
+# self-play counter with what the archive answers on the same games.
 _LAST_FALSE_RESIGNS = 0
 _LAST_RESIGN_VERDICTS = 0
 
 
 def generate_games(net: nn.Module, cfg: Config, device: torch.device, iteration: int = 0) -> List[Sample]:
-    """Самоигра пулом слотов.
+    """Self-play with a slot pool.
 
-    К концу пачки живых партий остаётся две-три из 32, и вызов на 16 листьев
-    стоит вдвое дороже за лист, чем полный (замер 15.09: 290 против 143 мкс) —
-    карта упирается в запуск ядер, а не в счёт. Поэтому, как только партия
-    кончилась, в её слот садится следующая.
+    By the end of a batch two or three of 32 games are still alive, and a call for 16 leaves
+    costs twice as much per leaf as a full one (measured 15.09: 290 against 143 us) —
+    the GPU is bound by kernel launches, not by arithmetic. So as soon as a game
+    ends, the next one takes its slot.
 
-    Долив безопасен для температуры, потому что счётчик ходов свой у каждой
-    партии (`ply`), а не общий на пачку: иначе новая партия сразу шла бы в
-    режиме `--temperature-late`, без разнообразия.
+    Refilling is safe for temperature because each game has its own move
+    counter (`ply`), not one per batch: otherwise a new game would immediately run in
+    `--temperature-late` mode, without diversity.
 
-    `--park-after-plies N` (0 = выключено) снимает с пачки партию, отыгравшую N
-    полуходов подряд, а `--park-tail` — остаток пула в конце итерации; обе
-    уходят в общую очередь `_PARKED_GAMES` и доигрываются позже в полной пачке
-    тем же поиском. Плата — их позиции попадут в буфер на итерацию-другую позже.
-    """
-    kld_thr = cfg.kld_threshold if cfg.kld_enabled else 0.0
-    mcts = UltraFastMCTS(net, device, cfg.c_puct, batch_size=cfg.mcts_batch,
-                         parallel_sims=cfg.mcts_parallel_sims,
-                         compile_mode=cfg.compile_inference,
-                         kld_threshold=kld_thr,
-                         kld_check_every=cfg.kld_check_every,
-                         kld_min_sims_frac=cfg.kld_min_sims_frac,
-                         contempt=cfg.contempt,
-                         trt_inference=cfg.trt_inference,
-                         rust_fpu=cfg.fpu, policy_temp=cfg.policy_temp)
+    `--park-after-plies N` (0 = off) takes off the batch a game that has played N
+    plies in a row, and `--park-tail` parks the rest of the pool at the end of an iteration; both
+    go into the shared `_PARKED_GAMES` queue and are finished later in a full batch
+    by the same search. The price is that their positions reach the buffer an iteration or two later."""
+    mcts = _make_mcts(net, cfg, device, cfg.mcts_batch, add_dirichlet=True)
     all_samples: List[Sample] = []
 
-    # Архив — отдельно от буфера обучения: буфер кольцевой и держит только позиции
-    # полного поиска, архив хранит всё навсегда (и быстрые позиции, и свойства партий).
+    # The archive is separate from the training buffer: the buffer is a ring and keeps
+    # only full-search positions, the archive keeps everything forever (fast ones too, plus game properties).
     arch = None
     if getattr(cfg, "archive_dir", ""):
         arch = archive_mod.ArchiveWriter(
             cfg.archive_dir, iteration,
             int(np.asarray(CapablancaEngine().get_board_tensor()).size))
 
-    # Группы: у каждой своё дерево и своя пачка на карту. Пока карта считает
-    # пачку одной группы, процессор собирает листья и делает ходы в другой.
+    # Groups: each has its own tree and its own batch on the GPU. While the GPU
+    # computes one group's batch, the CPU collects leaves and plays moves in another.
     n_groups = max(1, int(getattr(cfg, "selfplay_groups", 1)))
     slots = max(1, min(cfg.mcts_batch * n_groups, cfg.games_per_iter))
     n_groups = min(n_groups, slots)
@@ -1683,17 +1882,17 @@ def generate_games(net: nn.Module, cfg: Config, device: torch.device, iteration:
     resigned = [False] * slots
     adjudicated: List[Optional[float]] = [None] * slots
     enable_resign = [True] * slots
-    # Партия без права сдаться: (счётчик полуходов, сторона) первого срабатывания
-    # порога, None — ещё не было. Нужно, чтобы мерить долю ложных сдач.
+    # A game without the right to resign: (ply counter, side) of the first threshold
+    # trigger, None — not yet. Needed to measure the share of false resignations.
     would_resign: List[Optional[tuple]] = [None] * slots
-    ply = [0] * slots        # полуходов в ЭТОЙ партии, с её первого хода
-    stint = [0] * slots      # полуходов с момента, как партия села в этот слот
+    ply = [0] * slots        # plies in THIS game, from its first move
+    stint = [0] * slots      # plies since the game landed in this slot
     live = [False] * slots
     opening_line: List[Optional[list]] = [None] * slots
-    rand_until = [0] * slots   # до какого полухода партия ходит случайно
+    rand_until = [0] * slots   # up to which ply the game moves randomly
 
-    # Книга стартов: полный перебор первых N полуходов (--opening-plies).
-    # Новая партия k играет k-ю линию по кругу.
+    # Opening book: full enumeration of the first N plies (--opening-plies).
+    # New game k plays line k cyclically.
     openings: list = []
     if cfg.opening_plies > 0:
         lvl = [[]]
@@ -1707,27 +1906,26 @@ def generate_games(net: nn.Module, cfg: Config, device: torch.device, iteration:
             lvl = nxt
         openings = lvl
 
-    placed = 0               # партий посажено в слоты за итерацию (бюджет)
-    started = 0              # из них начатых с нуля
-    done = 0                 # партий доиграно
+    placed = 0               # games seated into slots per iteration (budget)
+    started = 0              # of them started from scratch
+    done = 0                 # games finished
     pos_count = 0
     parked_n = resumed_n = 0
     mate_w = mate_b = draws = adjudications = 0
     resign_w = resign_b = 0
     timeout_w = timeout_b = timeout_d = 0
-    draw_kind: dict = {}     # причина ничьей → сколько партий
-    # Калибровка порога сдачи по доигранным партиям (--resign-playthrough).
+    draw_kind: dict = {}     # draw reason → how many games
+    # Calibration of the resign threshold on played-out games (--resign-playthrough).
     pt_done = pt_verdicts = pt_wrong_draw = pt_wrong_win = 0
     pt_extra_plies = 0
-    reported = 0             # сколько партий уже попало в строки отчёта
+    reported = 0             # how many games already went into report rows
 
     def _take(i: int) -> bool:
-        """Посадить в слот i отложенную партию, иначе новую. False = нечем.
+        """Seat the parked game into slot i, or a new one. False = nothing to seat.
 
-        Бюджет итерации — НОВЫЕ партии (`games_per_iter`); подхваченная из
-        очереди бюджет не тратит. Когда новые кончились, никого больше не
-        сажаем (очередь тоже ждёт следующей итерации).
-        """
+        The iteration budget is NEW games (`games_per_iter`); a game taken from the
+        queue does not spend the budget. Once the new ones run out, nobody else is seated
+        (the queue also waits for the next iteration)."""
         nonlocal placed, started, resumed_n
         if started >= cfg.games_per_iter:
             live[i] = False
@@ -1747,7 +1945,7 @@ def generate_games(net: nn.Module, cfg: Config, device: torch.device, iteration:
             engines[i] = CapablancaEngine()
             histories[i] = []
             resign_counts[i] = [0, 0]
-            # LC0 resign playthrough: доля партий без права сдаться — для калибровки порога.
+            # LC0 resign playthrough: share of games without the right to resign — to calibrate the threshold.
             enable_resign[i] = np.random.random() >= cfg.resign_playthrough
             would_resign[i] = None
             ply[i] = 0
@@ -1765,7 +1963,7 @@ def generate_games(net: nn.Module, cfg: Config, device: torch.device, iteration:
         return True
 
     def _park(i: int) -> None:
-        """Снять партию с пачки, не доигрывая: слот нужен другим."""
+        """Take a game off the batch without finishing it: the slot is needed by others."""
         nonlocal parked_n
         _PARKED_GAMES.append({
             "engine": engines[i],
@@ -1780,14 +1978,14 @@ def generate_games(net: nn.Module, cfg: Config, device: torch.device, iteration:
         parked_n += 1
 
     def _finish(i: int) -> None:
-        """Партия кончилась: определить исход и выложить позиции в буфер."""
+        """The game is over: determine the outcome and put the positions into the buffer."""
         nonlocal done, pos_count
         nonlocal mate_w, mate_b, draws, adjudications
         nonlocal resign_w, resign_b, timeout_w, timeout_b, timeout_d
         nonlocal pt_done, pt_verdicts, pt_wrong_draw, pt_wrong_win, pt_extra_plies
         eng = engines[i]
         if resigned[i]:
-            # Сдача: проиграл тот, кто ходил последним.
+            # Resignation: the side that moved last lost.
             last_side = histories[i][-1][2] if histories[i] else 0
             result = -1.0 if last_side == 0 else 1.0
             if result > 0: resign_w += 1
@@ -1803,7 +2001,7 @@ def generate_games(net: nn.Module, cfg: Config, device: torch.device, iteration:
             elif result == -1.0: mate_b += 1
             else:
                 draws += 1
-                # Пат (упущенный выигрыш) и 50 ходов (неумение реализовать) — разные диагнозы.
+                # Stalemate (a missed win) and the 50-move rule (failure to convert) are different diagnoses.
                 draw_kind[eng.draw_reason()] = draw_kind.get(eng.draw_reason(), 0) + 1
         else:
             result = 0.0 if cfg.timeout_as_draw else eng.material_result()
@@ -1813,9 +2011,9 @@ def generate_games(net: nn.Module, cfg: Config, device: torch.device, iteration:
 
         total_plies = len(histories[i])
 
-        # В партии без права сдаться сверяем приговор с настоящим исходом: сторона,
-        # которая "сдалась бы", обязана была проиграть. Ничья или её победа — ложная
-        # сдача (в обычной партии позиция получила бы неверную метку value).
+        # In a game without the right to resign we compare the verdict with the real
+        # outcome: the side that "would have resigned" must have lost. A draw or its win
+        # is a false resignation (in a normal game the position would get a wrong value label).
         if not enable_resign[i]:
             pt_done += 1
             if would_resign[i] is not None:
@@ -1846,8 +2044,8 @@ def generate_games(net: nn.Module, cfg: Config, device: torch.device, iteration:
                 result=int(round(result)) if abs(result) > 0.5 else 0,
                 plies=total_plies, term=term,
                 playthrough=not enable_resign[i],
-                # would_resign хранит СЧЁТЧИК полуходов (он растёт до проверки
-                # порога); в архиве нужен номер позиции — на единицу меньше.
+                # would_resign stores the PLY COUNTER (it grows until the threshold check);
+                # the archive needs the position number — one less.
                 resign_ply=(would_resign[i][0] - 1 if would_resign[i] else -1),
                 resign_side=(would_resign[i][1] if would_resign[i] else -1))
             for k, entry in enumerate(histories[i]):
@@ -1863,16 +2061,16 @@ def generate_games(net: nn.Module, cfg: Config, device: torch.device, iteration:
 
         for k, entry in enumerate(histories[i]):
             board_np, pol_sparse, side = entry[0], entry[1], entry[2]
-            # Playout cap: позиции быстрого поиска в обучение не идут.
+            # Playout cap: fast-search positions do not go into training.
             if cfg.playout_cap_train_only_full and len(entry) > 4 and not entry[4]:
                 continue
             if board_np is None or pol_sparse is None:
                 continue
             v = result if side == 0 else -result
-            draw_target = -1.0   # sentinel → WDL восстанавливается из v (legacy)
-            # Цель value — смесь исхода z и корневой оценки поиска (KataGo/LC0):
-            # чистый z шумен, одна поздняя ошибка переворачивает метки всех
-            # предыдущих позиций. entry[3]=root_Q, entry[6]=root_D, POV ходящего.
+            draw_target = -1.0   # sentinel → WDL is reconstructed from v (legacy)
+            # The value target is a mix of the outcome z and the root search evaluation
+            # (KataGo/LC0): pure z is noisy, one late mistake flips the labels of all
+            # earlier positions. entry[3]=root_Q, entry[6]=root_D, POV of the side to move.
             if cfg.value_q_weight > 0.0:
                 root_q = entry[3]
                 root_d = entry[6] if len(entry) > 6 else None
@@ -1882,20 +2080,21 @@ def generate_games(net: nn.Module, cfg: Config, device: torch.device, iteration:
                     if root_d is not None:
                         z_is_draw = 1.0 if abs(result) < 1e-6 else 0.0
                         draw_target = (1.0 - w) * z_is_draw + w * float(root_d)
-            # MLH: полуходов осталось до конца записанной партии (последняя позиция = 1).
+            # MLH: plies left until the end of the recorded game (last position = 1).
             remaining = max(0, total_plies - k)
             mlh_norm = min(1.0, remaining / MLH_PLY_NORM)
-            # Цель future-головы: наш следующий ход (через два полухода), -1 если его нет.
+            # Future-head target: our next move (two plies ahead), -1 if there is none.
             future_idx = histories[i][k + 2][5] if k + 2 < total_plies else -1
             all_samples.append(
                 pack_sample_sparse(board_np, pol_sparse, float(v),
                                    float(mlh_norm), int(future_idx),
-                                   float(draw_target)))
+                                   float(draw_target),
+                                   entry[8] if len(entry) > 8 else None))
             pos_count += 1
         done += 1
 
     def _report() -> None:
-        """Строка отчёта — та же, что раньше печаталась на каждую пачку."""
+        """Report line — the same one printed per batch before."""
         total_w = mate_w + resign_w + timeout_w
         total_b = mate_b + resign_b + timeout_b
         total_d = draws + timeout_d
@@ -1909,8 +2108,8 @@ def generate_games(net: nn.Module, cfg: Config, device: torch.device, iteration:
         if park_after or park_tail:
             extra += (f" | отложено {parked_n}, подхвачено {resumed_n}, "
                      f"ждут {len(_PARKED_GAMES)}")
-        # «лимит» = упор в max_game_length: исход присуждается по материалу
-        # (или ничья при --timeout-as-draw).
+        # "limit" = hit max_game_length: the outcome is awarded by material
+        # (or a draw with --timeout-as-draw).
         print(f"  Партий {done}/{cfg.games_per_iter}: {pos_count} позиций | "
               f"W={total_w} (мат {mate_w}, сдача {resign_w}, лимит {timeout_w}) · "
               f"B={total_b} (мат {mate_b}, сдача {resign_b}, лимит {timeout_b}) · "
@@ -1920,23 +2119,23 @@ def generate_games(net: nn.Module, cfg: Config, device: torch.device, iteration:
         _take(i)
     if not any(live):
         return all_samples
-    # Дерево переиспользуется: tree.make_move сдвигает корень в выбранного ребёнка
-    # и сохраняет поддерево (2-3x качества поиска за ту же цену); освободившийся
-    # слот получает новое дерево через reset_game. Номер партии в дереве группы
-    # локальный: слот минус начало группы.
-    # Зерно поиска задают только тесты и A/B; без него самоигра каждый раз разная.
+    # The tree is reused: tree.make_move shifts the root to the chosen child
+    # and keeps the subtree (2-3x search quality for the same price); the freed
+    # slot gets a new tree through reset_game. The game number in a group's tree is
+    # local: slot minus the group start.
+    # The search seed is set only by tests and A/B; without it self-play differs every time.
     _seed = getattr(cfg, "search_seed", None)
     trees = [mcts.new_tree(engines[bounds[g]:bounds[g + 1]],
                            seed=None if _seed is None else _seed + g)
              for g in range(n_groups)]
 
     def _play_group(g: int, use_full_search: bool) -> None:
-        """Поиск группы g окончен: записать позиции, сделать ходы, досадить слоты."""
+        """The search of group g is over: write the positions, play the moves, refill the slots."""
         nonlocal reported
         tree = trees[g]
         lo, hi = bounds[g], bounds[g + 1]
         sparse_pols = tree.get_policies_sparse()
-        # Доказанный границами исход. -1 = ничего не доказано, не вмешиваемся.
+        # Outcome proven by bounds. -1 = nothing proven, do not interfere.
         proven_moves = tree.get_best_moves()
         raw_vals  = tree.get_values()
         raw_draws = tree.get_draws()
@@ -1945,8 +2144,8 @@ def generate_games(net: nn.Module, cfg: Config, device: torch.device, iteration:
         values_np = np.array(raw_vals,  dtype=np.float32)
         draws_np  = np.array(raw_draws, dtype=np.float32)
 
-        # Слоты, которые освободятся на этом шаге: их занимаем ПОСЛЕ прохода,
-        # иначе новая партия попадёт под чужие policy/value этого же шага.
+        # Slots that free up on this step: we fill them AFTER the pass, otherwise a
+        # new game would fall under someone else's policy/value of the same step.
         freed: List[int] = []
         to_park: List[int] = []
 
@@ -1969,8 +2168,12 @@ def generate_games(net: nn.Module, cfg: Config, device: torch.device, iteration:
             keep_position = (
                 (not cfg.playout_cap_train_only_full) or use_full_search
             )
-            # Архиву нужны и быстрые позиции (обучению они не годятся, но как
-            # факт партии полноценны). Кодирование доски: 22 мкс, ~0.1% итерации.
+            legal_idx = (np.asarray([
+                eng.move_int_to_policy_idx(m) for m in legal
+                if eng.move_int_to_policy_idx(m) is not None
+            ], dtype=np.int16) if keep_position else None)
+            # The archive needs the fast positions too (they are useless for training but
+            # they are a full record of the game). Board encoding: 22 us, ~0.1% of an iteration.
             if keep_position or arch is not None:
                 board_np = np.asarray(eng.get_board_tensor(), dtype=np.float32)
                 if gumbel and game_idx - lo < len(child_stats):
@@ -1989,15 +2192,15 @@ def generate_games(net: nn.Module, cfg: Config, device: torch.device, iteration:
             else:
                 board_np = None
                 pol_sparse = None
-            # [3]=root_Q, [4]=полный ли поиск, [5]=канонический индекс выбранного
-            # хода и [7]=тот же ход в координатах доски (оба проставляются ниже
-            # после выбора, потому список), [6]=root_D для полного WDL.
+            # [3]=root_Q, [4]=whether the search was full, [5]=canonical index of the chosen
+            # move and [7]=the same move in board coordinates (both are filled in below
+            # after the choice, hence the list), [6]=root_D for the full WDL.
             histories[game_idx].append(
                 [board_np, pol_sparse, side, root_v_raw, use_full_search, -1,
-                 root_d_raw, -1])
+                 root_d_raw, -1, legal_idx])
 
-            # Температура по счётчику ЭТОЙ партии, а не пула. После
-            # temperature_moves линейно за 20 полуходов спадает к temperature_late.
+            # Temperature by THIS game's counter, not the pool's. After
+            # temperature_moves it decays linearly to temperature_late over 20 plies.
             gply = ply[game_idx]
             if gply < cfg.temperature_moves:
                 tau = cfg.temperature
@@ -2013,7 +2216,7 @@ def generate_games(net: nn.Module, cfg: Config, device: torch.device, iteration:
             ], dtype=np.float64)
 
             if tau < 0.01:
-                # tau≈0 = жёсткий argmax (1/0 = inf → NaN)
+                # tau≈0 = hard argmax (1/0 = inf → NaN)
                 if np.isfinite(raw).all() and raw.max(initial=0.0) > 0.0:
                     move = int(legal[int(np.argmax(raw))])
                 else:
@@ -2027,10 +2230,10 @@ def generate_games(net: nn.Module, cfg: Config, device: torch.device, iteration:
                     probs = np.ones(len(legal)) / len(legal)
                 move = int(np.random.choice(legal, p=probs))
 
-            # Доказанный мат бьёт счётчик визитов (правило lc0
-            # GetBestChildrenNoTemperature): ему хватает трёх посещений, и по
-            # визитам он проигрывал ходу, который крутили двести раз. Замер:
-            # 9 потерянных выигрышей из 12. Подменяется только сыгранный ход.
+            # A proven mate beats the visit count (lc0 rule
+            # GetBestChildrenNoTemperature): it needs three visits, and by
+            # visits it lost to a move that was spun two hundred times. Measured:
+            # 9 lost wins out of 12. Only the played move is substituted.
             _pm = int(proven_moves[game_idx - lo]) if game_idx - lo < len(proven_moves) else -1
             if _pm >= 0:
                 for _cand in legal:
@@ -2038,7 +2241,7 @@ def generate_games(net: nn.Module, cfg: Config, device: torch.device, iteration:
                         move = int(_cand)
                         break
 
-            # Книга и случайные полуходы подменяют только сыгранный ход, не цель обучения.
+            # The book and random plies substitute only the played move, not the training target.
             ol = opening_line[game_idx]
             if ol is not None and gply < len(ol):
                 move = int(ol[gply])
@@ -2050,7 +2253,7 @@ def generate_games(net: nn.Module, cfg: Config, device: torch.device, iteration:
             histories[game_idx][-1][7] = int(move)
 
             eng.make_move_int(move)
-            tree.make_move(game_idx - lo, move)  # переиспользование дерева
+            tree.make_move(game_idx - lo, move)  # tree reuse
             ply[game_idx] += 1
             stint[game_idx] += 1
 
@@ -2059,8 +2262,8 @@ def generate_games(net: nn.Module, cfg: Config, device: torch.device, iteration:
                 freed.append(game_idx)
                 continue
 
-            # Сдача по WDL (как у LC0): P(L) = (1 - Q - D) / 2. В партиях без права
-            # сдаться порог тоже считается, но лишь запоминает, где сдача была бы.
+            # Resignation by WDL (as in LC0): P(L) = (1 - Q - D) / 2. In games without the
+            # right to resign the threshold is still computed, but only remembers where the resignation would have been.
             if ply[game_idx] >= cfg.resign_min_move:
                 q = float(values_np[game_idx - lo]) if game_idx - lo < len(values_np) else 0.0
                 d = float(draws_np[game_idx - lo])  if game_idx - lo < len(draws_np)  else 0.0
@@ -2071,8 +2274,8 @@ def generate_games(net: nn.Module, cfg: Config, device: torch.device, iteration:
                 _q_thr = (cfg.resign_threshold_early
                           if iteration < cfg.resign_warmup_iters
                           else cfg.resign_threshold)
-                # Срабатывает, если ЛИБО P(L) велика, ЛИБО Q мала (у старых
-                # чекпоинтов D=0).
+                # Fires if EITHER P(L) is large OR Q is small (old
+                # checkpoints have D=0).
                 should_resign = p_loss > _wdl_thr or q < _q_thr
                 if should_resign:
                     resign_counts[game_idx][side] += 1
@@ -2082,23 +2285,23 @@ def generate_games(net: nn.Module, cfg: Config, device: torch.device, iteration:
                 if resign_counts[game_idx][side] >= cfg.resign_consec:
                     if enable_resign[game_idx]:
                         resigned[game_idx] = True
-                        # Rust не видит сдачу: без этого мёртвая партия
-                        # продолжает занимать листья в пачках.
+                        # Rust does not see a resignation: without this a dead game
+                        # keeps taking leaves in the batches.
                         tree.set_game_finished(game_idx - lo)
                         freed.append(game_idx)
                         continue
                     if would_resign[game_idx] is None:
-                        # Запоминаем ПЕРВОЕ срабатывание: сверять надо тот момент,
-                        # когда сдача произошла бы.
+                        # We remember the FIRST trigger: the moment to compare is
+                        # when the resignation would have happened.
                         would_resign[game_idx] = (ply[game_idx], side)
 
-            # Судья (за --adjudicate): перевес ≥8 (пешка=1), ≥20 полуходов
-            # (halfmove_clock) без взятий и ходов пешкой, ≥15 полных ходов.
+            # Adjudicator (behind --adjudicate): advantage ≥8 (pawn=1), ≥20 plies
+            # (halfmove_clock) without captures or pawn moves, ≥15 full moves.
             adj = eng.adjudication_result() if cfg.adjudicate else None
             if adj is not None and cfg.adjudicate_q_gate > 0.0:
-                # Подтверждение сетью в духе lc0: root_v_raw (POV ходящего, до хода)
-                # переводим в POV белых и требуем согласия с приговором adj (±1).
-                # Отсекает крепости и позиционную компенсацию.
+                # Network confirmation in the spirit of lc0: root_v_raw (POV of the side to move,
+                # before the move) is converted to White POV and must agree with the adj verdict (±1).
+                # Cuts off fortresses and positional compensation.
                 root_v_white = root_v_raw if side == 0 else -root_v_raw
                 if root_v_white * adj < cfg.adjudicate_q_gate:
                     adj = None
@@ -2109,21 +2312,21 @@ def generate_games(net: nn.Module, cfg: Config, device: torch.device, iteration:
                 continue
 
             if ply[game_idx] >= cfg.max_game_length:
-                # Лимит длины: исход в _finish (материал или ничья).
+                # Length limit: the outcome is in _finish (material or draw).
                 tree.set_game_finished(game_idx - lo)
                 freed.append(game_idx)
                 continue
 
             if park_after and stint[game_idx] >= park_after:
-                # Отложить: партия жива, но держит слот слишком долго.
+                # Park: the game is alive but holds the slot too long.
                 tree.set_game_finished(game_idx - lo)
                 to_park.append(game_idx)
 
-        # Хвост итерации: новых партий нет, живых не больше половины группы, и
-        # каждый вызов сети идёт по удвоенной цене за лист. Остаток дешевле
-        # отложить: он доиграется в следующей итерации в полном пуле. Очередь не
-        # проверяем: после исчерпания бюджета _take её не трогает, а проверка
-        # мешала второй группе отложить свой хвост.
+        # Iteration tail: no new games, at most half the group alive, and
+        # every network call costs double per leaf. The remainder is cheaper to
+        # park: it will be finished next iteration in a full pool. The queue is not
+        # checked: after the budget is exhausted _take does not touch it, and the check
+        # prevented the second group from parking its own tail.
         if park_tail and started >= cfg.games_per_iter and not to_park:
             still_live = [i for i in range(lo, hi) if live[i] and i not in freed]
             if 0 < len(still_live) <= max(1, (hi - lo) // 2):
@@ -2147,15 +2350,15 @@ def generate_games(net: nn.Module, cfg: Config, device: torch.device, iteration:
         return any(live[bounds[g]:bounds[g + 1]])
 
     def _start(g: int):
-        # Playout Cap Randomization: доля ходов ищется укороченным поиском;
-        # решение общее на шаг группы.
+        # Playout Cap Randomization: a share of moves is searched with the short search;
+        # the decision is shared for the whole group step.
         full = np.random.random() >= cfg.fast_sim_fraction
         sims = cfg.simulations if full else cfg.fast_simulations
         return mcts.search_steps(trees[g], sims, slot=g), full
 
-    # Поиск группы — генератор (UltraFastMCTS.search_steps): next() ждёт ответ
-    # карты на прошлую пачку, разносит его и ставит в очередь следующую; карта
-    # тем временем считает пачку соседней группы.
+    # The group's search is a generator (UltraFastMCTS.search_steps): next() waits for
+    # the GPU to answer the previous batch, applies it and queues the next one; the GPU
+    # meanwhile computes the neighbouring group's batch.
     running: List = [None] * n_groups
     while any(live):
         for g in range(n_groups):
@@ -2174,8 +2377,8 @@ def generate_games(net: nn.Module, cfg: Config, device: torch.device, iteration:
                     try:
                         next(running[g][0])
                     except StopIteration:
-                        # Поиск без единой пачки (все корни решены) — ходы
-                        # сделает следующий заход по кругу.
+                        # A search with no batch at all (all roots solved) — the moves
+                        # are made by the next pass around the ring.
                         running[g] = (iter(()), running[g][1])
 
     if done > reported:
@@ -2190,8 +2393,8 @@ def generate_games(net: nn.Module, cfg: Config, device: torch.device, iteration:
               f"({arch.rows - sum(arch.pos['full']):,} быстрых), "
               f"{len(arch.games['result']):,} партий")
 
-    # Калибровка порога сдачи. Считается только по доигранным партиям, где
-    # приговор успел набраться: остальные ничего о пороге не говорят.
+    # Resign-threshold calibration. Counted only over played-out games where
+    # the verdict had time to accumulate: the rest say nothing about the threshold.
     global _LAST_FALSE_RESIGNS, _LAST_RESIGN_VERDICTS
     _LAST_FALSE_RESIGNS = pt_wrong_draw + pt_wrong_win
     _LAST_RESIGN_VERDICTS = pt_verdicts
@@ -2203,7 +2406,7 @@ def generate_games(net: nn.Module, cfg: Config, device: torch.device, iteration:
               f"побед {pt_wrong_win}) · сдача экономит "
               f"{pt_extra_plies / pt_verdicts:.0f} полуходов на партию")
 
-    # Статистика раннего выхода по KLD
+    # KLD early-exit statistics
     if cfg.kld_enabled and cfg.kld_threshold > 0.0:
         _ks = mcts.kld_stats()
         if _ks['calls'] > 0:
@@ -2272,12 +2475,19 @@ def _collate_batch(samples: List[CompactSample]):
         [int(s[4]) if len(s) > 4 else -1 for s in samples],
         dtype=np.int64,
     )
+    legal_masks = np.ones((len(samples), 7000), dtype=bool)
+    for i, s in enumerate(samples):
+        legal = np.asarray(s[6] if len(s) > 6 else [], dtype=np.int64)
+        if len(legal):
+            legal_masks[i] = False
+            legal_masks[i, legal] = True
     return (
         torch.from_numpy(boards_np),
         torch.from_numpy(policies_np),
         torch.from_numpy(wdl_np),
         torch.from_numpy(mlh_np),
         torch.from_numpy(future_np),
+        torch.from_numpy(legal_masks),
     )
 
 
@@ -2312,7 +2522,7 @@ def train_epoch(net: nn.Module, optimizer: torch.optim.Optimizer,
         idx = (buffer.sample_balanced_indices(cfg.batch_size) if cfg.value_balance
                else buffer.sample_indices(cfg.batch_size))
         # NCHW input (channels_last is slower here, see where the model is built).
-        boards, policies, values, mlh_targets, future_targets = \
+        boards, policies, values, mlh_targets, future_targets, legal_masks = \
             buffer.collate_indices(idx, device)
 
         optimizer.zero_grad(set_to_none=True)
@@ -2322,8 +2532,11 @@ def train_epoch(net: nn.Module, optimizer: torch.optim.Optimizer,
             logits     = logits.float()
             wdl_logits = wdl_logits.float()
 
-            # Policy: cross-entropy with visit counts as soft labels
-            log_probs   = F.log_softmax(logits, dim=1)
+            # Policy: cross-entropy with visit counts as soft labels. The legal
+            # mask is opt-in; legacy samples have an all-True mask.
+            policy_logits = (logits.masked_fill(~legal_masks, -1e4)
+                             if cfg.legal_policy_mask else logits)
+            log_probs   = F.log_softmax(policy_logits, dim=1)
             policy_loss = -(policies * log_probs).sum(dim=1).mean()
 
             # WDL: cross-entropy with soft one-hot [Win, Draw, Loss]
@@ -2422,14 +2635,35 @@ def _ram_latest_path(cfg):
                         f"{os.path.basename(ckdir)}-{tag}-latest.pth")
 
 
+def _arch_metadata(net) -> dict:
+    arch = architecture_dict(net)
+    return {"arch": arch, "arch_hash": architecture_hash(arch)}
+
+
+def _check_arch_compatibility(saved_arch, current_arch, allow_mismatch: bool) -> dict:
+    if not saved_arch:
+        return {}
+    mismatch = architecture_mismatch(saved_arch, current_arch)
+    if mismatch and not allow_mismatch:
+        detail = ", ".join(
+            f"{k}: {v['saved']!r} -> {v['current']!r}"
+            for k, v in mismatch.items())
+        raise RuntimeError(
+            "checkpoint architecture mismatch: " + detail
+            + ". Pass --allow-arch-mismatch only for an intentional A/B")
+    return mismatch
+
+
 def train(cfg: Config = None):
     if cfg is None:
         cfg = Config()
+    _PARKED_GAMES.clear()
 
     os.makedirs(cfg.checkpoint_dir, exist_ok=True)
     if cfg.seed >= 0:
         torch.manual_seed(cfg.seed)
         np.random.seed(cfg.seed)
+        random.seed(cfg.seed)
         if torch.cuda.is_available():
             torch.cuda.manual_seed_all(cfg.seed)
         print(f"🎲 seed={cfg.seed} (Rust MCTS сеет себя от времени — полной "
@@ -2438,10 +2672,10 @@ def train(cfg: Config = None):
     if not torch.cuda.is_available():
         print("⚠️  CUDA не найдена, используется CPU — будет медленно")
 
-    # Потолок видеопамяти (только по env, по умолчанию выключен). На 384 каналах
-    # прогон занимал 15.5 ГБ из 16.3, и матчам рядом не хватало памяти. Замер
-    # 13.09 (project_vram_384ch): потолок 0.75 и 0.88 уронил шаг обучения (живых
-    # 11.6 и 13.6 ГБ), так что проблему он не решает.
+    # Video-memory ceiling (env only, off by default). At 384 channels
+    # a run took 15.5 GB of 16.3 and matches next to it did not have enough memory. Measured
+    # 13.09 (project_vram_384ch): a ceiling of 0.75 and 0.88 crashed the training step (live
+    # 11.6 and 13.6 GB), so it does not solve the problem.
     frac = float(os.environ.get("CAPA_VRAM_FRACTION", "0") or 0)
     if frac > 0 and torch.cuda.is_available():
         torch.cuda.set_per_process_memory_fraction(frac)
@@ -2462,27 +2696,7 @@ def train(cfg: Config = None):
     print(f"   LR:            {cfg.learning_rate:.2e}  weight_decay={cfg.weight_decay}")
     print(f"   Precision:     BF16 + TF32\n")
 
-    net = CapablancaNet(
-        cfg.num_channels, cfg.num_res_blocks,
-        enable_mlh=cfg.enable_mlh,
-        num_transformer_blocks=cfg.num_transformer_blocks,
-        transformer_heads=cfg.transformer_heads,
-        enable_future=cfg.enable_future,
-        qkv_bias=cfg.qkv_bias,
-        use_rmsnorm=cfg.use_rmsnorm,
-        piece_embed_dim=cfg.piece_embed_dim,
-        qk_norm=cfg.qk_norm,
-        swiglu=cfg.swiglu,
-        attn_policy=cfg.attn_policy,
-        smolgen_dim=cfg.smolgen_dim,
-        ffn_mult=cfg.ffn_mult,
-        restricted_policy=cfg.restricted_policy,
-        abs_pos_embed=cfg.abs_pos_embed,
-        wide_value=cfg.wide_value,
-        num_registers=cfg.num_registers,
-        value_residual=cfg.value_residual,
-        hyper_streams=cfg.hyper_streams,
-    ).to(device)
+    net = CapablancaNet(**cfg.model_kwargs()).to(device)
     # NCHW, NOT channels_last: the net is GroupNorm-heavy, and channels_last forces
     # NHWC<->NCHW transposes around every norm. Measured SLOWER by ~10-14%:
     # training 0.88-0.91x, inference 0.86-0.91x (see experiments/perf/).
@@ -2540,8 +2754,8 @@ def train(cfg: Config = None):
             if self._iter <= self.warmup_iters:
                 self._apply(self._iter / self.warmup_iters)
             else:
-                # Без рестартов lr остаётся на дне: рестарт на iter754 (×20 к lr)
-                # испортил policy так же, как на iter157.
+                # Without restarts lr stays at the floor: the restart at iter754 (x20 lr)
+                # spoiled policy the same way as at iter157.
                 if not self.restarts and self.cosine.T_cur + 1 >= self.cosine.T_i:
                     self._apply(self.cosine.eta_min / self._cosine_base)
                     self._last_lr = [self.optimizer.param_groups[0]['lr']]
@@ -2620,8 +2834,8 @@ def train(cfg: Config = None):
             kind = "npz" if load_path.endswith(".npz") else "pkl (legacy)"
             print(f"📦 Загружен буфер: {len(buffer):,} позиций "
                   f"({kind}, {elapsed:.1f}s)\n")
-            # Весь загруженный буфер — одним базовым куском, который сортируется
-            # раньше любой итерации. Старый файл переименовывается, не удаляется.
+            # The whole loaded buffer as one base chunk, which is sorted
+            # before any iteration. The old file is renamed, not deleted.
             if buffer.data and buffer_io.write_chunk(chunks_dir, 0, list(buffer.data),
                                                      base=True):
                 os.replace(load_path, load_path + ".migrated")
@@ -2629,6 +2843,15 @@ def train(cfg: Config = None):
                       f"старый файл — {os.path.basename(load_path)}.migrated\n")
         except Exception as e:
             print(f"⚠️  Не удалось загрузить буфер: {e}\n")
+
+    if cfg.legal_policy_mask and len(buffer) > 0:
+        coverage = float(np.count_nonzero(buffer._legal_n[:len(buffer)])) / len(buffer)
+        if coverage == 0.0:
+            print("⚠️  --legal-policy-mask включён, но в буфере нет legal_idx; "
+                  "лосс останется старым full-7000")
+        elif coverage < 1.0:
+            print(f"⚠️  legal-mask покрывает {coverage:.1%} буфера; "
+                  "старые строки используют full-7000 softmax")
 
     disk_latest = os.path.join(cfg.checkpoint_dir, "latest.pth")
     ram_latest = None
@@ -2644,8 +2867,8 @@ def train(cfg: Config = None):
                 _copy_atomic(ram_latest, disk_latest, ".signal.tmp")
                 print(f"\n  💾 {signal.Signals(signum).name}: latest.pth "
                       f"перенесён на диск", flush=True)
-            # Архив копит meta в памяти и кладёт её только в close(): без этого
-            # всё сыгранное с начала итерации пропадало вместе с процессом.
+            # The archive accumulates meta in memory and writes it only in close(): without
+            # this everything played since the start of the iteration was lost with the process.
             files, rows = archive_mod.close_open_writers()
             if files:
                 print(f"  💾 архив дописан: {files} файл(ов), {rows:,} позиций",
@@ -2673,9 +2896,9 @@ def train(cfg: Config = None):
             print(f"⚠️  {ram_latest} есть, но в {cfg.checkpoint_dir} нет ни одного "
                   f"чекпоинта — считаю его чужим и начинаю с нуля\n")
         if found:
-            # По номеру итерации, а не по дате файла: облегчённые копии старых
-            # итераций (без оптимизатора) получают свежую дату при перезаписи и
-            # выигрывали выбор — обучение откатывалось на них, теряя Adam и EMA.
+            # By iteration number, not by file date: slimmed copies of old
+            # iterations (without the optimizer) get a fresh date when rewritten and
+            # won the choice — training rolled back to them, losing Adam and EMA.
             def _rank(p):
                 try:
                     c = torch.load(p, map_location="cpu", weights_only=False, mmap=True)
@@ -2684,13 +2907,24 @@ def train(cfg: Config = None):
                 except Exception:
                     return (-1, False, 0.0)
             _latest = max(found, key=_rank)
-            # Проигравшая копия в ОЗУ иначе вернулась бы при следующем запуске
-            # и перетёрла бы откат или конвертацию диска в обработчике сигнала.
+            # The losing in-RAM copy would otherwise come back on the next start
+            # and overwrite the rollback or the disk conversion in the signal handler.
             if os.path.exists(ram_latest) and _latest != ram_latest:
                 os.replace(ram_latest, ram_latest + ".stale")
     if os.path.exists(_latest) or ckpts:
         path = _latest if os.path.exists(_latest) else os.path.join(cfg.checkpoint_dir, ckpts[-1])
         ckpt = torch.load(path, map_location=device, weights_only=False)
+
+        saved_arch = ckpt.get("arch")
+        current_arch = architecture_dict(
+            net._orig_mod if hasattr(net, "_orig_mod") else net)
+        mismatch = _check_arch_compatibility(
+            saved_arch, current_arch, cfg.allow_arch_mismatch)
+        if mismatch:
+            detail = ", ".join(
+                f"{k}: {v['saved']!r} -> {v['current']!r}"
+                for k, v in mismatch.items())
+            print(f"⚠️  Намеренное несовпадение архитектуры: {detail}")
 
         raw_sd = ckpt["model"]
         # Strip torch.compile / DataParallel prefixes
@@ -2716,22 +2950,24 @@ def train(cfg: Config = None):
             print(f"✅ Веса загружены (слои {incompatible_keys} пропущены для адаптации)")
         if missing:
             print(f"   Инициализированы заново: {missing}")
+        arch_mismatch = bool(incompatible_keys or missing or unexpected)
 
         # Load optimizer only if architecture is fully compatible.
-        # On incompatibility (WDL transition) — create optimizer from scratch,
-        # otherwise dtype mismatch between old fp16 states and new fp32 layers.
-        if not incompatible_keys and "optimizer" in ckpt:
+        # On incompatibility (WDL transition or new DCA keys) — create optimizer
+        # from scratch, otherwise dtype/parameter-group state can be wrong.
+        if not arch_mismatch and not cfg.reset_optimizer and "optimizer" in ckpt:
             try:
                 optimizer.load_state_dict(ckpt["optimizer"])
                 print("✅ Оптимайзер загружен из чекпоинта")
             except Exception as e:
                 print(f"⚠️  Оптимайзер не загружен ({e}), начинаем заново")
         else:
-            print("ℹ️  Оптимайзер инициализирован заново (несовместимая архитектура)")
+            reason = "--reset-optimizer" if cfg.reset_optimizer else "несовместимая архитектура"
+            print(f"ℹ️  Оптимайзер инициализирован заново ({reason})")
 
         # LR override only if scheduler is reset or architecture is incompatible.
         # Otherwise we break the cosine cycle phase that expects the current LR.
-        if cfg.reset_scheduler or incompatible_keys or "scheduler" not in ckpt:
+        if cfg.reset_scheduler or arch_mismatch or "scheduler" not in ckpt:
             for pg in optimizer.param_groups:
                 pg['lr'] = cfg.learning_rate
             print("🔄 Scheduler сброшен (начинается новый косинусный цикл)\n")
@@ -2753,8 +2989,8 @@ def train(cfg: Config = None):
                 print("🔄 EMA сброшен на текущие веса (--reset-ema)")
             else:
                 try:
-                    # Заново с загруженных весов: ключи, которых нет в тени чекпоинта
-                    # (новая голова), иначе остались бы случайными.
+                    # From the loaded weights again: keys absent from the checkpoint shadow
+                    # (a new head) would otherwise stay random.
                     ema = ModelEMA(net, decay=cfg.ema_decay)
                     ema.load_state_dict(ckpt["ema"])
                     print("✅ EMA загружен")
@@ -2769,8 +3005,12 @@ def train(cfg: Config = None):
         print(f"📂 Загружен чекпоинт: {path} (итерация {start_iter})")
         if cfg.curriculum_mode:
             cfg.fsf_nodes_current = ckpt.get("curriculum_fsf_nodes", cfg.fsf_nodes_current)
+            legacy_level = cfg.curriculum_skill_min if cfg.fsf_nodes_current > 0 else None
+            cfg.curriculum_skill_current = ckpt.get("curriculum_skill", legacy_level)
             curriculum_winrate_history = list(ckpt.get("curriculum_winrate_history", []))
-            print(f"📚 Curriculum восстановлен: FSF nodes={cfg.fsf_nodes_current}  "
+            restored = ("Random" if cfg.curriculum_skill_current is None else
+                        f"skill={cfg.curriculum_skill_current}")
+            print(f"📚 Curriculum восстановлен: FSF {restored}  "
                   f"история={[f'{w:.0%}' for w in curriculum_winrate_history]}")
 
         # Buffer diagnostics at startup — immediately visible if buffer is compromised
@@ -2810,11 +3050,13 @@ def train(cfg: Config = None):
             model_to_save = net._orig_mod if hasattr(net, "_orig_mod") else net
             distill_ckpt = {
                 "iteration": start_iter,
+                **_arch_metadata(model_to_save),
                 "model": model_to_save.state_dict(),
                 "optimizer": optimizer.state_dict(),
                 "scheduler": scheduler.state_dict(),
                 "metrics": metrics,
                 "curriculum_fsf_nodes": cfg.fsf_nodes_current,
+                "curriculum_skill": cfg.curriculum_skill_current,
                 "curriculum_winrate_history": list(curriculum_winrate_history),
             }
             if ema is not None:
@@ -2838,162 +3080,170 @@ def train(cfg: Config = None):
         # Until ema_start_iter self-play uses the live net (early EMA is a mix with
         # random weights); the EMA itself is updated every step regardless.
         use_ema_now = ema is not None and iteration >= cfg.ema_start_iter
-        if use_ema_now:
-            saved_state = {k: v.clone() for k, v in (net._orig_mod if hasattr(net, '_orig_mod') else net).state_dict().items()
-                           if v.dtype.is_floating_point}
-            ema.apply_to(net)
-        elif ema is None:
-            pass  # no EMA configured
-        else:
-            print(f"  ℹ️  EMA отложен до iter {cfg.ema_start_iter} (сейчас {iteration}), используется live NN")
-
-        fsf_path = cfg.fsf_path
-        fsf_enabled = bool(fsf_path and os.path.exists(fsf_path))
-
-        # Партии от книжных стартов вычитаются из бюджета самоигры, чтобы объём
-        # данных за итерацию не вырос; `games_per_iter` восстанавливается после них.
+        saved_state = None
         games_this_iter = cfg.games_per_iter
-        book_games = 0
-        # Абсолютный путь обязателен: Popen с голым именем ищет файл в PATH, а
-        # не в текущем каталоге, и движок «не находится» при существующем файле.
-        book_engine = os.path.abspath(cfg.book_fsf_path) if cfg.book_fsf_path else ""
-        if cfg.book_path and cfg.book_fraction > 0 and os.path.exists(book_engine):
-            book_games = int(games_this_iter * cfg.book_fraction)
-            cfg.games_per_iter = games_this_iter - book_games
-            print(f"[Iter {iteration}] 📖 {book_games} партий от книжных стартов "
-                  f"против движка ({cfg.book_fsf_nodes} узлов), сеть за худшую сторону")
+        try:
+            if use_ema_now:
+                saved_state = {k: v.clone() for k, v in (net._orig_mod if hasattr(net, '_orig_mod') else net).state_dict().items()
+                               if v.dtype.is_floating_point}
+                ema.apply_to(net)
+            elif ema is None:
+                pass  # no EMA configured
+            else:
+                print(f"  ℹ️  EMA отложен до iter {cfg.ema_start_iter} (сейчас {iteration}), используется live NN")
 
-        if cfg.curriculum_mode and not fsf_enabled:
-            print(f"[Iter {iteration}] ⚠️  --curriculum требует --fsf-path, переходим в self-play")
+            fsf_path = cfg.fsf_path
+            fsf_enabled = bool(fsf_path and os.path.exists(fsf_path))
 
-        if fsf_enabled and cfg.curriculum_mode:
-            # ── Curriculum: adaptive FSF as main teacher ──────────────────────
-            sp_count  = int(cfg.games_per_iter * cfg.curriculum_self_play_ratio)
-            fsf_count = cfg.games_per_iter - sp_count
-            opp_lbl = "Random" if cfg.fsf_nodes_current == 0 else f"FSF nodes={cfg.fsf_nodes_current}"
-            print(f"[Iter {iteration}] 📚 Curriculum | {opp_lbl}"
-                  f"  self={sp_count}  fsf={fsf_count}")
-            samples = []
-            if sp_count > 0:
-                # Split self-play into pure (vs current) + lagged (vs old checkpoint)
-                has_lagged = cfg.lag_opponent_ratio > 0 and len(lagged_pool) > 0
-                lag_count  = int(sp_count * cfg.lag_opponent_ratio) if has_lagged else 0
-                pure_sp    = sp_count - lag_count
+            # Book games are subtracted from the self-play budget so the data volume
+            # per iteration does not grow; `games_per_iter` is restored after them.
+            games_this_iter = cfg.games_per_iter
+            book_games = 0
+            book_openings = []
+            book_engine = shutil.which(cfg.book_fsf_path) if cfg.book_fsf_path else ""
+            if not book_engine and cfg.book_fsf_path and os.path.isfile(cfg.book_fsf_path):
+                book_engine = os.path.abspath(cfg.book_fsf_path)
+            if cfg.book_path and cfg.book_fraction > 0 and book_engine:
+                book_games = int(games_this_iter * cfg.book_fraction)
+                if book_games:
+                    book_openings = _load_book_openings(cfg, book_games)
+                if book_openings:
+                    cfg.games_per_iter = games_this_iter - book_games
+                    print(f"[Iter {iteration}] 📖 {book_games} партий от книжных стартов "
+                          f"против движка ({cfg.book_fsf_nodes} узлов), сеть за худшую сторону")
+                else:
+                    # No usable lines means no reservation: do not silently lose a
+                    # fraction of this iteration's self-play games.
+                    book_games = 0
 
-                if pure_sp > 0:
-                    orig_games = cfg.games_per_iter
-                    cfg.games_per_iter = pure_sp
-                    try:
-                        net.eval()
-                        with torch.inference_mode():
-                            samples = generate_games(net, cfg, device, iteration)
-                    finally:
-                        cfg.games_per_iter = orig_games
+            if cfg.curriculum_mode and not fsf_enabled:
+                print(f"[Iter {iteration}] ⚠️  --curriculum требует --fsf-path, переходим в self-play")
 
-                if lag_count > 0:
-                    lag_snap = lagged_pool.sample()
-                    if lag_snap is not None:
-                        lag_iter, lag_sd = lag_snap
-                        print(f"  ⚔️  Lagged {lag_count} игр vs iter-{lag_iter} чекпоинт "
-                              f"({cfg.lag_opponent_sims} sims)...")
-                        net.eval()
-                        with torch.inference_mode():
-                            lag_samps, lw, ld, ll = generate_lagged_games(
-                                net, lag_sd, cfg, device, lag_count, cfg.lag_opponent_sims)
-                        samples = samples + lag_samps
-            net.eval()
-            with torch.inference_mode():
-                fsf_samples, fsf_w, fsf_d, fsf_l = generate_fsf_games(
-                    net, device, cfg,
-                    num_games=fsf_count, fsf_path=fsf_path,
-                    fsf_nodes=cfg.fsf_nodes_current, mcts_sims=cfg.fsf_mcts_sims,
-                )
-            samples = samples + fsf_samples
-            total_fsf = fsf_w + fsf_d + fsf_l
-            if total_fsf > 0:
-                wr = (fsf_w + 0.5 * fsf_d) / total_fsf
-                curriculum_winrate_history.append(wr)
-                window = curriculum_winrate_history[-cfg.curriculum_window:]
-                print(f"  📊 FSF winrate: {wr:.1%}  "
-                      f"окно [{', '.join(f'{w:.0%}' for w in window)}]")
-                if len(curriculum_winrate_history) >= cfg.curriculum_window:
-                    avg_wr = float(np.mean(window))
-                    def _nodes_label(n): return "Random" if n == 0 else f"FSF-{n}"
-                    if avg_wr > cfg.curriculum_promote_threshold:
-                        old = cfg.fsf_nodes_current
-                        # 0 (random) → 1 (FSF-1), then 1→2→4→8...
-                        if cfg.fsf_nodes_current == 0:
-                            cfg.fsf_nodes_current = 1
-                        else:
-                            cfg.fsf_nodes_current = min(
-                                int(cfg.fsf_nodes_current * 2), cfg.curriculum_nodes_max)
-                        curriculum_winrate_history.clear()
-                        print(f"  📈 Повышение: {_nodes_label(old)} → {_nodes_label(cfg.fsf_nodes_current)} "
-                              f"(avg={avg_wr:.1%})")
-                    elif avg_wr < cfg.curriculum_demote_threshold:
-                        old = cfg.fsf_nodes_current
-                        cfg.fsf_nodes_current = max(
-                            cfg.fsf_nodes_current // 2, cfg.curriculum_nodes_min)
-                        curriculum_winrate_history.clear()
-                        print(f"  📉 Снижение: {_nodes_label(old)} → {_nodes_label(cfg.fsf_nodes_current)} "
-                              f"(avg={avg_wr:.1%})")
+            if fsf_enabled and cfg.curriculum_mode:
+                # ── Curriculum: adaptive FSF as main teacher ──────────────────────
+                sp_count  = int(cfg.games_per_iter * cfg.curriculum_self_play_ratio)
+                fsf_count = cfg.games_per_iter - sp_count
+                skill = cfg.curriculum_skill_current
+                opp_lbl = "Random" if skill is None else f"FSF skill={skill}"
+                print(f"[Iter {iteration}] 📚 Curriculum | {opp_lbl}"
+                      f"  self={sp_count}  fsf={fsf_count}")
+                samples = []
+                if sp_count > 0:
+                    # Split self-play into pure (vs current) + lagged (vs old checkpoint)
+                    has_lagged = cfg.lag_opponent_ratio > 0 and len(lagged_pool) > 0
+                    lag_count  = int(sp_count * cfg.lag_opponent_ratio) if has_lagged else 0
+                    pure_sp    = sp_count - lag_count
 
-        elif fsf_enabled:
-            # ── Original FSF schedule ─────────────────────────────────────────
-            print(f"[Iter {iteration}] ⚙️  Self-play: {cfg.games_per_iter} игр...")
-            self_games_n, fsf_games_n, _ = get_fsf_schedule(iteration, cfg.games_per_iter)
-            phase = ("🔴 FSF-heavy" if iteration < 30
-                     else "🟡 FSF-fade" if iteration < 50 else "🟢 self-only")
-            print(f"  {phase} | self={self_games_n}"
-                  + (f" + fsf={fsf_games_n}" if fsf_games_n else ""))
-            orig_games = cfg.games_per_iter
-            cfg.games_per_iter = self_games_n
-            try:
+                    if pure_sp > 0:
+                        orig_games = cfg.games_per_iter
+                        cfg.games_per_iter = pure_sp
+                        try:
+                            net.eval()
+                            with torch.inference_mode():
+                                samples = generate_games(net, cfg, device, iteration)
+                        finally:
+                            cfg.games_per_iter = orig_games
+
+                    if lag_count > 0:
+                        lag_snap = lagged_pool.sample()
+                        if lag_snap is not None:
+                            lag_iter, lag_sd = lag_snap
+                            print(f"  ⚔️  Lagged {lag_count} игр vs iter-{lag_iter} чекпоинт "
+                                  f"({cfg.lag_opponent_sims} sims)...")
+                            net.eval()
+                            with torch.inference_mode():
+                                lag_samps, lw, ld, ll = generate_lagged_games(
+                                    net, lag_sd, cfg, device, lag_count, cfg.lag_opponent_sims)
+                            samples = samples + lag_samps
+                net.eval()
+                with torch.inference_mode():
+                    fsf_samples, fsf_w, fsf_d, fsf_l = generate_fsf_games(
+                        net, device, cfg,
+                        num_games=fsf_count, fsf_path=fsf_path,
+                        fsf_nodes=(0 if skill is None else cfg.fsf_nodes),
+                        mcts_sims=cfg.fsf_mcts_sims,
+                        fsf_skill=skill, fsf_elo=None,
+                    )
+                samples = samples + fsf_samples
+                total_fsf = fsf_w + fsf_d + fsf_l
+                if total_fsf > 0:
+                    wr = (fsf_w + 0.5 * fsf_d) / total_fsf
+                    curriculum_winrate_history.append(wr)
+                    window = curriculum_winrate_history[-cfg.curriculum_window:]
+                    print(f"  📊 FSF winrate: {wr:.1%}  "
+                          f"окно [{', '.join(f'{w:.0%}' for w in window)}]")
+                    if len(curriculum_winrate_history) >= cfg.curriculum_window:
+                        avg_wr = float(np.mean(window))
+                        def _skill_label(s): return "Random" if s is None else f"Skill-{s}"
+                        if avg_wr > cfg.curriculum_promote_threshold:
+                            old = cfg.curriculum_skill_current
+                            _advance_curriculum_skill(cfg, promote=True)
+                            curriculum_winrate_history.clear()
+                            print(f"  📈 Повышение: {_skill_label(old)} → "
+                                  f"{_skill_label(cfg.curriculum_skill_current)} (avg={avg_wr:.1%})")
+                        elif avg_wr < cfg.curriculum_demote_threshold:
+                            old = cfg.curriculum_skill_current
+                            _advance_curriculum_skill(cfg, promote=False)
+                            curriculum_winrate_history.clear()
+                            print(f"  📉 Снижение: {_skill_label(old)} → "
+                                  f"{_skill_label(cfg.curriculum_skill_current)} (avg={avg_wr:.1%})")
+
+            elif fsf_enabled:
+                # ── Original FSF schedule ─────────────────────────────────────────
+                print(f"[Iter {iteration}] ⚙️  Self-play: {cfg.games_per_iter} игр...")
+                self_games_n, fsf_games_n, _ = get_fsf_schedule(iteration, cfg.games_per_iter)
+                phase = ("🔴 FSF-heavy" if iteration < 30
+                         else "🟡 FSF-fade" if iteration < 50 else "🟢 self-only")
+                print(f"  {phase} | self={self_games_n}"
+                      + (f" + fsf={fsf_games_n}" if fsf_games_n else ""))
+                orig_games = cfg.games_per_iter
+                cfg.games_per_iter = self_games_n
+                try:
+                    net.eval()
+                    with torch.inference_mode():
+                        samples = generate_games(net, cfg, device, iteration)
+                finally:
+                    cfg.games_per_iter = orig_games
+                if fsf_games_n > 0:
+                    print(f"  ⚔️  FSF: {fsf_games_n} игр vs Stockfish ({cfg.fsf_nodes} nodes)...")
+                    net.eval()
+                    with torch.inference_mode():
+                        fsf_r = generate_fsf_games(
+                            net, device, cfg,
+                            num_games=fsf_games_n, fsf_path=fsf_path,
+                            fsf_nodes=cfg.fsf_nodes, mcts_sims=cfg.fsf_mcts_sims,
+                        )
+                    samples = samples + fsf_r[0]
+
+            else:
+                # ── Self-play only ────────────────────────────────────────────────
+                print(f"[Iter {iteration}] ⚙️  Self-play: {cfg.games_per_iter} игр...")
                 net.eval()
                 with torch.inference_mode():
                     samples = generate_games(net, cfg, device, iteration)
-            finally:
-                cfg.games_per_iter = orig_games
-            if fsf_games_n > 0:
-                print(f"  ⚔️  FSF: {fsf_games_n} игр vs Stockfish ({cfg.fsf_nodes} nodes)...")
-                net.eval()
-                with torch.inference_mode():
-                    fsf_r = generate_fsf_games(
-                        net, device, cfg,
-                        num_games=fsf_games_n, fsf_path=fsf_path,
-                        fsf_nodes=cfg.fsf_nodes, mcts_sims=cfg.fsf_mcts_sims,
-                    )
-                samples = samples + fsf_r[0]
 
-        else:
-            # ── Self-play only ────────────────────────────────────────────────
-            print(f"[Iter {iteration}] ⚙️  Self-play: {cfg.games_per_iter} игр...")
-            net.eval()
-            with torch.inference_mode():
-                samples = generate_games(net, cfg, device, iteration)
-
-        # Книжные партии стоят после веток: веток три, любая может быть выбрана.
-        # Свой путь к движку (`book_fsf_path`), чтобы не включать режим `--fsf-path`.
-        if book_games:
-            openings = _load_book_openings(cfg, book_games)
-            if openings:
+            # Book games come after the branches: there are three branches, any may be chosen.
+            # Its own path to the engine (`book_fsf_path`), so the `--fsf-path` mode is not enabled.
+            if book_games:
                 net.eval()
                 with torch.inference_mode():
                     bs, _, _, _ = generate_fsf_games(
                         net, device, cfg, book_games, book_engine,
                         cfg.book_fsf_nodes, mcts_sims=cfg.simulations,
-                        openings=openings,
-                        nn_side_fixed=1,      # сеть за чёрных — худшая сторона
-                        value_alpha=0.0)      # оценки движка в метки НЕ пускать
+                        openings=book_openings,
+                        nn_side_fixed=1,      # the network takes Black — the worse side
+                        value_alpha=0.0)      # engine evaluations must NOT go into the labels
                 samples.extend(bs)
-        cfg.games_per_iter = games_this_iter
-
-        # Restore training weights (only if EMA was applied)
-        if use_ema_now:
-            (net._orig_mod if hasattr(net, '_orig_mod') else net).load_state_dict(saved_state, strict=False)
+        finally:
+            cfg.games_per_iter = games_this_iter
+            # External engines and generators can fail mid-iteration; neither EMA
+            # weights nor a temporary game budget may leak into training/resume.
+            if saved_state is not None:
+                (net._orig_mod if hasattr(net, '_orig_mod') else net).load_state_dict(
+                    saved_state, strict=False)
         buffer.push(samples)
-        # Пишем только новые позиции (~145 МБ на ~6.5k), а не весь буфер
-        # (4.5 ГБ на 200k, 22 ГБ на 1M) — так делает lc0.
+        # We write only the new positions (~145 MB per ~6.5k), not the whole buffer
+        # (4.5 GB per 200k, 22 GB per 1M) — that is what lc0 does.
         try:
             t_save = time.time()
             if buffer_io.write_chunk(chunks_dir, iteration, samples):
@@ -3041,8 +3291,8 @@ def train(cfg: Config = None):
 
         net.train()
 
-        # Отдать кэш видеопамяти на стыке фаз: в self-play формы батчей пляшут,
-        # аллокатор копит мелкие куски, а обучению нужны крупные непрерывные
+        # Release the video-memory cache at the phase boundary: in self-play batch shapes
+        # jump around, the allocator hoards small blocks, while training needs large contiguous ones.
         # (project_vram_384ch).
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
@@ -3053,7 +3303,7 @@ def train(cfg: Config = None):
         metrics = train_epoch(net, optimizer, buffer, cfg, device, iteration, ema=ema)
         train_time = time.time() - train_start
         if torch.cuda.is_available():
-            torch.cuda.empty_cache()      # и обратно, перед следующим self-play
+            torch.cuda.empty_cache()      # and back, before the next self-play
 
         scheduler.step()
         current_lr = scheduler.get_last_lr()[0]
@@ -3088,11 +3338,13 @@ def train(cfg: Config = None):
             model_to_save = net._orig_mod if hasattr(net, "_orig_mod") else net
             ckpt_data = {
                 "iteration": iteration,
+                **_arch_metadata(model_to_save),
                 "model": model_to_save.state_dict(),
                 "optimizer": optimizer.state_dict(),
                 "scheduler": scheduler.state_dict(),
                 "metrics": metrics,
                 "curriculum_fsf_nodes": cfg.fsf_nodes_current,
+                "curriculum_skill": cfg.curriculum_skill_current,
                 "curriculum_winrate_history": list(curriculum_winrate_history),
             }
             if ema is not None:
@@ -3143,6 +3395,8 @@ if __name__ == "__main__":
     parser.add_argument("--qk-norm", action="store_true",
                         help="RMSNorm на Q и K перед скалярным произведением "
                              "(Gemma 2 / ViT-22B). Стабилизирует attention при большом lr.")
+    parser.add_argument("--gated-attention", action="store_true",
+                        help="Per-head sigmoid gate after SDPA (Gated Attention, NeurIPS 2025).")
     parser.add_argument("--swiglu", action="store_true",
                         help="Gated FFN (SwiGLU) вместо Linear→Mish→Linear при том же "
                              "числе параметров.")
@@ -3180,6 +3434,16 @@ if __name__ == "__main__":
                              "потоков, матрица смешивания проецируется на многогранник "
                              "Биркгофа через Синкхорна. 0=выкл, 4=как в статье. "
                              "При инициализации численно тождественно обычному residual.")
+    parser.add_argument("--dca-k", type=int, default=0,
+                        help="DeepCrossAttention: хранить вход, сумму промежуточных и последние k "
+                             "выходов transformer-блоков. 0=выкл, 1-2=рекомендуемый эксперимент.")
+    parser.add_argument("--res-block-type", choices=["default", "bottleneck"],
+                        default="default",
+                        help="Residual trunk: текущие блоки или nested 1x1/3x3/3x3/1x1 bottleneck")
+    parser.add_argument("--global-pool-interval", type=int, default=0,
+                        help="Добавлять pooled channel-mixing каждый N ResBlock (0=выключено)")
+    parser.add_argument("--res-branch-zero-init", action="store_true",
+                        help="Обнулять последнюю GN в residual-ветке при инициализации")
     parser.add_argument("--optimizer", choices=["adamw", "muon"], default="adamw",
                         help="muon: ортогонализация моментума для 2D-весов, AdamW для "
                              "остального. Меньше состояния оптимизатора и обычно быстрее "
@@ -3196,6 +3460,8 @@ if __name__ == "__main__":
                         help="Симуляций на быстрых ходах playout cap (default: 80, меньше simulations)")
     parser.add_argument("--fast-sim-fraction",    type=float, default=0.75,
                         help="Доля ходов с быстрым поиском (0.75 = 75 пр. быстрых, 25 пр. полных)")
+    parser.add_argument("--c-puct", type=float, default=1.745,
+                        help="Базовый CPuct в Rust MCTS для всех генераторов (default: 1.745)")
     parser.add_argument("--no-playout-cap",       dest="playout_cap_train_only_full",
                         action="store_false", default=True,
                         help="Отключить playout cap (учить на всех позициях)")
@@ -3217,6 +3483,8 @@ if __name__ == "__main__":
                         help="Температура выборки хода (tau) в первые --temperature-moves ходов")
     parser.add_argument("--temperature-late",     type=float, default=0.0,
                         help="Температура после --temperature-moves (0.5=мягкий argmax, 0=жадный)")
+    parser.add_argument("--opponent-temperature", type=float, default=0.8,
+                        help="Температура выборки из root policy в FSF/lagged партиях")
     parser.add_argument("--temperature-moves",    type=int,   default=50,
                         help="Ходов с высокой температурой")
     parser.add_argument("--mcts-parallel-sims", type=int, default=8,
@@ -3272,6 +3540,8 @@ if __name__ == "__main__":
                         help="Policy training target: 'visits' (legacy visit-count "
                              "distribution) or 'gumbel' (completed-Q improved policy, "
                              "stronger at low sim counts). Move selection is unchanged.")
+    parser.add_argument("--legal-policy-mask", action="store_true",
+                        help="Маскировать policy-logits легальными ходами образца при обучении")
     parser.add_argument("--adjudicate",          action="store_true",
                         help="End clearly-decided games early (material ≥8, ≥20 ply "
                              "quiet, ≥15 moves) — saves timeout-tail compute.")
@@ -3281,6 +3551,8 @@ if __name__ == "__main__":
     parser.add_argument("--rep-search-perslot",  action="store_true",
                         help="Use per-slot repetition planes during search (align "
                              "with the training-side encoding).")
+    parser.add_argument("--dirichlet-eps", type=float, default=0.35,
+                        help="Доля Dirichlet-шума в приорах корня (0..1, default: 0.35)")
     parser.add_argument("--mlh-loss-weight",     type=float, default=0.1,
                         help="LC0 MLH loss weight (default: 0.1)")
     parser.add_argument("--future-loss-weight",  type=float, default=0.15,
@@ -3291,6 +3563,10 @@ if __name__ == "__main__":
                         help="Выйти сразу после дистилляции (не входить в self-play цикл)")
     parser.add_argument("--reset-scheduler",     action="store_true",
                         help="Пересоздать LR scheduler при загрузке чекпоинта")
+    parser.add_argument("--reset-optimizer",    action="store_true",
+                        help="Не загружать состояние оптимизатора из чекпоинта")
+    parser.add_argument("--allow-arch-mismatch", action="store_true",
+                        help="Разрешить намеренный warm start с другой архитектурой для A/B")
     parser.add_argument("--reset-buffer",        action="store_true",
                         help="Очистить replay buffer при старте")
     parser.add_argument("--collapse-threshold",  type=float, default=0.01)
@@ -3350,14 +3626,20 @@ if __name__ == "__main__":
                         help="MCTS симуляций при игре против FSF (default: 100)")
     parser.add_argument("--fsf-value-alpha",      type=float, default=0.7,
                         help="Вес FSF eval в value target: alpha*eval + (1-alpha)*result (default: 0.7)")
+    parser.add_argument("--fsf-skill", type=int, default=None,
+                        help="Fairy-Stockfish Skill Level (-20..20) для обычных FSF-генераторов")
+    parser.add_argument("--fsf-elo", type=int, default=None,
+                        help="Включить UCI_LimitStrength и задать UCI_Elo для обычных FSF-генераторов")
 
     # Curriculum training
     parser.add_argument("--curriculum",           action="store_true",
                         help="Curriculum mode: FSF как адаптивный учитель (требует --fsf-path)")
+    parser.add_argument("--fsf-skill-start", type=int, default=None,
+                        help="Начальный Skill Level в curriculum; без флага — Random mover")
     parser.add_argument("--fsf-nodes-start",      type=int, default=0,
-                        help="Начальный уровень curriculum: 0=Random mover, 1+=FSF nodes (default: 0)")
+                        help=argparse.SUPPRESS)
     parser.add_argument("--fsf-nodes-max",        type=int, default=10000,
-                        help="Максимальный уровень FSF nodes в curriculum (default: 10000)")
+                        help=argparse.SUPPRESS)
     parser.add_argument("--curriculum-sp-ratio",  type=float, default=0.0,
                         help="Доля self-play в curriculum (0.0=только FSF, 0.2=20%% self-play)")
     parser.add_argument("--curriculum-promote",   type=float, default=0.55,
@@ -3425,7 +3707,7 @@ if __name__ == "__main__":
             p = os.path.join(args.checkpoint_dir, fname)
             if os.path.exists(p):
                 os.remove(p)
-        # Иначе куски молча вернутся при следующем старте.
+        # Otherwise the chunks silently come back on the next start.
         shutil.rmtree(buffer_io.chunk_dir(args.checkpoint_dir), ignore_errors=True)
         print("🗑️  Буфер сброшен\n")
 
@@ -3439,11 +3721,13 @@ if __name__ == "__main__":
         fast_simulations=args.fast_simulations,
         fast_sim_fraction=args.fast_sim_fraction,
         playout_cap_train_only_full=args.playout_cap_train_only_full,
+        c_puct=args.c_puct,
         games_per_iter=args.games,
         mcts_batch=args.mcts_batch,
         selfplay_groups=args.selfplay_groups,
         temperature=args.temperature,
         temperature_late=args.temperature_late,
+        opponent_temperature=args.opponent_temperature,
         opening_plies=args.opening_plies,
         random_plies=args.random_plies,
         random_plies_fraction=args.random_plies_fraction,
@@ -3471,9 +3755,11 @@ if __name__ == "__main__":
         value_q_weight=args.value_q_weight,
         value_balance=not args.no_value_balance,
         policy_target_mode=args.policy_target,
+        legal_policy_mask=args.legal_policy_mask,
         adjudicate=args.adjudicate,
         adjudicate_q_gate=args.adjudicate_q_gate,
         rep_search_perslot=args.rep_search_perslot,
+        dirichlet_eps=args.dirichlet_eps,
         mlh_loss_weight=args.mlh_loss_weight,
         future_loss_weight=args.future_loss_weight,
         enable_future=args.enable_future,
@@ -3481,6 +3767,7 @@ if __name__ == "__main__":
         use_rmsnorm=args.use_rmsnorm,
         piece_embed_dim=args.piece_embed_dim,
         qk_norm=args.qk_norm,
+        gated_attention=args.gated_attention,
         swiglu=args.swiglu,
         attn_policy=args.attn_policy,
         smolgen_dim=args.smolgen,
@@ -3491,11 +3778,17 @@ if __name__ == "__main__":
         num_registers=args.registers,
         value_residual=args.value_residual,
         hyper_streams=args.hyper_streams,
+        dca_k=args.dca_k,
+        res_block_type=args.res_block_type,
+        global_pool_interval=args.global_pool_interval,
+        res_branch_zero_init=args.res_branch_zero_init,
         optimizer=args.optimizer,
         muon_lr=args.muon_lr,
         pretrain_epochs=args.pretrain_epochs,
         pretrain_only=args.pretrain_only,
         reset_scheduler=args.reset_scheduler,
+        reset_optimizer=args.reset_optimizer,
+        allow_arch_mismatch=args.allow_arch_mismatch,
         collapse_threshold=args.collapse_threshold,
         use_ema=args.use_ema,
         ema_decay=args.ema_decay,
@@ -3507,6 +3800,8 @@ if __name__ == "__main__":
         fsf_mcts_sims=args.fsf_mcts_sims,
         reset_ema=args.reset_ema,
         fsf_value_alpha=args.fsf_value_alpha,
+        fsf_skill=args.fsf_skill,
+        fsf_elo=args.fsf_elo,
         resign_threshold=args.resign_threshold,
         resign_threshold_early=args.resign_threshold_early,
         resign_wdl_threshold=args.resign_wdl_threshold,
@@ -3519,6 +3814,7 @@ if __name__ == "__main__":
         archive_dir=args.archive_dir,
         force_save=args.force_save,
         curriculum_mode=args.curriculum,
+        curriculum_skill_current=args.fsf_skill_start,
         fsf_nodes_current=args.fsf_nodes_start,
         curriculum_nodes_min=0,
         curriculum_nodes_max=args.fsf_nodes_max,
