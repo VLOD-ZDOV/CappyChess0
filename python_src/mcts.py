@@ -99,7 +99,7 @@ class UltraFastMCTS:
     """
 
     def __init__(self, net: torch.nn.Module, device: torch.device,
-                 c_puct: float = 1.25, batch_size: int = 256,
+                 c_puct: float = 1.745, batch_size: int = 256,
                  add_dirichlet: bool = True, parallel_sims: int = None,
                  nn_cache: bool = False, nn_cache_max: int = NN_CACHE_DEFAULT_MAX,
                  compile_mode: str = None, bf16_weights: bool = True,
@@ -107,17 +107,18 @@ class UltraFastMCTS:
                  kld_min_sims_frac: float = 0.25,
                  contempt: float = 0.0, rep_search_perslot: bool = False,
                  rust_c_puct: float = None, trt_inference: bool = False,
-                 rust_fpu: float = None, policy_temp: float = 1.0):
+                 rust_fpu: float = None, policy_temp: float = 1.0,
+                 dirichlet_eps: float = None):
         # compile_mode: None, 'default', 'reduce-overhead', 'max-autotune'.
         # 'reduce-overhead' (CUDA graphs) crashes on Blackwell — do not use.
         #
         # bf16_weights: separate BF16 copy of the weights for inference, the
         # training net stays FP32. ~1.5-2x vs autocast(bf16): no FP32→BF16
         # cast on every weight read.
-        # trt_inference: инференс через TensorRT вместо torch.compile. Замер
-        # 14.09 на 47M/384ch — 1.40x на батче 96, лучший ход совпадает в 100%
-        # позиций, оценка расходится на 0.0008. Движок собирается под свежие
-        # веса здесь же, потому что generate_games создаёт MCTS каждую итерацию.
+        # trt_inference: inference through TensorRT instead of torch.compile. Measured
+        # 14.09 on 47M/384ch — 1.40x on batch 96, the best move agrees in 100% of
+        # positions, the evaluation differs by 0.0008. The engine is built for the fresh
+        # weights right here, because generate_games creates the MCTS every iteration.
         self._trt = bool(trt_inference) and torch.cuda.is_available()
         self._bf16_weights = bf16_weights and torch.cuda.is_available() and not self._trt
         if self._bf16_weights:
@@ -136,20 +137,26 @@ class UltraFastMCTS:
         self.contempt = float(contempt)
         # Per-slot repetition planes during search (match training encoding).
         self._rep_search_perslot = bool(rep_search_perslot)
-        # Base CPuct for the Rust selection. None = engine default (1.745).
-        # `self.c_puct` is separate: only the GUI's Python-side search uses it,
-        # it never reaches Rust.
+        # Base CPuct for Rust selection. None = engine default (1.745); callers
+        # that train must pass `rust_c_puct` explicitly. `self.c_puct` remains the
+        # value used by the GUI's Python-side search.
         self._rust_c_puct = None if rust_c_puct is None else float(rust_c_puct)
-        # FPU reduction (пессимизм к непосещённым ходам). Умолчание движка
-        # 0.33 размазывает посещения: замер 15.09 — после 400 симуляций верхний
-        # ход держит 14% из 28, и поиск уходит от ходов, которые политика
-        # (корреляция +0.71 с глубокой оценкой движка) считает лучшими.
+        # FPU reduction (pessimism towards unvisited moves). The engine default
+        # 0.33 smears visits: measured 15.09 — after 400 simulations the top
+        # move holds 14% of 28, and the search moves away from the moves the policy
+        # (correlation +0.71 with the deep engine evaluation) considers best.
         self._rust_fpu = None if rust_fpu is None else float(rust_fpu)
-        # Температура приоритета перед подачей в дерево. У lc0 её поднимают,
-        # чтобы РАЗМЫТЬ слишком резкую политику; у нас случай обратный —
-        # политика размазана, значит нужна температура МЕНЬШЕ единицы.
+        # Policy temperature before feeding the tree. In lc0 it is raised to
+        # BLUR an over-sharp policy; here the case is the opposite — the policy is
+        # smeared, so the temperature must be BELOW one.
         self._policy_temp = float(policy_temp)
+        self._dirichlet_eps = None if dirichlet_eps is None else float(dirichlet_eps)
+        if self._dirichlet_eps is not None and not 0.0 <= self._dirichlet_eps <= 1.0:
+            raise ValueError("dirichlet_eps must be in [0, 1]")
         self._parallel_sims = parallel_sims if parallel_sims is not None else PARALLEL_SIMS
+        if self._parallel_sims < 1:
+            raise ValueError("parallel_sims must be positive")
+        self._warned_step_counts = set()
         if self._parallel_sims > 64:
             print(f"⚠️  parallel_sims={self._parallel_sims} > 64: PUCT exploration "
                   f"может ломаться из-за насыщения virtual_loss. Рекомендуется 16-64.")
@@ -157,8 +164,8 @@ class UltraFastMCTS:
         # torch.compile on top of the BF16 copy (if any) or the original net;
         # +15-50% raw inference speed on Blackwell with BF16.
         self._compile_mode = None if self._trt else compile_mode
-        # При TensorRT компиляция бессмысленна: граф всё равно будет заменён
-        # готовым движком, а прогрев торча стоит минуту на итерацию.
+        # With TensorRT compilation is pointless: the graph will be replaced by
+        # a ready engine anyway, and warming up the thing costs a minute per iteration.
         if self._compile_mode is not None and hasattr(torch, 'compile'):
             try:
                 # dynamic=False: shapes are bucketed, so compile sees a bounded
@@ -176,10 +183,15 @@ class UltraFastMCTS:
             # NCHW, NOT channels_last: GroupNorm-heavy net, channels_last is
             # ~10-15% slower (see experiments/perf/); NCHW also makes the H2D
             # copy a plain memcpy (measured 1.1-1.3x faster).
-            self.pinned_buf = torch.empty(
-                (MAX_LEAVES, INPUT_PLANES, BOARD_H, BOARD_W),
-                pin_memory=True,
-                dtype=torch.float16 if self._trt else torch.bfloat16)
+            if self._trt or nn_cache:
+                self.pinned_buf = torch.empty(
+                    (MAX_LEAVES, INPUT_PLANES, BOARD_H, BOARD_W),
+                    pin_memory=True,
+                    dtype=torch.float16 if self._trt else torch.bfloat16)
+            else:
+                # The regular search path allocates per-slot buffers in _launch.
+                # Keep this large shared buffer lazy for direct synchronous calls.
+                self.pinned_buf = None
         else:
             self.pinned_buf = torch.empty(
                 (MAX_LEAVES, INPUT_PLANES, BOARD_H, BOARD_W),
@@ -189,10 +201,10 @@ class UltraFastMCTS:
         self.pinned_size = MAX_LEAVES
         if self._trt:
             from trt_engine import TRTNet
-            # Потолок движка — по РЕАЛЬНОМУ верхнему пределу батча (игры в
-            # пачке × параллельных симуляций, с запасом), а не по размеру
-            # закреплённого буфера: тот берётся с большим избытком (8192), и
-            # профиль на такую ширину TensorRT собрать не может.
+            # Engine ceiling — by the REAL upper bound of the batch (games in a
+            # batch x parallel simulations, with a margin), not by the size of the
+            # pinned buffer: that one is taken with a large excess (8192), and a
+            # profile of such a width TensorRT cannot build.
             trt_max = min(MAX_LEAVES, batch_size * self._parallel_sims * 2)
             self.net = TRTNet(self.net, self.device, max_batch=trt_max)
         self.net.eval()
@@ -217,7 +229,7 @@ class UltraFastMCTS:
         self._kld_total_calls = 0       # total search calls
         self._kld_sims_saved = 0        # total sims saved
         self._kld_sims_requested = 0    # total sims requested
-        self._slot_bufs: dict = {}      # slot -> (in, pol_out, qdm_out, event), см. _launch
+        self._slot_bufs: dict = {}      # slot -> (in, pol_out, qdm_out, event), see _launch
 
     def clear_nn_cache(self) -> None:
         """Clears the cache — must be called after network weights are updated."""
@@ -315,6 +327,11 @@ class UltraFastMCTS:
             tensors.reshape(n, INPUT_PLANES, BOARD_H, BOARD_W)
         )
         if buf is None:
+            if self.pinned_buf is None:
+                cap = max(self.pinned_size, target)
+                self.pinned_buf = torch.empty(
+                    (cap, INPUT_PLANES, BOARD_H, BOARD_W), pin_memory=True,
+                    dtype=torch.bfloat16)
             buf = self.pinned_buf
         if target <= buf.shape[0]:
             b = buf[:target]
@@ -364,7 +381,7 @@ class UltraFastMCTS:
         values_f = torch.nan_to_num(values.float(), nan=0.0, posinf=0.0, neginf=0.0)
 
         if self._policy_temp != 1.0:
-            # Температура на логитах до softmax, а не степень вероятностей.
+            # Temperature on the logits before softmax, not a power of the probabilities.
             logits_f = logits_f / self._policy_temp
         policies = torch.softmax(logits_f, dim=1)
 
@@ -377,7 +394,7 @@ class UltraFastMCTS:
             d = None
         m = None
         if mlh_raw is not None:
-            # sigmoid raw → ∈ [0, 1] (доля оставшейся партии).
+            # sigmoid raw → ∈ [0, 1] (share of the game left).
             mlh_f = torch.nan_to_num(mlh_raw.float(), nan=0.0, posinf=0.0, neginf=0.0)
             m = torch.sigmoid(mlh_f).view(-1)
         return policies, q, d, m
@@ -400,17 +417,17 @@ class UltraFastMCTS:
         return policies[:n], q_values[:n], d_values[:n], m_values[:n]
 
     def _can_async(self) -> bool:
-        # Кэшу нужен ответ сразу; про поток исполнения TRT-движка ничего не известно.
+        # The cache needs the answer at once; nothing is known about the TRT engine's stream.
         return self._has_cuda and not self._trt and not self.nn_cache_enabled
 
     @torch.no_grad()
     def _launch(self, tensors, slot: int):
-        """Поставить пачку в очередь карты и вернуться, не дожидаясь ответа.
+        """Queue a batch to the GPU and return without waiting for the answer.
 
-        slot — номер собственного набора закреплённых буферов (вход и выходы).
-        Грабли: буфер слота переиспользуется только после _wait этого же
-        слота. Самоигра так и ходит — группа ждёт свой ответ, разносит его и
-        лишь потом ставит следующую пачку; два слота = две пачки в полёте."""
+        slot — the number of its own set of pinned buffers (input and outputs).
+        Trap: a slot's buffer is reused only after _wait of that same
+        slot. Self-play works that way — the group waits for its answer, applies it and
+        only then queues the next batch; two slots = two batches in flight."""
         n = tensors.shape[0]
         target = _bucket_size(n, self._parallel_sims,
                               pow2=self._compile_mode is not None)
@@ -418,7 +435,7 @@ class UltraFastMCTS:
         if bufs is None or bufs[0].shape[0] < target:
             cap = max(target, self.batch_size * self._parallel_sims)
             cap = _bucket_size(cap, self._parallel_sims, pow2=True)
-            # Свой вход, а не общий pinned_buf: его берёт синхронный _infer.
+            # Its own input, not the shared pinned_buf: the synchronous _infer takes that one.
             bufs = (torch.empty((cap, INPUT_PLANES, BOARD_H, BOARD_W),
                                 pin_memory=True, dtype=torch.bfloat16),
                     torch.empty((cap, POLICY_SIZE), dtype=torch.float32, pin_memory=True),
@@ -431,14 +448,14 @@ class UltraFastMCTS:
         zeros = torch.zeros_like(q)
         qdm = torch.stack([q, d if d is not None else zeros,
                            m if m is not None else zeros], dim=1)
-        pol_out[:target].copy_(pol, non_blocking=True)
-        qdm_out[:target].copy_(qdm, non_blocking=True)
+        pol_out[:n].copy_(pol[:n], non_blocking=True)
+        qdm_out[:n].copy_(qdm[:n], non_blocking=True)
         ev.record()
         return slot, n
 
     def _wait(self, handle):
-        """Дождаться пачки из _launch. Массивы — виды на закреплённые буферы
-        слота: действительны до следующего _launch в этот слот."""
+        """Wait for a batch from _launch. The arrays are views on the slot's pinned
+        buffers: valid until the next _launch into that slot."""
         slot, n = handle
         _, pol_out, qdm_out, ev = self._slot_bufs[slot]
         ev.synchronize()
@@ -447,10 +464,10 @@ class UltraFastMCTS:
                 np.ascontiguousarray(qdm[:, 1]), np.ascontiguousarray(qdm[:, 2]))
 
     def raw_policies(self, engines: List) -> np.ndarray:
-        """Политика сети БЕЗ поиска — один прогон на позицию.
+        """The network policy WITHOUT search — one pass per position.
 
-        Для матча «ход интуиции» против «хода поиска»: внешним арбитром это не
-        решить (классическая оценка FSF слаба в тихих позициях), только очками."""
+        For a match of "an intuition move" against "a search move": this cannot be
+        settled by an external arbiter (the classical FSF evaluation is weak in quiet positions), only by points."""
         arr = np.ascontiguousarray(
             np.stack([np.asarray(e.get_board_tensor(), dtype=np.float32)
                       for e in engines]))
@@ -474,6 +491,8 @@ class UltraFastMCTS:
             rust_mcts.set_rep_search_perslot(True)
         if self._rust_c_puct is not None:
             rust_mcts.set_c_puct(self._rust_c_puct)
+        if self._dirichlet_eps is not None:
+            rust_mcts.set_dirichlet_eps(self._dirichlet_eps)
         if self._rust_fpu is not None:
             rust_mcts.set_fpu_reduction(self._rust_fpu)
         return rust_mcts
@@ -488,22 +507,26 @@ class UltraFastMCTS:
 
     def search_steps(self, rust_mcts, simulations: int, deadline: float = None,
                      slot: int = 0):
-        """Тот же поиск, что run_search, но генератором: отдаёт управление
-        сразу после того, как пачка листьев ушла на карту. Пока карта считает,
-        вызывающий может собрать листья другого дерева (самоигра группами);
-        следующий next() дождётся ответа, разнесёт его и поставит новую пачку.
-        У каждого одновременно живого генератора должен быть свой slot.
+        """The same search as run_search, but as a generator: yields right after
+        the batch of leaves has gone to the GPU. While the GPU computes, the caller
+        can collect leaves of another tree (self-play in groups); the next next() waits for
+        the answer, applies it and queues a new batch. Every concurrently live generator must have its own slot.
 
-        Выводы применяются сразу после своего collect_leaves: отложенное
-        применение не работало, collect_leaves сбрасывает `pending` в Rust, и
-        выводы прошлой пачки попадали на новые листья."""
+        The outputs are applied right after its own collect_leaves: deferred
+        application did not work, collect_leaves resets `pending` in Rust, and the outputs
+        of the previous batch landed on fresh leaves."""
         parallel = self._parallel_sims
         steps = max(1, (simulations + parallel - 1) // parallel)
+        if steps < 12 and steps not in self._warned_step_counts:
+            self._warned_step_counts.add(steps)
+            print(f"⚠️  simulations={simulations}, parallel_sims={parallel} дают только "
+                  f"{steps} последовательных раундов PUCT; рекомендуется >= 12. "
+                  "Такая цель обучения может выродиться в равномерную.")
         kld_enabled = self.kld_threshold > 0.0
         kld_min_steps = int(np.ceil(steps * self.kld_min_sims_frac))
         async_ok = self._can_async()
-        # Сколько симуляций реально сделано: заказ не равен факту, если сработал
-        # срок или ранний выход по сходимости. Нужно для честного протокола партии.
+        # How many simulations were really done: the order is not the fact if the
+        # deadline or an early exit on convergence fired. Needed for an honest game record.
         sims_done = 0
         self.last_sims_done = 0
         if kld_enabled:
@@ -512,15 +535,15 @@ class UltraFastMCTS:
         self._kld_sims_requested += simulations
 
         for step in range(steps):
-            # Жёсткий срок для игры по часам: проверяем между пачками — прерывать
-            # пачку на полпути нельзя, Rust ждёт выводы сети на свои листья.
+            # Hard deadline for timed play: checked between batches — a batch cannot be
+            # interrupted halfway, Rust is waiting for the network's outputs on its leaves.
             if deadline is not None and step > 0 and time.perf_counter() >= deadline:
                 break
             leaf_matrix = rust_mcts.collect_leaves(simulations)
             if leaf_matrix.shape[0] == 0:
-                # Пустая пачка = все выборы пришли в ТЕРМИНАЛЫ, select() их уже
-                # откатил, и следующий заход пойдёт в другую ветку. break здесь
-                # убивал поиск целиком. Цикл ограничен steps.
+                # An empty batch = all selections hit TERMINALS, select() already rolled
+                # them back, and the next pass goes into another branch. break here killed
+                # the whole search. The loop is bounded by steps.
                 continue
             sims_done += int(leaf_matrix.shape[0])
             self.last_sims_done = sims_done

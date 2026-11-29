@@ -123,7 +123,7 @@ def load_model(path: str, device: torch.device) -> Tuple[CapablancaNet, str, str
         num = name.split("iter")[-1].lstrip("0") or "0"
         name = f"iter{num}"
     if which == "ema":
-        name += "-ema"      # иначе живые и EMA одного чекпоинта неразличимы в таблице
+        name += "-ema"      # otherwise the live and EMA weights of one checkpoint are indistinguishable in the table
 
     return net, name, arch_tag, describe_arch(net)
 
@@ -133,8 +133,8 @@ def collect_checkpoints(paths: List[str], last: int = 0) -> List[str]:
     from model import split_weights
     result = []
     for p in paths:
-        # Суффикс `:ema` отделяем до проверки файла: иначе `x.pth:ema` молча
-        # выпадает из турнира. Для каталога он применяется ко всем файлам.
+        # The `:ema` suffix is split off before the file check: otherwise `x.pth:ema` silently
+        # drops out of the tournament. For a directory it applies to every file.
         base, _ = split_weights(p)
         tag = p[len(base):]
         if os.path.isdir(base):
@@ -214,8 +214,8 @@ def play_batch(
     results = [None] * num_games
     move_counts = [0] * num_games
     histories = [[] for _ in range(num_games)]  # for verbose and PGN
-    arch_rows = [[] for _ in range(num_games)]  # позиции для архива
-    adj_streak = [0] * num_games      # знак = кто выигрывает, модуль = длина серии
+    arch_rows = [[] for _ in range(num_games)]  # positions for the archive
+    adj_streak = [0] * num_games      # sign = who wins, magnitude = the length of the run
     adjudicated = [False] * num_games
 
     # One persistent tree per network, every move applied to both: tree reuse as
@@ -234,9 +234,9 @@ def play_batch(
         side = engines[active[0]].side_to_move()
         searcher, tree = (mcts_w, tree_w) if side == 0 else (mcts_b, tree_b)
         cut = policy_only_after_white if side == 0 else policy_only_after_black
-        # Сторона с заданным порогом после него ходит ГОЛОЙ политикой, без
-        # поиска. Так меряется вклад поиска именно в середине партии: до порога
-        # обе стороны играют одинаково, значит дебютный эффект в замер не лезет.
+        # The side with a set threshold plays BARE policy after it, without
+        # search. This measures the contribution of search specifically in the middlegame: before the
+        # threshold both sides play the same, so the opening effect does not leak into the measurement.
         bare = cut is not None and move_counts[active[0]] >= cut
         if bare:
             raw = searcher.raw_policies([engines[gi] for gi in active])
@@ -244,17 +244,17 @@ def play_batch(
         else:
             searcher.run_search(tree, simulations)
             sparse_pols = tree.get_policies_sparse()
-            # Лучший ход с учётом доказанных исходов; -1 = ничего не доказано.
+            # Best move taking proven outcomes into account; -1 = nothing proven.
             proven_moves = tree.get_best_moves()
 
-        # Архив: доска и полное распределение визитов — поиск уже посчитал их
-        # ради выбора хода.
+        # Archive: the board and the full visit distribution — the search already computed them
+        # to choose the move.
         if (arch is not None or adjudicate_q > 0) and not bare:
             vals = np.asarray(tree.get_values(), dtype=np.float32)
             draws_np = np.asarray(tree.get_draws(), dtype=np.float32)
         if adjudicate_q > 0 and not bare:
-            # Оценка корня приводится к взгляду БЕЛЫХ, поэтому серия из N
-            # полуходов означает, что обе сети подряд согласны с приговором.
+            # The root evaluation is brought to WHITE's POV, so a run of N
+            # plies means both networks agree with the verdict in a row.
             for gi in active:
                 q = float(vals[gi]) if gi < len(vals) else 0.0
                 qw = q if side == 0 else -q
@@ -275,16 +275,16 @@ def play_batch(
             else:
                 pol_idx, pol_val = sparse_pols[gi]
                 lookup = {int(i): float(v) for i, v in zip(pol_idx, pol_val)}
-                # Доказанный исход бьёт число визитов (правило lc0). В архив ниже
-                # идёт честное распределение визитов.
+                # A proven outcome beats the visit count (lc0 rule). The archive below gets
+                # the honest visit distribution.
                 _pm = int(proven_moves[gi]) if gi < len(proven_moves) else -1
                 if _pm >= 0:
                     lookup = {_pm: 1.0}
             if arch is not None and not bare:
                 pi, pv = sparse_pols[gi]
-                # Индексы ходов считаются ДО хода: move_int_to_policy_idx
-                # переворачивает доску по стороне, которая ходит СЕЙЧАС, а
-                # _apply_policy_move ход уже применяет.
+                # Move indices are computed BEFORE the move: move_int_to_policy_idx
+                # flips the board by the side that moves NOW, while
+                # _apply_policy_move already applies the move.
                 idx_of = {mv: engines[gi].move_int_to_policy_idx(mv)
                           for mv in engines[gi].get_legal_moves_int()}
                 arch_rows[gi].append([
@@ -476,8 +476,8 @@ def run_match(
                           adjudicate_q=adjudicate_q, adjudicate_plies=adjudicate_plies,
                           arch=arch)
 
-    # Без SPRT — один круг на все партии, как раньше. С SPRT — круги по
-    # mcts_batch партий каждым цветом (полные пачки), после круга проверка.
+    # Without SPRT — one round for all games, as before. With SPRT — rounds of
+    # mcts_batch games per colour (full batches), a check after each round.
     half = games // 2
     remainder = games % 2
     chunk = mcts_batch if sprt else half + remainder
@@ -535,9 +535,9 @@ def run_match(
     total = wins_a + wins_b + draws
     wr_a = (wins_a + 0.5 * draws) / total if total > 0 else 0.0
 
-    # Шум в матче вносит только температура первых ходов; повторяющиеся ход в
-    # ход партии не несут новых сведений, и интервал по номинальному числу
-    # партий получается уже настоящего.
+    # Only the temperature of the first moves creates noise in a match; a game repeating move
+    # for move carries no new information, and the interval by the nominal number of
+    # games comes out narrower than the real one.
     dup_note = ""
     seqs = [tuple(h) for h in (list(hist1) + list(hist2)) if h]
     if seqs:
@@ -545,7 +545,7 @@ def run_match(
         clusters = Counter(seqs)
         distinct = len(clusters)
         biggest = max(clusters.values())
-        # Поправка Киша на кластеризацию: N_eff = N^2 / sum(m_i^2).
+        # Kish correction for clustering: N_eff = N^2 / sum(m_i^2).
         n_eff = len(seqs) ** 2 / sum(m * m for m in clusters.values())
         if distinct < len(seqs):
             dup_note = (f"  Разных партий: {distinct} из {len(seqs)}"
@@ -575,9 +575,9 @@ def run_match(
 
 def sprt_llr(scores: List[float], elo0: float, elo1: float,
              alpha: float = 0.05, beta: float = 0.05) -> Tuple[float, float, float]:
-    """GSPRT в нормальном приближении (как у fishtest до пентаномиальной схемы):
-    LLR = n·(s1−s0)·(2·m − s0 − s1) / (2·var), где s — ожидаемое очко при Elo.
-    Возвращает (LLR, нижняя граница, верхняя граница)."""
+    """GSPRT in the normal approximation (as in fishtest before the pentanomial scheme):
+    LLR = n·(s1−s0)·(2·m − s0 − s1) / (2·var), where s is the expected score at an Elo.
+    Returns (LLR, lower bound, upper bound)."""
     lo, hi = math.log(beta / (1 - alpha)), math.log((1 - beta) / alpha)
     n = len(scores)
     if n < 2:
@@ -813,8 +813,8 @@ def main():
     match_results = []
     t_total = time.time()
 
-    # Писатель архива один на весь турнир: номер «итерации» берём из времени,
-    # чтобы куски разных турниров не перетирали друг друга.
+    # One archive writer for the whole tournament: the "iteration" number is taken from the time
+    # so chunks of different tournaments do not overwrite each other.
     archive_writer = None
     if args.archive_dir:
         archive_writer = archive_mod.ArchiveWriter(
