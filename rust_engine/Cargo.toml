@@ -5,11 +5,20 @@ edition = "2021"
 
 [lib]
 name = "capablanca_engine"
-crate-type = ["cdylib"]
+# staticlib feeds the native Qt6 GUI; cdylib is the Python extension.
+crate-type = ["cdylib", "staticlib"]
+
+[features]
+# pyo3 is only needed by the Python extension; the native GUI links a staticlib
+# and must not pull Python symbols into its address space.
+default = ["python"]
+python = ["dep:pyo3", "dep:numpy"]
+# Plain C ABI for non-Python frontends (see src/capi.rs).
+capi = []
 
 [dependencies]
-pyo3 = { version = "0.28", features = ["extension-module", "generate-import-lib"] }
-numpy = "0.28"
+pyo3 = { version = "0.28", features = ["extension-module", "generate-import-lib"], optional = true }
+numpy = { version = "0.28", optional = true }
 rayon = "1.10"
 ndarray = "0.16"
 

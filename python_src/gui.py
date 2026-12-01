@@ -160,7 +160,7 @@ def position_key(engine):
 def replay_legal(moves):
     """Replay moves with validation: returns (engine, accepted moves).
     Stops at the first illegal move instead of crashing the UI."""
-    eng = CapablancaEngine()
+    eng = new_engine()
     ok = []
     for m in moves:
         if eng.is_game_over() or m not in eng.get_legal_moves_int():
@@ -298,7 +298,7 @@ class ArchiveLoaderThread(QThread):
                     self.progress.emit(
                         f"Архив: книга дебютов {100 * j // total}% ({j:,} из {total:,})…")
                 s = int(game_start[gid])
-                eng = CapablancaEngine()
+                eng = new_engine()
                 ph = getattr(eng, "position_hash", None)
                 for r, mv in enumerate(moves[s:s + int(lens[j])].tolist(), start=s):
                     if mv < 0:
@@ -495,7 +495,7 @@ class SearchThread(QThread):
                 self.prev = None
             if not self.running:
                 return
-            engine = CapablancaEngine()
+            engine = new_engine()
             for m in self.move_history:
                 engine.make_move_int(m)
             stm = engine.side_to_move()
@@ -1537,7 +1537,7 @@ class BoardWidget(QWidget):
         self.setMinimumSize(420, 336)
         self.setFocusPolicy(Qt.ClickFocus)
         self.pieces = PieceSet()
-        self.engine = CapablancaEngine()
+        self.engine = new_engine()
         self.legal_moves = self.engine.get_legal_moves_int()
         self.selected = None
         self.flipped = False
@@ -1555,7 +1555,7 @@ class BoardWidget(QWidget):
 
     def set_position(self, history, last_move, engine=None):
         if engine is None:
-            engine = CapablancaEngine()
+            engine = new_engine()
             for m in history:
                 engine.make_move_int(m)
         self.engine = engine
@@ -1877,6 +1877,20 @@ class BoardWidget(QWidget):
 MODES = ["analyze", "play_white", "play_black", "selfplay"]
 MODE_LABELS = ["Анализ", "Играть белыми", "Играть чёрными", "Самоигра"]
 
+# Starting positions. Capablanca chess (the default) has the archbishop on c1
+# and the chancellor on h1; Gothic / Trice's chess swaps those with the bishops
+# and the queen. Everything else — rules, pieces, the network — is the same.
+VARIANTS = [
+    ("Капабланка", ""),
+    ("Готические", "rnbqckabnr/pppppppppp/10/10/10/10/PPPPPPPPPP/RNBQCKABNR w KQkq - 0 1"),
+]
+_START_FEN = ""
+
+
+def new_engine():
+    """Engine at the start position of the selected variant."""
+    return CapablancaEngine.from_fen(_START_FEN) if _START_FEN else CapablancaEngine()
+
 
 class NibblerGUI(QMainWindow):
     def __init__(self, net=None, game=None, archive_dir=None, find_archive=True,
@@ -1989,6 +2003,14 @@ class NibblerGUI(QMainWindow):
         row2.setSpacing(6)
         col.addLayout(row1)
         col.addLayout(row2)
+
+        self.variant_combo = QComboBox()
+        self.variant_combo.addItems([v[0] for v in VARIANTS])
+        self.variant_combo.setToolTip("Вариант: стартовая расстановка и архив партий")
+        self.variant_combo.setFocusPolicy(Qt.NoFocus)
+        self.variant_combo.currentIndexChanged.connect(self._variant_changed)
+        row1.addWidget(self.variant_combo)
+        row1.addWidget(self._vline())
 
         row1.addWidget(self._button("Сеть…", self.load_weights,
                                     "Загрузить сеть: .onnx или чекпоинт .pth (Ctrl+L)"))
@@ -2287,7 +2309,7 @@ class NibblerGUI(QMainWindow):
             QMessageBox.warning(self, "Пусто", "В файле не нашлось ходов вида e2e4.")
             return
 
-        eng = CapablancaEngine()
+        eng = new_engine()
         moves = []
         for i, uci in enumerate(tokens):
             uci = uci.lower()
@@ -2450,7 +2472,7 @@ class NibblerGUI(QMainWindow):
 
     def _prune_ttable(self, move_history):
         try:
-            engine = CapablancaEngine()
+            engine = new_engine()
             for m in move_history:
                 engine.make_move_int(m)
             root_hash = position_key(engine)
@@ -2474,6 +2496,20 @@ class NibblerGUI(QMainWindow):
                 stack.append(e.child)
         self.ttable.clear()
         self.ttable.update(keep)
+
+    def _variant_changed(self, idx):
+        """Switch the starting position and the matching archive."""
+        global _START_FEN
+        if not (0 <= idx < len(VARIANTS)):
+            return
+        _START_FEN = VARIANTS[idx][1]
+        self.new_game()
+        base = os.path.dirname(os.path.abspath(__file__))
+        target = os.path.join(base, "archive_gothic" if idx == 1 else "archive")
+        if os.path.isdir(target):
+            self.load_archive_dir(target)
+        else:
+            self.statusBar().showMessage(f"Нет каталога архива: {target}")
 
     def new_game(self):
         self.stop_search()

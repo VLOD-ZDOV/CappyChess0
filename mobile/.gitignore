@@ -1,0 +1,10 @@
+.gradle/
+.kotlin/
+.cxx/
+build/
+local.properties
+*.apk
+*.aab
+*.onnx
+*.cbook
+app/src/main/jniLibs/

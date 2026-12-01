@@ -1,0 +1,202 @@
+package com.capablanca.chess
+
+import android.os.Bundle
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.setContent
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.width
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Analytics
+import androidx.compose.material.icons.filled.Archive
+import androidx.compose.material.icons.filled.AutoAwesome
+import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material.icons.filled.GridOn
+import androidx.compose.material.icons.filled.Menu
+import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.filled.SportsEsports
+import androidx.compose.material3.DrawerValue
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.ModalDrawerSheet
+import androidx.compose.material3.ModalNavigationDrawer
+import androidx.compose.material3.NavigationDrawerItem
+import androidx.compose.material3.NavigationDrawerItemDefaults
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Text
+import androidx.compose.material3.TopAppBar
+import androidx.compose.material3.TopAppBarDefaults
+import androidx.compose.material3.rememberDrawerState
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.capablanca.chess.ui.AnalysisScreen
+import com.capablanca.chess.ui.ArchiveScreen
+import com.capablanca.chess.ui.BoardEditorScreen
+import com.capablanca.chess.ui.CapablancaTheme
+import com.capablanca.chess.ui.CbColors
+import com.capablanca.chess.ui.GameReviewScreen
+import com.capablanca.chess.ui.OpeningsScreen
+import com.capablanca.chess.ui.PlayScreen
+import com.capablanca.chess.ui.SettingsScreen
+import kotlinx.coroutines.launch
+
+class MainActivity : ComponentActivity() {
+    private lateinit var controller: AppController
+
+    @OptIn(ExperimentalMaterial3Api::class)
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        controller = AppController(applicationContext)
+
+        setContent {
+            CapablancaTheme {
+                val drawerState = rememberDrawerState(DrawerValue.Closed)
+                val uiScope = rememberCoroutineScope()
+
+                fun iconFor(sec: AppSection) = when (sec) {
+                    AppSection.ANALYSIS -> Icons.Default.GridOn
+                    AppSection.PLAY -> Icons.Default.SportsEsports
+                    AppSection.GAME_REVIEW -> Icons.Default.Analytics
+                    AppSection.BOARD_EDITOR -> Icons.Default.Edit
+                    AppSection.ARCHIVE -> Icons.Default.Archive
+                    AppSection.OPENINGS -> Icons.Default.AutoAwesome
+                    AppSection.SETTINGS -> Icons.Default.Settings
+                }
+
+                ModalNavigationDrawer(
+                    drawerState = drawerState,
+                    drawerContent = {
+                        ModalDrawerSheet(
+                            drawerContainerColor = CbColors.Panel,
+                            drawerContentColor = CbColors.TextPrimary,
+                            modifier = Modifier.width(270.dp)
+                        ) {
+                            Spacer(Modifier.height(14.dp))
+                            Text(
+                                text = "Capablanca Chess",
+                                color = CbColors.TextPrimary,
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 18.sp,
+                                modifier = Modifier.padding(horizontal = 20.dp, vertical = 6.dp)
+                            )
+                            Text(
+                                text = controller.activeBackendText,
+                                color = CbColors.TextMuted,
+                                fontSize = 11.sp,
+                                modifier = Modifier.padding(horizontal = 20.dp, vertical = 2.dp)
+                            )
+                            Spacer(Modifier.height(8.dp))
+
+                            val mainSections = listOf(
+                                AppSection.ANALYSIS,
+                                AppSection.PLAY,
+                                AppSection.GAME_REVIEW,
+                                AppSection.BOARD_EDITOR,
+                                AppSection.ARCHIVE,
+                                AppSection.OPENINGS
+                            )
+                            for (sec in mainSections) {
+                                NavigationDrawerItem(
+                                    selected = controller.currentSection == sec,
+                                    onClick = {
+                                        controller.navigateTo(sec)
+                                        uiScope.launch { drawerState.close() }
+                                    },
+                                    icon = { Icon(iconFor(sec), contentDescription = null) },
+                                    label = { Text(sec.title) },
+                                    colors = NavigationDrawerItemDefaults.colors(
+                                        selectedContainerColor = CbColors.Accent,
+                                        selectedTextColor = Color.White,
+                                        selectedIconColor = Color.White,
+                                        unselectedTextColor = CbColors.TextPrimary,
+                                        unselectedIconColor = CbColors.TextMuted
+                                    ),
+                                    modifier = Modifier.padding(NavigationDrawerItemDefaults.ItemPadding)
+                                )
+                            }
+
+                            HorizontalDivider(
+                                color = CbColors.Border,
+                                modifier = Modifier.padding(vertical = 8.dp, horizontal = 16.dp)
+                            )
+
+                            NavigationDrawerItem(
+                                selected = controller.currentSection == AppSection.SETTINGS,
+                                onClick = {
+                                    controller.navigateTo(AppSection.SETTINGS)
+                                    uiScope.launch { drawerState.close() }
+                                },
+                                icon = { Icon(iconFor(AppSection.SETTINGS), contentDescription = null) },
+                                label = { Text(AppSection.SETTINGS.title) },
+                                colors = NavigationDrawerItemDefaults.colors(
+                                    selectedContainerColor = CbColors.Accent,
+                                    selectedTextColor = Color.White,
+                                    selectedIconColor = Color.White,
+                                    unselectedTextColor = CbColors.TextPrimary,
+                                    unselectedIconColor = CbColors.TextMuted
+                                ),
+                                modifier = Modifier.padding(NavigationDrawerItemDefaults.ItemPadding)
+                            )
+                        }
+                    }
+                ) {
+                    Scaffold(
+                        containerColor = CbColors.Bg,
+                        topBar = {
+                            TopAppBar(
+                                colors = TopAppBarDefaults.topAppBarColors(
+                                    containerColor = CbColors.Panel,
+                                    titleContentColor = CbColors.TextPrimary
+                                ),
+                                navigationIcon = {
+                                    IconButton(onClick = { uiScope.launch { drawerState.open() } }) {
+                                        Icon(Icons.Default.Menu, contentDescription = "Меню", tint = CbColors.TextPrimary)
+                                    }
+                                },
+                                title = {
+                                    Text(
+                                        controller.currentSection.title,
+                                        fontSize = 17.sp,
+                                        fontWeight = FontWeight.SemiBold
+                                    )
+                                }
+                            )
+                        }
+                    ) { padding ->
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .padding(padding)
+                        ) {
+                            when (controller.currentSection) {
+                                AppSection.ANALYSIS -> AnalysisScreen(controller)
+                                AppSection.PLAY -> PlayScreen(controller)
+                                AppSection.GAME_REVIEW -> GameReviewScreen(controller)
+                                AppSection.BOARD_EDITOR -> BoardEditorScreen(controller)
+                                AppSection.ARCHIVE -> ArchiveScreen(controller)
+                                AppSection.OPENINGS -> OpeningsScreen(controller)
+                                AppSection.SETTINGS -> SettingsScreen(controller)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    override fun onDestroy() {
+        super.onDestroy()
+        if (::controller.isInitialized) {
+            controller.release()
+        }
+    }
+}

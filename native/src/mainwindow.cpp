@@ -1,0 +1,1484 @@
+#include "mainwindow.h"
+
+#include <QAbstractItemView>
+#include <QApplication>
+#include <QCheckBox>
+#include <QCloseEvent>
+#include <QComboBox>
+#include <QCoreApplication>
+#include <QDir>
+#include <QFileDialog>
+#include <QFileInfo>
+#include <QFontDatabase>
+#include <QFormLayout>
+#include <QFrame>
+#include <QGroupBox>
+#include <QHBoxLayout>
+#include <QHeaderView>
+#include <QKeySequence>
+#include <QLabel>
+#include <QLineEdit>
+#include <QLocale>
+#include <QMessageBox>
+#include <QProcess>
+#include <QPushButton>
+#include <QRegularExpression>
+#include <QSettings>
+#include <QShortcut>
+#include <QSignalBlocker>
+#include <QSpinBox>
+#include <QSplitter>
+#include <QStandardPaths>
+#include <QStatusBar>
+#include <QTableWidget>
+#include <QTimer>
+#include <QVBoxLayout>
+
+#include <algorithm>
+#include <cmath>
+
+#include "analysispanel.h"
+#include "archivepanel.h"
+#include "boardwidget.h"
+#include "evalgraph.h"
+#include "netsync.h"
+#include "theme.h"
+#include "trainertab.h"
+
+namespace {
+
+const QStringList kModes = {"Анализ", "Играть белыми", "Играть чёрными", "Самоигра"};
+const QStringList kDevices = {"авто", "видеокарта", "процессор"};
+const QStringList kDeviceIds = {"auto", "cuda", "cpu"};
+
+const char* kGothicFen =
+    "rnbqckabnr/pppppppppp/10/10/10/10/PPPPPPPPPP/RNBQCKABNR w KQkq - 0 1";
+
+QPushButton* make_button(const QString& text, const QString& tip = {}) {
+    auto* b = new QPushButton(text);
+    b->setFocusPolicy(Qt::NoFocus);
+    if (!tip.isEmpty()) b->setToolTip(tip);
+    return b;
+}
+
+QFrame* make_vline() {
+    auto* ln = new QFrame();
+    ln->setFrameShape(QFrame::VLine);
+    ln->setObjectName("vline");
+    ln->setFixedWidth(9);
+    return ln;
+}
+
+QString eval_text(double eval_white) {
+    const int v = static_cast<int>(std::lround((eval_white - 0.5) * 200.0));
+    if (v == 0) return "0";
+    return QString("%1%2").arg(v > 0 ? "+" : "").arg(v);
+}
+
+QString format_term(int term) {
+    switch (term) {
+        case 0: return "мат";
+        case 1: return "сдача";
+        case 2: return "ничья по правилам";
+        case 3: return "лимит ходов";
+        case 4: return "судья";
+        case 5: return "пат";
+        case 6: return "50 ходов";
+        case 7: return "троекратное повторение";
+        case 8: return "недостаток материала";
+        default: return "?";
+    }
+}
+
+}  // namespace
+
+MainWindow::MainWindow() {
+    setWindowTitle("Capablanca AI — анализатор");
+    resize(1360, 900);
+    setMinimumSize(940, 640);
+
+    sync_ = new NetSync(this);
+    connect(sync_, &NetSync::status, this, [this](const QString& t) { status_->setText(t); });
+    connect(sync_, &NetSync::ready, this, [this](const QString& path) { set_net(path); });
+    connect(sync_, &NetSync::app_ready, this, [this](const QString& archive_path) {
+#ifdef Q_OS_WIN
+        QMessageBox::information(this, "Обновление",
+                                 "Архив скачан:\n" + archive_path +
+                                     "\nРаспакуйте его в папку с программой.");
+#else
+        const QString app_dir = QCoreApplication::applicationDirPath();
+        const QString exe_path = QCoreApplication::applicationFilePath();
+        if (QProcess::startDetached(
+                "/bin/sh",
+                {"-c", "sleep 0.5 && tar --zstd -xf \"$1\" -C \"$2\" && rm -f \"$1\" && exec \"$3\"",
+                 "cb-update", archive_path, app_dir, exe_path})) {
+            QCoreApplication::quit();
+        } else {
+            QMessageBox::warning(this, "Обновление",
+                                 "Не удалось запустить распаковку: " + archive_path);
+        }
+#endif
+    });
+    connect(sync_, &NetSync::failed, this, [this](const QString& t) {
+        status_->setText("Обновление: " + t);
+        QMessageBox::warning(this, "Обновление", t);
+    });
+
+    tabs_ = new QTabWidget();
+    tabs_->addTab(build_analysis_tab(), "Анализ");
+    trainer_ = new TrainerTab();
+    tabs_->addTab(trainer_, "Тренировка");
+    tabs_->addTab(build_settings_tab(), "Настройки");
+    setCentralWidget(tabs_);
+
+    status_ = new QLabel("Загрузите сеть (.onnx или .pth), чтобы включить анализ.");
+    statusBar()->addWidget(status_, 1);
+    net_label_ = new QLabel("сеть не загружена");
+    net_label_->setStyleSheet(QString("color: %1; padding: 0 6px;").arg(theme::FG_DIM));
+    statusBar()->addPermanentWidget(net_label_);
+
+    build_shortcuts();
+    load_settings();
+    if (variant_ && variant_->currentIndex() != (start_fen_.empty() ? 0 : 1)) {
+        QSignalBlocker block(variant_);
+        variant_->setCurrentIndex(start_fen_.empty() ? 0 : 1);
+    }
+    new_game();
+
+    // Load network and archive after the first paint unless overridden by CLI.
+    QTimer::singleShot(50, this, [this] {
+        if (cli_net_set_) return;
+        const QString bundled = NetSync::bundled_net();
+        if (!bundled.isEmpty()) {
+            set_net(bundled);
+            return;
+        }
+        if (!net_path_value_.isEmpty() && QFileInfo::exists(net_path_value_)) {
+            set_net(net_path_value_);
+            return;
+        }
+        status_->setText("Сеть не загружена — кнопка «Сеть…» или вкладка «Настройки»");
+    });
+
+    QTimer::singleShot(350, this, [this] {
+        if (cli_archive_set_) return;
+        if (!archive_dir_.isEmpty() && QFileInfo(archive_dir_).isDir()) {
+            start_archive_load(archive_dir_);
+            return;
+        }
+        const QString app = QCoreApplication::applicationDirPath();
+        const QString want = start_fen_.empty() ? "archive" : "archive_gothic";
+        for (const QString& rel :
+             {want, "../" + want, "../python_src/" + want, "../../python_src/" + want}) {
+            const QString cand = QDir::cleanPath(app + "/" + rel);
+            if (QFileInfo(cand).isDir()) {
+                start_archive_load(cand);
+                return;
+            }
+        }
+    });
+
+    board_->setFocus();
+}
+
+MainWindow::~MainWindow() {
+    stop_search();
+    join_retired();
+}
+
+void MainWindow::select_tab(int index) {
+    if (tabs_ && index >= 0 && index < tabs_->count()) tabs_->setCurrentIndex(index);
+}
+
+void MainWindow::select_right_tab(int index) {
+    if (right_tabs_ && index >= 0 && index < right_tabs_->count())
+        right_tabs_->setCurrentIndex(index);
+}
+
+void MainWindow::set_variant(int index) {
+    if (variant_) variant_->setCurrentIndex(index);
+}
+
+void MainWindow::set_device_by_name(const QString& dev) {
+    const int idx = kDeviceIds.indexOf(dev.toLower());
+    if (idx >= 0 && device_) device_->setCurrentIndex(idx);
+}
+
+void MainWindow::open_net_cli(const QString& path) {
+    cli_net_set_ = true;
+    set_net(path);
+}
+
+void MainWindow::open_archive_cli(const QString& dir) {
+    cli_archive_set_ = true;
+    start_archive_load(dir);
+}
+
+void MainWindow::set_mode(int index) { mode_->setCurrentIndex(index); }
+
+void MainWindow::test_move(const QString& uci) {
+    if (uci.size() < 4) return;
+    auto sq = [](QChar file, QChar rank) {
+        return (rank.digitValue() - 1) * 10 + (file.unicode() - 'a');
+    };
+    const uint32_t promo = uci.size() > 4 ? promo_from_char(uci[4].toLatin1()) : 0;
+    const uint32_t m = make_move(sq(uci[0], uci[1]), sq(uci[2], uci[3]), promo);
+    on_human_move(m);
+}
+
+void MainWindow::start_analysis() {
+    analyze_btn_->setChecked(true);
+    if (!net_.loaded()) {
+        pending_analysis_ = true;
+        return;
+    }
+    on_analysis_toggled(true);
+}
+
+void MainWindow::start_training() {
+    select_tab(1);
+    trainer_->start_now();
+}
+
+void MainWindow::closeEvent(QCloseEvent* ev) {
+    stop_search();
+    join_retired();
+    if (archive_thread_) {
+        archive_thread_->disconnect();
+        delete archive_thread_;
+        archive_thread_ = nullptr;
+    }
+    trainer_->save_settings();
+    save_settings();
+    QMainWindow::closeEvent(ev);
+}
+
+// ─────────────────────────────── Layout ───────────────────────────────────
+
+QWidget* MainWindow::build_analysis_tab() {
+    auto* page = new QWidget();
+    auto* lay = new QVBoxLayout(page);
+    lay->setContentsMargins(8, 8, 8, 4);
+    lay->setSpacing(8);
+
+    auto* bar = new QFrame();
+    bar->setObjectName("toolbar");
+    auto* bar_lay = new QVBoxLayout(bar);
+    bar_lay->setContentsMargins(8, 6, 8, 6);
+    bar_lay->setSpacing(6);
+
+    auto* row = new QHBoxLayout();
+    row->setContentsMargins(0, 0, 0, 0);
+    row->setSpacing(6);
+
+    variant_ = new QComboBox();
+    variant_->addItems({"Капабланка", "Готические"});
+    variant_->setToolTip("Вариант: стартовая расстановка и архив партий");
+    variant_->setFocusPolicy(Qt::NoFocus);
+    row->addWidget(variant_);
+    row->addWidget(make_vline());
+
+    auto* btn_net = make_button("Сеть…", "Загрузить сеть: .onnx или чекпоинт .pth (Ctrl+L)");
+    row->addWidget(btn_net);
+    auto* btn_open = make_button("Открыть партию…", "PGN или текст с ходами вида e2e4 (Ctrl+O)");
+    row->addWidget(btn_open);
+    auto* btn_arch = make_button("Архив…", "Партии из архива самоигры (Ctrl+B)");
+    row->addWidget(btn_arch);
+    row->addWidget(make_vline());
+
+    mode_ = new QComboBox();
+    mode_->addItems(kModes);
+    mode_->setFocusPolicy(Qt::NoFocus);
+    mode_->setToolTip("Анализ — свободный разбор; в режимах игры сеть отвечает сама");
+    row->addWidget(mode_);
+
+    analyze_btn_ = make_button("▶ Анализ", "Запустить или остановить анализ (Пробел)");
+    analyze_btn_->setObjectName("primary");
+    analyze_btn_->setCheckable(true);
+    analyze_btn_->setMinimumWidth(110);
+    row->addWidget(analyze_btn_);
+
+    btn_new_ = make_button("Новая", "Новая партия (Ctrl+N)");
+    row->addWidget(btn_new_);
+    btn_flip_ = make_button("⇅ Перевернуть", "Перевернуть доску (F)");
+    row->addWidget(btn_flip_);
+    btn_resign_ = make_button("Сдаться", "Признать поражение в текущей партии");
+    row->addWidget(btn_resign_);
+    row->addStretch();
+
+    title_label_ = new QLabel("");
+    title_label_->setStyleSheet(QString("color: %1;").arg(theme::FG_DIM));
+    row->addWidget(title_label_);
+    bar_lay->addLayout(row);
+
+    auto* row2 = new QHBoxLayout();
+    row2->setContentsMargins(0, 0, 0, 0);
+    row2->setSpacing(6);
+
+    auto spin = [&](const QString& label, const QString& tip, int lo, int hi, int step, int val,
+                    const QString& suffix = {}, const QString& special = {}) {
+        auto* l = new QLabel(label);
+        l->setToolTip(tip);
+        auto* s = new QSpinBox();
+        s->setRange(lo, hi);
+        s->setSingleStep(step);
+        s->setValue(val);
+        s->setToolTip(tip);
+        s->setKeyboardTracking(false);
+        s->setGroupSeparatorShown(hi > 100'000);
+        if (!suffix.isEmpty()) s->setSuffix(suffix);
+        if (!special.isEmpty()) s->setSpecialValueText(special);
+        connect(s, &QSpinBox::editingFinished, this, [this] { board_->setFocus(); });
+        row2->addWidget(l);
+        row2->addWidget(s);
+        return s;
+    };
+
+    spin_analysis_ = spin("Лимит анализа", "Узлов на позицию в режиме анализа; ∞ — пока не остановите",
+                          0, 50'000'000, 2000, 0, {}, "∞");
+    spin_play_ = spin("Узлов на ход", "Сколько узлов сеть думает над своим ходом в режимах игры",
+                      50, 10'000'000, 200, 1200);
+    spin_shallow_ = spin("Тихий счёт", "Лёгкий поиск для оценки твоего хода при скрытых подсказках",
+                         20, 20000, 20, 240);
+    row2->addWidget(make_vline());
+    spin_cpuct_ = spin("c_puct", "Коэффициент исследования поиска, в тысячных",
+                       500, 5000, 100, 1745, "‰");
+    spin_contempt_ = spin("Contempt", "Штраф за ничьи в поиске: плюс — ничья хуже для ходящего",
+                          -100, 100, 5, 0, "%");
+    row2->addWidget(make_vline());
+    row2->addWidget(new QLabel("Считать на"));
+    device_ = new QComboBox();
+    device_->addItems(kDevices);
+    device_->setToolTip("Где считать сеть. Авто — видеокарта, если есть CUDA");
+    device_->setFocusPolicy(Qt::NoFocus);
+    row2->addWidget(device_);
+    row2->addWidget(make_vline());
+
+    chk_hints_ = new QCheckBox("Подсказки на моём ходу");
+    chk_hints_->setFocusPolicy(Qt::NoFocus);
+    chk_hints_->setToolTip("В режиме игры показывать живой анализ, когда ходите вы");
+    chk_hints_->setChecked(true);
+    row2->addWidget(chk_hints_);
+    row2->addStretch();
+    bar_lay->addLayout(row2);
+    lay->addWidget(bar);
+
+    eval_bar_ = new EvalBar();
+    board_ = new BoardWidget();
+
+    auto* board_row = new QHBoxLayout();
+    board_row->setContentsMargins(0, 0, 0, 0);
+    board_row->setSpacing(6);
+    board_row->addWidget(eval_bar_);
+    board_row->addWidget(board_, 1);
+
+    hint_label_ = new QLabel();
+    hint_label_->setWordWrap(true);
+    hint_label_->setStyleSheet(QString("color: %1; padding: 2px 4px;").arg(theme::FG_DIM));
+    hint_label_->setVisible(false);
+
+    graph_ = new EvalGraph();
+
+    auto* left = new QWidget();
+    auto* left_lay = new QVBoxLayout(left);
+    left_lay->setContentsMargins(0, 0, 0, 0);
+    left_lay->setSpacing(6);
+    left_lay->addLayout(board_row, 1);
+    left_lay->addWidget(hint_label_);
+    left_lay->addWidget(graph_);
+
+    panel_ = new AnalysisPanel();
+    book_ = new BookPanel();
+    archive_ = new ArchivePanel();
+
+    right_tabs_ = new QTabWidget();
+    right_tabs_->setFocusPolicy(Qt::NoFocus);
+    right_tabs_->addTab(panel_, "Анализ");
+    right_tabs_->addTab(book_, "Книга");
+    right_tabs_->addTab(archive_, "Архив");
+
+    moves_table_ = new QTableWidget(0, 5);
+    moves_table_->setHorizontalHeaderLabels({"", "Ход", "Белые", "Лучший", "Узлы"});
+    moves_table_->horizontalHeaderItem(2)->setToolTip("Ожидаемый счёт белых после хода");
+    moves_table_->horizontalHeaderItem(3)->setToolTip(
+        "Лучший ход по анализу позиции перед ходом; оранжевым — сыграно другое");
+    moves_table_->verticalHeader()->setVisible(false);
+    moves_table_->verticalHeader()->setDefaultSectionSize(22);
+    moves_table_->setEditTriggers(QAbstractItemView::NoEditTriggers);
+    moves_table_->setSelectionBehavior(QAbstractItemView::SelectRows);
+    moves_table_->setSelectionMode(QAbstractItemView::SingleSelection);
+    moves_table_->setFocusPolicy(Qt::NoFocus);
+    moves_table_->setShowGrid(false);
+    auto* hh = moves_table_->horizontalHeader();
+    hh->setSectionResizeMode(0, QHeaderView::ResizeToContents);
+    hh->setSectionResizeMode(1, QHeaderView::Stretch);
+    hh->setSectionResizeMode(2, QHeaderView::ResizeToContents);
+    hh->setSectionResizeMode(3, QHeaderView::Stretch);
+    hh->setSectionResizeMode(4, QHeaderView::ResizeToContents);
+
+    auto* nav = new QHBoxLayout();
+    nav->setSpacing(4);
+    auto* b_first = make_button("⏮", "В начало (Home)");
+    auto* b_prev = make_button("◀", "Назад (←, колесо вверх)");
+    auto* b_next = make_button("▶", "Вперёд (→, колесо вниз)");
+    auto* b_last = make_button("⏭", "В конец (End)");
+    nav->addWidget(b_first);
+    nav->addWidget(b_prev);
+    nav->addWidget(b_next);
+    nav->addWidget(b_last);
+
+    auto* moves_box = new QWidget();
+    auto* moves_lay = new QVBoxLayout(moves_box);
+    moves_lay->setContentsMargins(0, 0, 0, 0);
+    moves_lay->setSpacing(4);
+    auto* moves_head = new QLabel("Ходы партии");
+    moves_head->setObjectName("sectionTitle");
+    moves_lay->addWidget(moves_head);
+    moves_lay->addWidget(moves_table_, 1);
+    moves_lay->addLayout(nav);
+
+    auto* right = new QSplitter(Qt::Vertical);
+    right->setChildrenCollapsible(false);
+    right->addWidget(right_tabs_);
+    right->addWidget(moves_box);
+    right->setStretchFactor(0, 3);
+    right->setStretchFactor(1, 2);
+    right->setSizes({480, 320});
+    right->setMinimumWidth(330);
+    right->setMaximumWidth(500);
+
+    auto* split = new QSplitter(Qt::Horizontal);
+    split->setChildrenCollapsible(false);
+    split->addWidget(left);
+    split->addWidget(right);
+    split->setStretchFactor(0, 1);
+    split->setStretchFactor(1, 0);
+    split->setSizes({960, 380});
+    lay->addWidget(split, 1);
+
+    connect(board_, &BoardWidget::move_chosen, this, &MainWindow::on_human_move);
+    connect(board_, &BoardWidget::wheel_step, this,
+            [this](int delta) { seek_ply(cursor_ + delta); });
+    connect(graph_, &EvalGraph::seek, this, &MainWindow::seek_ply);
+    connect(moves_table_, &QTableWidget::cellClicked, this,
+            [this](int r, int) { seek_ply(r + 1); });
+    connect(b_first, &QPushButton::clicked, this, [this] { seek_ply(0); });
+    connect(b_prev, &QPushButton::clicked, this, [this] { seek_ply(cursor_ - 1); });
+    connect(b_next, &QPushButton::clicked, this, [this] { seek_ply(cursor_ + 1); });
+    connect(b_last, &QPushButton::clicked, this,
+            [this] { seek_ply(static_cast<int>(history_.size())); });
+
+    connect(panel_, &AnalysisPanel::move_activated, this, &MainWindow::on_human_move);
+    connect(panel_, &AnalysisPanel::hover_pv, board_, &BoardWidget::set_preview);
+    connect(book_, &BookPanel::move_activated, this, &MainWindow::on_human_move);
+    connect(archive_, &ArchivePanel::game_chosen, this, &MainWindow::open_archive_game);
+
+    connect(btn_net, &QPushButton::clicked, this, &MainWindow::choose_net_file);
+    connect(btn_open, &QPushButton::clicked, this, [this] { open_pgn(); });
+    connect(btn_arch, &QPushButton::clicked, this, &MainWindow::open_archive_dialog);
+    connect(btn_new_, &QPushButton::clicked, this, &MainWindow::new_game);
+    connect(btn_flip_, &QPushButton::clicked, this, &MainWindow::flip_board);
+    connect(btn_resign_, &QPushButton::clicked, this, &MainWindow::resign_game);
+    connect(analyze_btn_, &QPushButton::clicked, this,
+            [this](bool on) { on_analysis_toggled(on); });
+    connect(variant_, &QComboBox::currentIndexChanged, this, &MainWindow::on_variant_changed);
+    connect(mode_, &QComboBox::currentIndexChanged, this, [this](int idx) {
+        mode_index_ = idx;
+        stop_search();
+        if (idx != 0) analyze_btn_->setChecked(false);
+        analyze_btn_->setText(analyze_btn_->isChecked() ? "⏸ Стоп" : "▶ Анализ");
+        has_hint_ = false;
+        game_resigned_ = false;
+        board_->set_arrows({});
+        board_->clear_selection();
+        hint_label_->setVisible(idx != 0);
+        refresh_position();
+    });
+    connect(device_, &QComboBox::currentIndexChanged, this, [this](int idx) {
+        if (device_big_ && device_big_->currentIndex() != idx) {
+            QSignalBlocker b(device_big_);
+            device_big_->setCurrentIndex(idx);
+        }
+        if (!net_path_value_.isEmpty() && QFileInfo::exists(net_path_value_))
+            set_net(net_path_value_);
+    });
+    connect(chk_hints_, &QCheckBox::toggled, this, [this](bool) {
+        if (in_game()) refresh_position();
+    });
+    connect(spin_cpuct_, &QSpinBox::valueChanged, this, [this](int) {
+        if (search_) refresh_position();
+    });
+    connect(spin_contempt_, &QSpinBox::valueChanged, this, [this](int) {
+        if (search_) refresh_position();
+    });
+
+    return page;
+}
+
+QWidget* MainWindow::build_settings_tab() {
+    auto* page = new QWidget();
+    auto* lay = new QVBoxLayout(page);
+    lay->setContentsMargins(10, 10, 10, 10);
+    lay->setSpacing(10);
+
+    auto* net_box = new QGroupBox("Сеть");
+    auto* fl = new QFormLayout(net_box);
+    net_path_ = new QLineEdit();
+    net_path_->setPlaceholderText("путь к .onnx или .pth");
+    auto* path_row = new QWidget();
+    auto* path_lay = new QHBoxLayout(path_row);
+    path_lay->setContentsMargins(0, 0, 0, 0);
+    path_lay->addWidget(net_path_, 1);
+    auto* browse = make_button("Обзор…");
+    path_lay->addWidget(browse);
+    auto* load = make_button("Загрузить");
+    load->setObjectName("primary");
+    path_lay->addWidget(load);
+    fl->addRow("Файл сети", path_row);
+
+    auto* github_row = new QWidget();
+    auto* gl = new QHBoxLayout(github_row);
+    gl->setContentsMargins(0, 0, 0, 0);
+    auto* dl = make_button("Скачать последнюю сеть");
+    dl->setObjectName("primary");
+    gl->addWidget(dl);
+    auto* upd = make_button("Обновить приложение");
+    gl->addWidget(upd);
+    gl->addStretch();
+    fl->addRow("GitHub", github_row);
+    lay->addWidget(net_box);
+
+    auto* ar_box = new QGroupBox("Архив самоигры");
+    auto* ar_lay = new QHBoxLayout(ar_box);
+    ar_lay->setContentsMargins(8, 6, 8, 6);
+    archive_path_ = new QLineEdit();
+    archive_path_->setPlaceholderText("каталог archive из python_src");
+    ar_lay->addWidget(archive_path_, 1);
+    auto* ar_browse = make_button("Обзор…");
+    ar_lay->addWidget(ar_browse);
+    auto* ar_load = make_button("Загрузить");
+    ar_load->setObjectName("primary");
+    ar_lay->addWidget(ar_load);
+    lay->addWidget(ar_box);
+
+    auto* dev_box = new QGroupBox("Счёт");
+    auto* dl2 = new QFormLayout(dev_box);
+    device_big_ = new QComboBox();
+    device_big_->addItems(kDevices);
+    dl2->addRow("Устройство", device_big_);
+    lay->addWidget(dev_box);
+
+    auto* hint = new QLabel(
+        "Сеть — это опубликованный .onnx из релизов проекта. Кнопка «Скачать последнюю» берёт "
+        "самый свежий релиз, проверяет SHA256 и кладёт файл в локальный каталог данных.\n"
+        "Чекпоинт .pth конвертируется в .onnx через export_onnx.py (если в настройках "
+        "вкладки «Тренировка» указан Python с PyTorch).");
+    hint->setWordWrap(true);
+    hint->setStyleSheet(QString("color: %1;").arg(theme::FG_DIM));
+    lay->addWidget(hint);
+    lay->addStretch();
+
+    connect(browse, &QPushButton::clicked, this, [this] {
+        const QString path = QFileDialog::getOpenFileName(
+            this, "Выберите сеть", QString(),
+            "Сеть (*.onnx *.pth);;ONNX-модель (*.onnx);;Чекпоинт PyTorch (*.pth)");
+        if (!path.isEmpty()) net_path_->setText(path);
+    });
+    connect(load, &QPushButton::clicked, this, [this] {
+        if (QFileInfo::exists(net_path_->text().trimmed())) set_net(net_path_->text().trimmed());
+    });
+    connect(dl, &QPushButton::clicked, this, &MainWindow::download_latest_net);
+    connect(upd, &QPushButton::clicked, this, [this] {
+        status_->setText("Проверяю обновление приложения…");
+        sync_->fetch_app_update();
+    });
+    connect(device_big_, &QComboBox::currentIndexChanged, this,
+            [this](int idx) { device_->setCurrentIndex(idx); });
+    connect(ar_browse, &QPushButton::clicked, this, [this] {
+        const QString path = QFileDialog::getExistingDirectory(this, "Каталог архива");
+        if (!path.isEmpty()) archive_path_->setText(path);
+    });
+    connect(ar_load, &QPushButton::clicked, this, [this] {
+        start_archive_load(archive_path_->text().trimmed());
+    });
+    return page;
+}
+
+void MainWindow::build_shortcuts() {
+    auto add = [&](const QKeySequence& seq, auto fn) {
+        auto* sc = new QShortcut(seq, this);
+        connect(sc, &QShortcut::activated, this, fn);
+    };
+    add(QKeySequence(Qt::Key_Left), [this] { seek_ply(cursor_ - 1); });
+    add(QKeySequence(Qt::Key_Right), [this] { seek_ply(cursor_ + 1); });
+    add(QKeySequence(Qt::Key_Up), [this] { seek_ply(cursor_ - 2); });
+    add(QKeySequence(Qt::Key_Down), [this] { seek_ply(cursor_ + 2); });
+    add(QKeySequence(Qt::Key_Home), [this] { seek_ply(0); });
+    add(QKeySequence(Qt::Key_End), [this] { seek_ply(static_cast<int>(history_.size())); });
+    add(QKeySequence(Qt::Key_F), [this] { flip_board(); });
+    add(QKeySequence(Qt::Key_Space), [this] {
+        if (!in_game()) {
+            analyze_btn_->setChecked(!analyze_btn_->isChecked());
+            on_analysis_toggled(analyze_btn_->isChecked());
+        }
+    });
+    add(QKeySequence(Qt::Key_Escape), [this] { on_escape(); });
+    add(QKeySequence("Ctrl+N"), [this] { new_game(); });
+    add(QKeySequence("Ctrl+O"), [this] { open_pgn(); });
+    add(QKeySequence("Ctrl+L"), [this] { choose_net_file(); });
+    add(QKeySequence("Ctrl+B"), [this] { open_archive_dialog(); });
+}
+
+void MainWindow::on_escape() {
+    if (board_->cancel_promotion()) return;
+    board_->clear_selection();
+}
+
+void MainWindow::flip_board() {
+    flipped_ = !flipped_;
+    board_->set_flipped(flipped_);
+    eval_bar_->set_flipped(flipped_);
+}
+
+// ───────────────────────────── Position and search ────────────────────────
+
+void MainWindow::new_game() {
+    stop_search();
+    join_retired();
+    if (game_log_.active()) game_log_.reset();
+    game_resigned_ = false;
+    has_hint_ = false;
+    history_.clear();
+    cursor_ = 0;
+    evals_.clear();
+    snapshots_.clear();
+    tree_.clear();
+    title_label_->clear();
+    board_->clear_selection();
+    board_->set_arrows({});
+    hint_label_->clear();
+    refresh_position();
+}
+
+void MainWindow::seek_ply(int ply) {
+    const int clamped = std::clamp(ply, 0, static_cast<int>(history_.size()));
+    if (clamped == cursor_) return;
+    cursor_ = clamped;
+    refresh_position();
+}
+
+void MainWindow::rebuild_position() {
+    std::vector<uint32_t> view(history_.begin(), history_.begin() + cursor_);
+    eng_ = Engine::from_moves(view, start_fen_);
+    update_board();
+}
+
+void MainWindow::update_board() {
+    board_->set_pieces(eng_.pieces());
+    board_->set_legal(eng_.legal_moves());
+    board_->set_side(eng_.side());
+    if (cursor_ > 0 && cursor_ <= static_cast<int>(history_.size())) {
+        board_->set_last_move(history_[static_cast<size_t>(cursor_ - 1)], true);
+    } else {
+        board_->set_last_move(0, false);
+    }
+    board_->set_flipped(flipped_);
+    eval_bar_->set_flipped(flipped_);
+    update_book();
+}
+
+bool MainWindow::engine_to_move() const {
+    const int stm = eng_.side();
+    if (mode_index_ == 3) return true;
+    if (mode_index_ == 1) return stm == 1;
+    if (mode_index_ == 2) return stm == 0;
+    return false;
+}
+
+bool MainWindow::hints_hidden() const {
+    return chk_hints_ && !chk_hints_->isChecked() &&
+           (mode_index_ == 1 || mode_index_ == 2) &&
+           cursor_ == static_cast<int>(history_.size()) &&
+           !engine_to_move();
+}
+
+void MainWindow::on_human_move(uint32_t move) {
+    if (mode_index_ == 3) {
+        status_->setText("В режиме самоигры ходит сеть. Смените режим, чтобы ходить самому.");
+        return;
+    }
+    if (eng_.is_over() || game_resigned_) return;
+    if (in_game() && cursor_ == static_cast<int>(history_.size()) && engine_to_move()) {
+        status_->setText("Сейчас ход сети.");
+        return;
+    }
+    Engine probe = eng_;
+    if (!probe.move(move)) return;
+
+    if (cursor_ < static_cast<int>(history_.size()) &&
+        history_[static_cast<size_t>(cursor_)] == move) {
+        seek_ply(cursor_ + 1);
+        return;
+    }
+    apply_move(move, false);
+}
+
+void MainWindow::apply_move(uint32_t move, bool by_engine) {
+    (void)by_engine;
+    if (in_game() && !game_log_.active() && !game_resigned_) {
+        game_log_.start(mode_index_ == 1 ? "play_white"
+                                         : mode_index_ == 2 ? "play_black" : "selfplay",
+                        QFileInfo(net_path_value_).fileName());
+    }
+    history_.resize(static_cast<size_t>(cursor_));
+    history_.push_back(move);
+    cursor_ = static_cast<int>(history_.size());
+    for (int k : evals_.keys())
+        if (k >= cursor_) evals_.remove(k);
+    for (int k : snapshots_.keys())
+        if (k >= cursor_) snapshots_.remove(k);
+
+    if (game_log_.active()) {
+        const double ev = evals_.value(cursor_ - 1, 0.5);
+        game_log_.set_move(cursor_ - 1, move, ev);
+    }
+    board_->clear_selection();
+    refresh_position();
+}
+
+void MainWindow::refresh_position() {
+    stop_search();
+    rebuild_position();
+    board_->set_arrows({});
+
+    const bool at_end = (cursor_ == static_cast<int>(history_.size()));
+    const bool over = eng_.is_over() || (at_end && game_resigned_);
+
+    btn_resign_->setEnabled(in_game() && !over && mode_index_ != 3);
+    btn_resign_->setVisible(in_game() && mode_index_ != 3);
+    analyze_btn_->setVisible(!in_game());
+    hint_label_->setVisible(in_game());
+
+    if (over) {
+        if (game_log_.active() && at_end) {
+            const float r = game_resigned_
+                                ? (mode_index_ == 1 ? -1.0f : 1.0f)
+                                : eng_.result();
+            game_log_.finish(r);
+        }
+        board_->set_interactive(false);
+        if (game_resigned_ && at_end) {
+            panel_->set_message("Сдача", "партия признана проигранной");
+            eval_bar_->set_eval(0.5, 0, false);
+        } else {
+            const float r = eng_.result();
+            const QString msg = std::abs(r) < 1e-6f ? "Ничья"
+                                                    : (r > 0.0f ? "Белые выиграли" : "Чёрные выиграли");
+            panel_->set_message(std::abs(r) > 0.5f ? "Мат" : "Ничья", msg);
+            const double wr = std::abs(r) < 1e-6f ? 0.5 : (r > 0.0f ? 1.0 : 0.0);
+            eval_bar_->set_eval(wr, 0, true);
+            evals_[cursor_] = wr;
+            status_->setText("Партия окончена — " + msg.toLower());
+        }
+        update_eval_graph();
+        update_moves_table();
+        return;
+    }
+
+    // Show saved snapshot or ttable cache immediately if available.
+    if (snapshots_.contains(cursor_)) {
+        apply_payload(snapshots_[cursor_], false);
+    } else if (net_.loaded()) {
+        const Node* cached = tree_.find(eng_.hash());
+        if (cached && cached->visits > 0 && cached->expanded) {
+            apply_payload(Search::collect(cached, eng_, eng_.side(), cached->visits, 0, 0, true),
+                          false);
+        } else {
+            panel_->clear();
+            if (evals_.contains(cursor_)) {
+                eval_bar_->set_eval(evals_[cursor_], 0, true);
+            } else {
+                eval_bar_->set_eval(0.5, 0, false);
+            }
+        }
+    } else {
+        panel_->set_message("Сеть не загружена", "кнопка «Сеть…» или Ctrl+L");
+        eval_bar_->set_eval(0.5, 0, false);
+    }
+
+    if (!in_game()) {
+        board_->set_interactive(true);
+        if (analyze_btn_->isChecked() && net_.loaded()) {
+            start_search(Purpose::Analysis, spin_analysis_->value());
+        } else if (net_.loaded() && !snapshots_.contains(cursor_)) {
+            status_->setText(
+                QString("Полуход %1 · анализ остановлен — Пробел, чтобы запустить").arg(cursor_));
+        }
+    } else if (!at_end) {
+        // Reviewing an earlier position while in a game mode.
+        board_->set_interactive(true);
+        status_->setText(QString("Просмотр полухода %1 из %2").arg(cursor_).arg(history_.size()));
+    } else if (engine_to_move()) {
+        board_->set_interactive(false);
+        panel_->set_thinking(true);
+        hint_label_->clear();
+        if (has_hint_ && net_.loaded()) {
+            start_search(Purpose::Compare, spin_shallow_->value());
+        } else if (net_.loaded()) {
+            start_search(Purpose::Engine, spin_play_->value());
+        }
+    } else {
+        board_->set_interactive(true);
+        if (hints_hidden()) {
+            panel_->set_message("Твой ход", "подсказки скрыты");
+            board_->set_arrows({});
+            eval_bar_->set_eval(0.5, 0, false);
+            if (net_.loaded()) start_search(Purpose::Hint, spin_shallow_->value());
+        } else if (net_.loaded()) {
+            const int budget =
+                spin_analysis_->value() > 0 ? spin_analysis_->value() : spin_play_->value();
+            start_search(Purpose::Hint, budget);
+        }
+    }
+
+    update_eval_graph();
+    update_moves_table();
+}
+
+void MainWindow::start_search(Purpose purpose, int max_sims) {
+    if (!net_.loaded() || eng_.is_over()) return;
+    stop_search();
+
+    std::vector<uint32_t> view(history_.begin(), history_.begin() + cursor_);
+    QThread* prev = retired_.empty() ? nullptr : retired_.back();
+    if (!prev && tree_.size() > TT_MAX_NODES) tree_.prune(eng_.hash());
+
+    purpose_ = purpose;
+    ++token_;
+    search_started_ = std::chrono::steady_clock::now();
+    search_ = new Search(&tree_, &net_, std::move(view), start_fen_, max_sims,
+                         spin_cpuct_->value() / 1000.0, spin_contempt_->value() / 100.0,
+                         token_, prev, this);
+    connect(search_, &Search::snapshot, this, &MainWindow::on_snapshot);
+    search_->start();
+}
+
+void MainWindow::stop_search() {
+    // Prune finished background threads.
+    for (auto it = retired_.begin(); it != retired_.end();) {
+        if (!(*it)->isRunning()) {
+            delete *it;
+            it = retired_.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    if (!search_) return;
+    Search* s = search_;
+    search_ = nullptr;
+    s->disconnect(this);
+    s->stop();
+    if (s->isRunning()) {
+        retired_.push_back(s);
+    } else {
+        delete s;
+    }
+}
+
+void MainWindow::join_retired() {
+    for (Search* s : retired_) {
+        s->stop();
+        s->wait();
+        delete s;
+    }
+    retired_.clear();
+}
+
+void MainWindow::on_variant_changed(int index) {
+    start_fen_ = (index == 1) ? kGothicFen : "";
+    new_game();
+
+    QString dir = archive_dir_;
+    if (!dir.isEmpty()) {
+        const QString want = (index == 1) ? "archive_gothic" : "archive";
+        QDir d(dir);
+        d.cdUp();
+        const QString candidate = d.filePath(want);
+        if (QFileInfo(candidate).isDir()) dir = candidate;
+    }
+    if (!dir.isEmpty() && QFileInfo(dir).isDir()) start_archive_load(dir);
+}
+
+void MainWindow::on_analysis_toggled(bool on) {
+    if (on && !net_.loaded()) {
+        analyze_btn_->setChecked(false);
+        analyze_btn_->setText("▶ Анализ");
+        status_->setText("Сначала загрузите сеть: кнопка «Сеть…» (Ctrl+L)");
+        return;
+    }
+    analyze_btn_->setText(on ? "⏸ Стоп" : "▶ Анализ");
+    if (on) {
+        refresh_position();
+    } else {
+        stop_search();
+        panel_->show_idle();
+        board_->set_arrows({});
+        status_->setText("Анализ остановлен");
+    }
+}
+
+QMap<int, double> MainWindow::graph_evals() const {
+    if (hints_hidden()) {
+        QMap<int, double> out = evals_;
+        out.remove(cursor_);
+        return out;
+    }
+    return evals_;
+}
+
+void MainWindow::update_eval_graph() {
+    graph_->set_data(graph_evals(), cursor_, static_cast<int>(history_.size()));
+}
+
+void MainWindow::update_moves_table() {
+    const int n = static_cast<int>(history_.size());
+    const QMap<int, double> evs = graph_evals();
+    const bool hide_best = hints_hidden();
+    const QLocale loc = QLocale::c();
+    const QFont mono = QFontDatabase::systemFont(QFontDatabase::FixedFont);
+
+    moves_table_->blockSignals(true);
+    moves_table_->setRowCount(n);
+    for (int i = 0; i < n; ++i) {
+        const uint32_t played = history_[static_cast<size_t>(i)];
+        const QString num_str =
+            (i % 2 == 0) ? QString("%1.").arg(i / 2 + 1) : QString("%1…").arg(i / 2 + 1);
+        auto* num = new QTableWidgetItem(num_str);
+        num->setTextAlignment(Qt::AlignRight | Qt::AlignVCenter);
+        num->setForeground(QColor("#808080"));
+
+        auto* mv = new QTableWidgetItem(QString::fromStdString(move_uci(played)));
+        mv->setFont(mono);
+
+        QString wr_str;
+        if (evs.contains(i + 1))
+            wr_str = QString("%1%").arg(evs.value(i + 1) * 100.0, 0, 'f', 0);
+        auto* ev = new QTableWidgetItem(wr_str);
+        ev->setTextAlignment(Qt::AlignCenter);
+
+        uint32_t best_mv = 0;
+        bool has_best = false;
+        QString nodes_str;
+        if (snapshots_.contains(i)) {
+            const SearchResult& sn = snapshots_[i];
+            if (!sn.moves.isEmpty() && !(hide_best && i == cursor_)) {
+                best_mv = sn.moves.front().move;
+                has_best = true;
+            }
+            nodes_str = loc.toString(sn.sims);
+        }
+        auto* best_item =
+            new QTableWidgetItem(has_best ? QString::fromStdString(move_uci(best_mv)) : QString());
+        best_item->setFont(mono);
+        best_item->setForeground(QColor("#8a8a8a"));
+        best_item->setTextAlignment(Qt::AlignLeft | Qt::AlignVCenter);
+
+        auto* nodes_item = new QTableWidgetItem(nodes_str);
+        nodes_item->setForeground(QColor("#8a8a8a"));
+        nodes_item->setTextAlignment(Qt::AlignCenter);
+
+        if (has_best && best_mv != played) mv->setForeground(QColor("#e0932b"));
+
+        moves_table_->setItem(i, 0, num);
+        moves_table_->setItem(i, 1, mv);
+        moves_table_->setItem(i, 2, ev);
+        moves_table_->setItem(i, 3, best_item);
+        moves_table_->setItem(i, 4, nodes_item);
+    }
+
+    const int row = cursor_ - 1;
+    if (row >= 0 && row < moves_table_->rowCount()) {
+        moves_table_->selectRow(row);
+        moves_table_->scrollToItem(moves_table_->item(row, 0), QAbstractItemView::PositionAtCenter);
+    } else {
+        moves_table_->clearSelection();
+        if (cursor_ == 0) moves_table_->scrollToTop();
+    }
+    moves_table_->blockSignals(false);
+}
+
+void MainWindow::show_hint_text(const QString& text, bool strong) {
+    hint_label_->setText(text);
+    hint_label_->setStyleSheet(
+        QString("color: %1; padding: 2px 4px;").arg(strong ? theme::FG : theme::FG_DIM));
+}
+
+void MainWindow::apply_payload(const SearchResult& r, bool live) {
+    const bool hide = hints_hidden();
+    if (hide) {
+        panel_->set_message("Твой ход", "подсказки скрыты");
+        board_->set_arrows({});
+        eval_bar_->set_eval(0.5, 0, false);
+    } else {
+        panel_->show_result(r);
+        board_->set_arrows(r.moves.mid(0, 5));
+    }
+
+    double wr_stm = (r.root_q + 1.0) / 2.0;
+    int mate_in = 0;
+    if (!r.moves.isEmpty() && r.moves.front().mate) {
+        wr_stm = 1.0;
+        mate_in = (r.stm == 0) ? 1 : -1;
+    }
+    const double wr_white = (r.stm == 0) ? wr_stm : (1.0 - wr_stm);
+    if (!hide) eval_bar_->set_eval(wr_white, mate_in, true);
+    evals_[cursor_] = wr_white;
+
+    const QLocale loc = QLocale::c();
+    const QString side = (r.stm == 0) ? "белые" : "чёрные";
+    const QString ev = hide ? QString() : QString("  ·  белые %1%").arg(wr_white * 100.0, 0, 'f', 1);
+    if (live) {
+        const double elapsed =
+            std::max(1e-3, std::chrono::duration<double>(std::chrono::steady_clock::now() -
+                                                         search_started_)
+                               .count());
+        const int fresh = std::max(0, r.sims - r.reused);
+        const QString state =
+            r.finished ? QStringLiteral("готово")
+                       : QString("%1 узл/с").arg(loc.toString(static_cast<int>(fresh / elapsed)));
+        const QString reused_txt =
+            r.reused > 0 ? QString(" (из прошлого поиска %1)").arg(loc.toString(r.reused)) : QString();
+        status_->setText(QString("Ходят %1  ·  узлов %2%3  ·  %4%5")
+                             .arg(side, loc.toString(r.sims), reused_txt, state, ev));
+    } else {
+        status_->setText(QString("Полуход %1  ·  сохранённый анализ, %2 узлов%3")
+                             .arg(cursor_)
+                             .arg(loc.toString(r.sims))
+                             .arg(ev));
+    }
+}
+
+void MainWindow::on_snapshot(const SearchResult& r) {
+    if (r.token != token_) return;
+    if (r.game_over) return;
+
+    const double wr_stm = (r.root_q + 1.0) / 2.0;
+    const double eval_white = (r.stm == 0) ? wr_stm : (1.0 - wr_stm);
+
+    switch (purpose_) {
+        case Purpose::Analysis:
+            snapshots_[cursor_] = r;
+            apply_payload(r, true);
+            update_eval_graph();
+            update_moves_table();
+            break;
+
+        case Purpose::Hint:
+            snapshots_[cursor_] = r;
+            apply_payload(r, true);
+            update_eval_graph();
+            update_moves_table();
+            if (r.finished && !r.moves.isEmpty()) {
+                has_hint_ = true;
+                hint_move_ = r.moves.front().move;
+                hint_eval_ = eval_white;
+            }
+            break;
+
+        case Purpose::Compare:
+            if (!r.finished) break;
+            if (has_hint_ && cursor_ > 0) {
+                const bool human_white = (mode_index_ == 1);
+                const double delta_white = eval_white - hint_eval_;
+                const double delta_human = human_white ? delta_white : -delta_white;
+                const uint32_t played = history_[static_cast<size_t>(cursor_ - 1)];
+                const QString played_s = QString::fromStdString(move_uci(played));
+                const QString best_s = QString::fromStdString(move_uci(hint_move_));
+                if (played == hint_move_) {
+                    show_hint_text(QString("Твой ход %1 — лучший по мнению движка (%2)")
+                                       .arg(played_s, eval_text(eval_white)),
+                                   true);
+                } else {
+                    show_hint_text(
+                        QString("Твой ход %1: %2%3 от лучшего. Движок предлагал %4 и оценивал "
+                                "позицию в %5")
+                            .arg(played_s)
+                            .arg(delta_human >= 0 ? "+" : "")
+                            .arg(delta_human * 100.0, 0, 'f', 0)
+                            .arg(best_s, eval_text(hint_eval_)),
+                        true);
+                }
+                evals_[cursor_] = eval_white;
+                if (game_log_.active()) game_log_.set_move(cursor_ - 1, played, eval_white);
+                update_eval_graph();
+                update_moves_table();
+                has_hint_ = false;
+            }
+            if (in_game() && cursor_ == static_cast<int>(history_.size()) && engine_to_move()) {
+                panel_->set_thinking(true);
+                start_search(Purpose::Engine, spin_play_->value());
+            } else {
+                panel_->set_thinking(false);
+            }
+            break;
+
+        case Purpose::Engine:
+            snapshots_[cursor_] = r;
+            if (r.finished && !r.moves.isEmpty() && in_game() &&
+                cursor_ == static_cast<int>(history_.size()) && engine_to_move()) {
+                const uint32_t best = r.moves.front().move;
+                evals_[cursor_] = eval_white;
+                const quint64 tok = token_;
+                QTimer::singleShot(20, this, [this, best, tok] {
+                    if (tok == token_ && in_game() &&
+                        cursor_ == static_cast<int>(history_.size()) && engine_to_move()) {
+                        apply_move(best, true);
+                    }
+                });
+            }
+            break;
+    }
+}
+
+void MainWindow::update_book() {
+    if (archive_thread_ && archive_thread_->index()->book_ready()) {
+        const ArchiveIndex* idx = archive_thread_->index();
+        book_->set_book_data(idx->book_entry(eng_.hash()), true, eng_.side(), cursor_,
+                             idx->max_book_ply());
+    }
+}
+
+void MainWindow::start_archive_load(const QString& dir) {
+    if (dir.isEmpty() || !QFileInfo(dir).isDir()) return;
+    if (archive_thread_) {
+        archive_thread_->disconnect();
+        delete archive_thread_;
+        archive_thread_ = nullptr;
+    }
+    archive_dir_ = dir;
+    archive_path_->setText(dir);
+    save_settings();
+
+    auto* thread = new ArchiveLoadThread(dir, 32, start_fen_, this);
+    archive_thread_ = thread;
+    book_->set_loading("читаю архив…");
+    archive_->set_status("читаю архив…");
+    if (archive_dialog_ && archive_dialog_->isVisible())
+        archive_dialog_->update_archive_view(nullptr, "Архив загружается…");
+
+    connect(thread, &ArchiveLoadThread::progress, this, [this](const QString& t) {
+        status_->setText(t);
+        book_->set_loading(t);
+    });
+    connect(thread, &ArchiveLoadThread::meta_ready, this, [this] {
+        const ArchiveIndex* idx = archive_thread_->index();
+        archive_->set_index(idx);
+        archive_->refresh();
+        if (archive_dialog_ && archive_dialog_->isVisible())
+            archive_dialog_->update_archive_view(idx);
+        book_->set_loading("строю книгу дебютов…");
+        status_->setText(
+            QString("Архив: %1 партий, строю книгу…").arg(idx->real_game_count()));
+    });
+    connect(thread, &ArchiveLoadThread::book_ready, this, [this] {
+        update_book();
+        const ArchiveIndex* idx = archive_thread_->index();
+        status_->setText(QString("Архив: %1 партий, книга %2 позиций · %3 с")
+                             .arg(idx->real_game_count())
+                             .arg(idx->book_positions())
+                             .arg(idx->load_seconds(), 0, 'f', 0));
+    });
+    connect(thread, &ArchiveLoadThread::failed, this, [this](const QString& t) {
+        status_->setText(t);
+        book_->set_status("архив не загружен:\n" + t);
+        archive_->set_status(t);
+        if (archive_dialog_ && archive_dialog_->isVisible())
+            archive_dialog_->update_archive_view(nullptr, t);
+    });
+    thread->start();
+}
+
+void MainWindow::open_archive_dialog() {
+    if (!archive_dialog_) {
+        archive_dialog_ = new ArchiveDialog(this);
+        connect(archive_dialog_, &ArchiveDialog::directory_chosen, this,
+                &MainWindow::start_archive_load);
+        connect(archive_dialog_, &ArchiveDialog::load_game, this, &MainWindow::open_archive_game);
+    }
+    const ArchiveIndex* idx = (archive_thread_ && archive_thread_->index()->game_count() > 0)
+                                  ? archive_thread_->index()
+                                  : nullptr;
+    const QString st =
+        (archive_thread_ && archive_thread_->isRunning()) ? QStringLiteral("Архив загружается…")
+                                                          : QString();
+    archive_dialog_->update_archive_view(idx, st);
+    archive_dialog_->show();
+    archive_dialog_->raise();
+    archive_dialog_->activateWindow();
+}
+
+void MainWindow::open_archive_game(int gid) {
+    if (!archive_thread_) return;
+    const ArchiveIndex* idx = archive_thread_->index();
+    const std::vector<uint32_t> raw_moves = idx->game_moves(gid);
+    if (raw_moves.empty()) {
+        QMessageBox::information(this, "Пустая партия",
+                                 "У этой записи нет ходов, которые можно проиграть.");
+        return;
+    }
+    Engine probe = start_fen_.empty() ? Engine() : Engine::from_fen(start_fen_);
+    std::vector<uint32_t> moves;
+    moves.reserve(raw_moves.size());
+    for (uint32_t m : raw_moves) {
+        if (probe.is_over() || !probe.move(m)) break;
+        moves.push_back(m);
+    }
+    if (moves.empty()) return;
+
+    stop_search();
+    game_log_.reset();
+    game_resigned_ = false;
+    has_hint_ = false;
+    history_ = std::move(moves);
+    cursor_ = 0;  // start at ply 0 like gui.py so user can step through with arrows
+    evals_.clear();
+    snapshots_.clear();
+    tree_.clear();
+
+    const GameMeta& gm = idx->game(gid);
+    const QString r_str = gm.result > 0 ? "1-0" : (gm.result < 0 ? "0-1" : "½-½");
+    const QString term = format_term(gm.term);
+    title_label_->setText(QString("Архив #%1 · %2 · %3").arg(gid).arg(r_str, term));
+    board_->clear_selection();
+    refresh_position();
+    status_->setText(QString("Партия #%1 из архива: %2, %3, %4 полуходов. ← → или колесо мыши — листать.")
+                         .arg(gid)
+                         .arg(r_str, term)
+                         .arg(history_.size()));
+}
+
+void MainWindow::open_pgn(const QString& file) {
+    const QString path = file.isEmpty()
+                             ? QFileDialog::getOpenFileName(this, "Открыть партию", QString(),
+                                                            "Партии (*.pgn *.txt *.uci);;Все файлы (*)")
+                             : file;
+    if (path.isEmpty()) return;
+    QFile f(path);
+    if (!f.open(QIODevice::ReadOnly)) {
+        QMessageBox::warning(this, "Партия", "Не удалось открыть " + path);
+        return;
+    }
+    QString text = QString::fromUtf8(f.readAll());
+    text.remove(QRegularExpression("\\[[^\\]]*\\]"));
+    text.remove(QRegularExpression("\\{[^}]*\\}"));
+    text.remove(QRegularExpression(";[^\\n]*"));
+    static const QRegularExpression move_re("\\b([a-j][1-8][a-j][1-8][qrbnacQRBNAC]?)\\b");
+
+    std::vector<uint32_t> moves;
+    Engine probe = start_fen_.empty() ? Engine() : Engine::from_fen(start_fen_);
+    auto it = move_re.globalMatch(text);
+    while (it.hasNext()) {
+        const QString token = it.next().captured(1).toLower();
+        const std::vector<uint32_t> legal = probe.legal_moves();
+        uint32_t found = 0xFFFFFFFFu;
+        for (uint32_t m : legal) {
+            if (QString::fromStdString(move_uci(m)) == token) {
+                found = m;
+                break;
+            }
+        }
+        if (found == 0xFFFFFFFFu) {
+            QMessageBox::warning(
+                this, "Ход не по правилам",
+                QString("Полуход %1 (%2) не находится среди возможных.\nЗагружено %3 полуходов до него.")
+                    .arg(moves.size() + 1)
+                    .arg(token)
+                    .arg(moves.size()));
+            break;
+        }
+        probe.move(found);
+        moves.push_back(found);
+        if (probe.is_over()) break;
+    }
+    if (moves.empty()) {
+        QMessageBox::warning(this, "Партия", "В файле не нашлось ходов вида e2e4.");
+        return;
+    }
+    stop_search();
+    game_log_.reset();
+    game_resigned_ = false;
+    has_hint_ = false;
+    history_ = std::move(moves);
+    cursor_ = 0;  // start at ply 0 like gui.py
+    evals_.clear();
+    snapshots_.clear();
+    tree_.clear();
+    title_label_->setText(QFileInfo(path).fileName());
+    board_->clear_selection();
+    refresh_position();
+    status_->setText(
+        QString("Загружена партия: %1 полуходов. ← → или колесо мыши — листать.")
+            .arg(history_.size()));
+}
+
+void MainWindow::resign_game() {
+    if (!in_game() || mode_index_ == 3 || eng_.is_over() || game_resigned_) return;
+    stop_search();
+    game_resigned_ = true;
+    cursor_ = static_cast<int>(history_.size());
+    refresh_position();
+    status_->setText("Партия проиграна: сдача");
+}
+
+// ───────────────────────────────── Network ────────────────────────────────
+
+void MainWindow::choose_net_file() {
+    const QString path = QFileDialog::getOpenFileName(
+        this, "Загрузить сеть", QString(),
+        "Сеть (*.onnx *.pth);;ONNX-модель (*.onnx);;Чекпоинт PyTorch (*.pth)");
+    if (!path.isEmpty()) set_net(path);
+}
+
+QString MainWindow::convert_pth_to_onnx(const QString& pth_path) {
+    const QFileInfo pth_fi(pth_path);
+    const QString dst = pth_fi.path() + "/" + pth_fi.completeBaseName() + ".onnx";
+    if (QFileInfo::exists(dst) &&
+        QFileInfo(dst).lastModified() >= pth_fi.lastModified()) {
+        return dst;
+    }
+    const QString py = trainer_->python_path();
+    const QString dir = trainer_->train_dir();
+    if (py.isEmpty() || dir.isEmpty() || !QFileInfo::exists(dir + "/export_onnx.py")) {
+        QMessageBox::warning(
+            this, "Нужен PyTorch",
+            "Чтобы открыть .pth напрямую, укажите Python с PyTorch и каталог python_src "
+            "во вкладке «Тренировка».\nЛибо конвертируйте заранее:\n"
+            "    python export_onnx.py чекпоинт.pth сеть.onnx");
+        return {};
+    }
+    status_->setText(QString("Конвертация %1 в ONNX…").arg(pth_fi.fileName()));
+    QApplication::setOverrideCursor(Qt::WaitCursor);
+    QApplication::processEvents();
+    QProcess proc;
+    proc.setWorkingDirectory(dir);
+    proc.setProcessChannelMode(QProcess::MergedChannels);
+    proc.start(py, {"export_onnx.py", pth_path, dst});
+    const bool finished = proc.waitForFinished(120'000);
+    QApplication::restoreOverrideCursor();
+    if (!finished || proc.exitCode() != 0 || !QFileInfo::exists(dst)) {
+        const QString out = QString::fromLocal8Bit(proc.readAll());
+        QMessageBox::critical(this, "Не удалось конвертировать",
+                              out.isEmpty() ? proc.errorString() : out);
+        return {};
+    }
+    return dst;
+}
+
+void MainWindow::set_net(const QString& raw_path) {
+    QString path = raw_path;
+    if (path.endsWith(".pth", Qt::CaseInsensitive)) {
+        path = convert_pth_to_onnx(path);
+        if (path.isEmpty()) return;
+    }
+
+    stop_search();
+    join_retired();
+    status_->setText("Загружаю сеть…");
+    QApplication::setOverrideCursor(Qt::WaitCursor);
+    QApplication::processEvents();
+
+    const QString dev = kDeviceIds.value(device_->currentIndex(), "auto");
+    std::string err;
+    const bool ok = net_.load(path.toStdString(), dev.toStdString(), &err);
+    QApplication::restoreOverrideCursor();
+    if (!ok) {
+        status_->setText("Сеть не загружена");
+        QMessageBox::critical(this, "Сеть",
+                              QString("Не удалось загрузить %1:\n%2")
+                                  .arg(path, QString::fromStdString(err)));
+        return;
+    }
+    net_.set_batch_size(net_.on_gpu() ? 96 : 8);
+    net_path_value_ = path;
+    net_path_->setText(path);
+    tree_.clear();
+    snapshots_.clear();
+    evals_.clear();
+    update_net_label();
+    setWindowTitle(QString("Capablanca AI — %1").arg(QFileInfo(path).fileName()));
+    save_settings();
+
+    status_->setText(net_.on_gpu()
+                         ? QString("Сеть загружена (CUDA). Пробел — запустить анализ (первый "
+                                   "поиск собирает ядра до минуты)")
+                         : QString("Сеть загружена (CPU). Пробел — запустить анализ"));
+
+    if (pending_analysis_ && !in_game()) {
+        pending_analysis_ = false;
+        analyze_btn_->setChecked(true);
+        analyze_btn_->setText("⏸ Стоп");
+    }
+    refresh_position();
+}
+
+void MainWindow::update_net_label() {
+    net_label_->setText(QString("%1 · %2")
+                            .arg(QFileInfo(net_path_value_).fileName())
+                            .arg(net_.on_gpu() ? "CUDA" : "CPU"));
+}
+
+void MainWindow::download_latest_net() {
+    status_->setText("Ищу последний релиз…");
+    sync_->fetch_latest();
+}
+
+// ─────────────────────────────── Settings ─────────────────────────────────
+
+void MainWindow::load_settings() {
+    QSettings s;
+    s.beginGroup("gui");
+    net_path_value_ = s.value("net").toString();
+    if (!net_path_value_.isEmpty() && !QFileInfo::exists(net_path_value_))
+        net_path_value_.clear();
+    net_path_->setText(net_path_value_);
+    const int dev = s.value("device", 0).toInt();
+    device_->setCurrentIndex(dev);
+    device_big_->setCurrentIndex(dev);
+    chk_hints_->setChecked(s.value("hints", true).toBool());
+    spin_analysis_->setValue(s.value("analysis_sims", 0).toInt());
+    spin_play_->setValue(s.value("play_sims", 1200).toInt());
+    spin_shallow_->setValue(s.value("shallow_sims", 240).toInt());
+    spin_cpuct_->setValue(s.value("cpuct", 1745).toInt());
+    spin_contempt_->setValue(s.value("contempt", 0).toInt());
+    flipped_ = s.value("flipped", false).toBool();
+    archive_dir_ = s.value("archive", "").toString();
+    const int variant = s.value("variant", 0).toInt();
+    if (variant == 1) start_fen_ = kGothicFen;
+    if (!archive_dir_.isEmpty()) {
+        const QString want = (variant == 1) ? "archive_gothic" : "archive";
+        if (!archive_dir_.endsWith("/" + want)) {
+            QDir d(archive_dir_);
+            d.cdUp();
+            if (QFileInfo(d.filePath(want)).isDir()) archive_dir_ = d.filePath(want);
+        }
+    }
+    archive_path_->setText(archive_dir_);
+    s.endGroup();
+}
+
+void MainWindow::save_settings() {
+    QSettings s;
+    s.beginGroup("gui");
+    if (!net_path_value_.isEmpty()) s.setValue("net", net_path_value_);
+    s.setValue("device", device_->currentIndex());
+    s.setValue("hints", chk_hints_->isChecked());
+    s.setValue("analysis_sims", spin_analysis_->value());
+    s.setValue("play_sims", spin_play_->value());
+    s.setValue("shallow_sims", spin_shallow_->value());
+    s.setValue("cpuct", spin_cpuct_->value());
+    s.setValue("contempt", spin_contempt_->value());
+    s.setValue("flipped", flipped_);
+    if (!archive_dir_.isEmpty()) s.setValue("archive", archive_dir_);
+    s.setValue("variant", variant_ ? variant_->currentIndex() : 0);
+    s.endGroup();
+}

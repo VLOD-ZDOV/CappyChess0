@@ -820,6 +820,8 @@ class Config:
     # improved policy, Danihelka 2022). Only the stored TARGET changes; move
     # selection stays on visit counts.
     policy_target_mode: str = "visits"
+    gumbel_maxvisit_init: float = 50.0
+    gumbel_value_scale: float = 0.1
     # Mask policy logits to the legal moves stored with each sample. Old samples
     # without the mask keep the legacy full-7000 softmax.
     legal_policy_mask: bool = False
@@ -1064,6 +1066,7 @@ def _make_mcts(net, cfg: Config, device: torch.device, batch_size: int,
         rust_c_puct=cfg.c_puct, trt_inference=cfg.trt_inference,
         rust_fpu=cfg.fpu, policy_temp=cfg.policy_temp,
         dirichlet_eps=cfg.dirichlet_eps,
+        disable_early_stop=(cfg.policy_target_mode == "gumbel"),
     )
 
 
@@ -2129,6 +2132,9 @@ def generate_games(net: nn.Module, cfg: Config, device: torch.device, iteration:
                            seed=None if _seed is None else _seed + g)
              for g in range(n_groups)]
 
+    visit_entropies: List[float] = []
+    cfg._last_visit_entropy = None
+
     def _play_group(g: int, use_full_search: bool) -> None:
         """The search of group g is over: write the positions, play the moves, refill the slots."""
         nonlocal reported
@@ -2179,11 +2185,19 @@ def generate_games(net: nn.Module, cfg: Config, device: torch.device, iteration:
                 if gumbel and game_idx - lo < len(child_stats):
                     c_idx, c_pri, c_vis, c_q = child_stats[game_idx - lo]
                     g_idx, g_val = gumbel_improved_policy(
-                        c_idx, c_pri, c_vis, c_q, root_v_raw)
+                        c_idx, c_pri, c_vis, c_q, root_v_raw,
+                        maxvisit_init=cfg.gumbel_maxvisit_init,
+                        value_scale=cfg.gumbel_value_scale,
+                    )
                     pol_sparse = (
                         np.asarray(g_idx, dtype=np.int16),
                         np.asarray(g_val, dtype=np.float16),
                     )
+                    if keep_position:
+                        pv = np.asarray(pol_val_raw, dtype=np.float64)
+                        pv = pv[pv > 0]
+                        if len(pv) > 0:
+                            visit_entropies.append(float(-np.sum(pv * np.log(pv + 1e-12))))
                 else:
                     pol_sparse = (
                         np.asarray(pol_idx_raw, dtype=np.int16),
@@ -2398,6 +2412,7 @@ def generate_games(net: nn.Module, cfg: Config, device: torch.device, iteration:
     global _LAST_FALSE_RESIGNS, _LAST_RESIGN_VERDICTS
     _LAST_FALSE_RESIGNS = pt_wrong_draw + pt_wrong_win
     _LAST_RESIGN_VERDICTS = pt_verdicts
+    cfg._last_visit_entropy = float(np.mean(visit_entropies)) if visit_entropies else None
     if pt_verdicts > 0:
         wrong = pt_wrong_draw + pt_wrong_win
         print(f"  Сдача: приговоров в доигранных партиях {pt_verdicts} "
@@ -2734,14 +2749,24 @@ def train(cfg: Config = None):
             self.warmup_iters = warmup_iters
             self.base_lr = base_lr
             self.optimizer = optimizer
+            self._T_0 = T_0
+            self._T_mult = T_mult
+            self._eta_min = eta_min
             self._base_lrs = [pg['lr'] for pg in optimizer.param_groups]
-            cosine_on = cosine_on if cosine_on is not None else optimizer
-            self._cosine_base = cosine_on.param_groups[0]['lr']
-            self.cosine = torch.optim.lr_scheduler.CosineAnnealingWarmRestarts(
-                cosine_on, T_0=T_0, T_mult=T_mult, eta_min=eta_min
-            )
-            self._last_lr = [base_lr]
+            self._cosine_on = cosine_on if cosine_on is not None else optimizer
+            self._cosine_base = self._cosine_on.param_groups[0]['lr']
+            self.reset()
+
+        def reset(self):
             self._iter = 0
+            # Restore configured base LRs before building CosineAnnealingWarmRestarts
+            self._apply(1.0)
+            self.cosine = torch.optim.lr_scheduler.CosineAnnealingWarmRestarts(
+                self._cosine_on, T_0=self._T_0, T_mult=self._T_mult, eta_min=self._eta_min
+            )
+            if self.warmup_iters > 0:
+                self._apply(1.0 / self.warmup_iters)
+            self._last_lr = [self.optimizer.param_groups[0]['lr']]
 
         def _apply(self, factor):
             # Each group keeps its own scale — a single shared LR would clobber
@@ -2751,13 +2776,13 @@ def train(cfg: Config = None):
 
         def step(self):
             self._iter += 1
-            if self._iter <= self.warmup_iters:
-                self._apply(self._iter / self.warmup_iters)
+            if self.warmup_iters > 0 and self._iter < self.warmup_iters:
+                self._apply((self._iter + 1) / self.warmup_iters)
             else:
                 # Without restarts lr stays at the floor: the restart at iter754 (x20 lr)
                 # spoiled policy the same way as at iter157.
                 if not self.restarts and self.cosine.T_cur + 1 >= self.cosine.T_i:
-                    self._apply(self.cosine.eta_min / self._cosine_base)
+                    self._apply(self._eta_min / self._cosine_base)
                     self._last_lr = [self.optimizer.param_groups[0]['lr']]
                     return
                 self.cosine.step()
@@ -2772,7 +2797,16 @@ def train(cfg: Config = None):
 
         def load_state_dict(self, sd):
             self.cosine.load_state_dict(sd["cosine"])
+            self.cosine.base_lrs = [self._cosine_base for _ in self.cosine.base_lrs]
+            self.cosine.eta_min = self._eta_min
             self._iter = sd.get("_iter", 0)
+            if self.warmup_iters > 0 and self._iter < self.warmup_iters:
+                self._apply((self._iter + 1) / self.warmup_iters)
+            elif not self.restarts and self.cosine.T_cur + 1 >= self.cosine.T_i:
+                self._apply(self._eta_min / self._cosine_base)
+            else:
+                self._apply(self.cosine.get_last_lr()[0] / self._cosine_base)
+            self._last_lr = [self.optimizer.param_groups[0]['lr']]
 
     def make_scheduler(opt):
         # torch's scheduler type-checks for a real Optimizer, so drive the cosine
@@ -2968,16 +3002,14 @@ def train(cfg: Config = None):
         # LR override only if scheduler is reset or architecture is incompatible.
         # Otherwise we break the cosine cycle phase that expects the current LR.
         if cfg.reset_scheduler or arch_mismatch or "scheduler" not in ckpt:
-            for pg in optimizer.param_groups:
-                pg['lr'] = cfg.learning_rate
+            scheduler.reset()
             print("🔄 Scheduler сброшен (начинается новый косинусный цикл)\n")
         else:
             try:
                 scheduler.load_state_dict(ckpt["scheduler"])
             except Exception as e:
                 print(f"⚠️  Scheduler не загружен ({e}), используем свежий\n")
-                for pg in optimizer.param_groups:
-                    pg['lr'] = cfg.learning_rate
+                scheduler.reset()
 
         # Load EMA if present, OR reset if --reset-ema flag is set
         if ema is not None and "ema" in ckpt:
@@ -3263,11 +3295,15 @@ def train(cfg: Config = None):
         # Fresh data diagnostics
         stats = policy_diversity_stats(samples)
         print_diversity(stats)
+        visit_ent = getattr(cfg, "_last_visit_entropy", None)
+        if cfg.policy_target_mode == "gumbel" and visit_ent is not None:
+            print(f"  🎯 Энтропия визитов (выбор хода): {visit_ent:.3f} nats "
+                  f"(Gumbel-цель: {stats.get('entropy_mean', 0.0):.3f} nats)")
 
-        # Temperature control by policy entropy (nats; normal ~1.5-4.0): raise on
-        # low entropy, relax back toward the configured baseline on healthy
+        # Temperature control by move-selection (visit) entropy (nats; normal ~1.5-4.0):
+        # raise on low entropy, relax back toward the configured baseline on healthy
         # batches (the old one-way decay left temperature stuck near the 2.5 cap).
-        entropy = stats.get('entropy_mean', 2.0)
+        entropy = visit_ent if (cfg.policy_target_mode == "gumbel" and visit_ent is not None) else stats.get('entropy_mean', 2.0)
         if entropy < 1.0:
             cfg.temperature = min(cfg.temperature * 1.25, 2.5)
             print(f"  ⚠️  entropy={entropy:.3f} < 1.0 → temperature→{cfg.temperature:.2f}")
@@ -3540,6 +3576,10 @@ if __name__ == "__main__":
                         help="Policy training target: 'visits' (legacy visit-count "
                              "distribution) or 'gumbel' (completed-Q improved policy, "
                              "stronger at low sim counts). Move selection is unchanged.")
+    parser.add_argument("--gumbel-maxvisit-init", type=float, default=50.0,
+                        help="Gumbel sigma offset maxvisit_init (mctx default 50.0).")
+    parser.add_argument("--gumbel-value-scale",   type=float, default=0.1,
+                        help="Gumbel sigma scale factor value_scale (mctx default 0.1).")
     parser.add_argument("--legal-policy-mask", action="store_true",
                         help="Маскировать policy-logits легальными ходами образца при обучении")
     parser.add_argument("--adjudicate",          action="store_true",
@@ -3755,6 +3795,8 @@ if __name__ == "__main__":
         value_q_weight=args.value_q_weight,
         value_balance=not args.no_value_balance,
         policy_target_mode=args.policy_target,
+        gumbel_maxvisit_init=args.gumbel_maxvisit_init,
+        gumbel_value_scale=args.gumbel_value_scale,
         legal_policy_mask=args.legal_policy_mask,
         adjudicate=args.adjudicate,
         adjudicate_q_gate=args.adjudicate_q_gate,

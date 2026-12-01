@@ -1,0 +1,981 @@
+package com.capablanca.chess
+
+import android.content.Context
+import android.content.Intent
+import android.net.Uri
+import android.os.Build
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateMapOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import com.capablanca.chess.archive.GameArchiveRepository
+import com.capablanca.chess.archive.SavedGame
+import com.capablanca.chess.engine.BookMove
+import com.capablanca.chess.engine.ComputeBackend
+import com.capablanca.chess.engine.MctsController
+import com.capablanca.chess.engine.NativeEngine
+import com.capablanca.chess.engine.OnnxEvaluator
+import com.capablanca.chess.engine.OpeningBookManager
+import com.capablanca.chess.engine.OpeningTrap
+import com.capablanca.chess.engine.PieceOnBoard
+import com.capablanca.chess.engine.PlyReview
+import com.capablanca.chess.engine.PositionState
+import com.capablanca.chess.engine.SearchSnapshot
+import com.capablanca.chess.engine.Variant
+import com.capablanca.chess.multiplayer.BluetoothTransport
+import com.capablanca.chess.multiplayer.ConnectionState
+import com.capablanca.chess.multiplayer.NetMessage
+import com.capablanca.chess.multiplayer.PeerEndpoint
+import com.capablanca.chess.multiplayer.WifiLanTransport
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.util.UUID
+
+enum class AppSection(val title: String) {
+    ANALYSIS("Анализ"),
+    PLAY("Играть"),
+    GAME_REVIEW("Анализировать партию"),
+    BOARD_EDITOR("Редактор доски"),
+    ARCHIVE("Архив игр"),
+    OPENINGS("Опенинг / ловушки"),
+    SETTINGS("Настройки")
+}
+
+enum class PlayMode(val label: String) {
+    ANALYZE("Анализ"),
+    PLAY_WHITE("За белых"),
+    PLAY_BLACK("За чёрных"),
+    FRIEND("С другом")
+}
+
+enum class TransportKind(val label: String) {
+    WIFI("Wi-Fi / Точка"),
+    BLUETOOTH("Bluetooth")
+}
+
+class AppController(private val context: Context) {
+    val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+
+    val evaluator = OnnxEvaluator(context)
+    val bookManager = OpeningBookManager(context)
+    val archiveRepo = GameArchiveRepository(context)
+    val mcts = MctsController(evaluator, scope)
+
+    val wifiTransport = WifiLanTransport(
+        context = context,
+        scope = scope,
+        onState = { st, msg -> onTransportState(TransportKind.WIFI, st, msg) },
+        onPeers = { list -> scope.launch { discoveredWifiPeers = list } },
+        onMessage = { msg -> scope.launch { handleRemoteMessage(msg) } }
+    )
+    val btTransport = BluetoothTransport(
+        context = context,
+        scope = scope,
+        onState = { st, msg -> onTransportState(TransportKind.BLUETOOTH, st, msg) },
+        onPeers = { list -> scope.launch { discoveredBtPeers = list } },
+        onMessage = { msg -> scope.launch { handleRemoteMessage(msg) } }
+    )
+
+    // Navigation & top-level state
+    var currentSection by mutableStateOf(AppSection.ANALYSIS)
+
+    // Board & game state
+    var variant by mutableStateOf(Variant.CAPABLANCA)
+        private set
+    var customStartFen by mutableStateOf("")
+        private set
+    var playMode by mutableStateOf(PlayMode.ANALYZE)
+        private set
+    var movesInt by mutableStateOf<List<Int>>(emptyList())
+        private set
+    var movesUci by mutableStateOf<List<String>>(emptyList())
+        private set
+    var moveMarks by mutableStateOf<List<String>>(emptyList())
+        private set
+    var cursorPly by mutableIntStateOf(0)
+        private set
+    var flipped by mutableStateOf(false)
+
+    var pieces by mutableStateOf<List<PieceOnBoard>>(emptyList())
+        private set
+    var legalMoves by mutableStateOf(IntArray(0))
+        private set
+    var posState by mutableStateOf(PositionState(true, 0, false, false, -1, 0, 0f, 0f))
+        private set
+    var bookMoves by mutableStateOf<List<BookMove>>(emptyList())
+        private set
+    var openingTraps by mutableStateOf<List<OpeningTrap>>(emptyList())
+        private set
+
+    // Engine settings
+    var selectedBackend by mutableStateOf(ComputeBackend.AUTO)
+        private set
+    var activeBackendText by mutableStateOf("загрузка сети…")
+        private set
+    var netReady by mutableStateOf(false)
+        private set
+    var cpuThreads by mutableIntStateOf(4)
+        private set
+    var playNodes by mutableIntStateOf(400)
+    var analyzeMaxSims by mutableIntStateOf(2400)
+    var reviewNodesPerPly by mutableIntStateOf(160)
+    var cpuct by mutableFloatStateOf(1.745f)
+    var contempt by mutableFloatStateOf(0f)
+    var showHintsWhenPlaying by mutableStateOf(false)
+    var autoSavePlayedGames by mutableStateOf(true)
+
+    var analyzing by mutableStateOf(false)
+        private set
+    var engineThinking by mutableStateOf(false)
+        private set
+    var currentSnapshot by mutableStateOf(SearchSnapshot())
+        private set
+    val evalsByPly = mutableStateMapOf<Int, Float>()
+    val reviewsByPly = mutableStateMapOf<Int, PlyReview>()
+
+    var reviewRunning by mutableStateOf(false)
+        private set
+    var reviewProgressText by mutableStateOf("")
+        private set
+    private var reviewJob: Job? = null
+
+    var savedGames by mutableStateOf<List<SavedGame>>(emptyList())
+        private set
+    var statusMessage by mutableStateOf("Готово — нажмите «Анализ» или выберите режим")
+        private set
+    private var currentGameSavedId: String? = null
+
+    var gameOutcomePgn by mutableStateOf<String?>(null)
+        private set
+    var gameOutcomeReason by mutableStateOf("")
+        private set
+    var showGameOverDialog by mutableStateOf(false)
+        private set
+
+    fun dismissGameOverDialog() {
+        showGameOverDialog = false
+    }
+
+    private fun clearGameOutcome() {
+        gameOutcomePgn = null
+        gameOutcomeReason = ""
+        showGameOverDialog = false
+    }
+
+    private fun markGameFinished(result: Int, reason: String, showDialog: Boolean = true) {
+        gameOutcomePgn = when {
+            result > 0 -> "1-0"
+            result < 0 -> "0-1"
+            else -> "½-½"
+        }
+        gameOutcomeReason = reason
+        if (showDialog && currentSection == AppSection.PLAY) {
+            showGameOverDialog = true
+        }
+    }
+
+    // Multiplayer state
+    var activeTransport by mutableStateOf(TransportKind.WIFI)
+    var connState by mutableStateOf(ConnectionState.IDLE)
+        private set
+    var connStatus by mutableStateOf("Не подключено")
+        private set
+    var discoveredWifiPeers by mutableStateOf<List<PeerEndpoint>>(emptyList())
+        private set
+    var discoveredBtPeers by mutableStateOf<List<PeerEndpoint>>(emptyList())
+        private set
+    var localPlaysWhiteInMp by mutableStateOf(true)
+    var remotePeerName by mutableStateOf("Друг")
+        private set
+    var pendingDrawOffer by mutableStateOf(false)
+        private set
+    var friendIsHost by mutableStateOf(true)
+        private set
+    private var activeNetTransport: TransportKind? = null
+
+    val effectiveStartFen: String
+        get() = customStartFen.ifBlank { variant.startFen }
+
+    init {
+        scope.launch {
+            withContext(Dispatchers.IO) {
+                bookManager.init()
+                savedGames = archiveRepo.loadAll()
+            }
+            refreshPosition()
+            reloadTraps()
+            // Load ONNX model without auto-starting search (search starts only on user tap)
+            loadNetwork(selectedBackend, cpuThreads)
+        }
+    }
+
+    fun loadNetwork(backend: ComputeBackend, threads: Int = cpuThreads) {
+        selectedBackend = backend
+        cpuThreads = threads.coerceIn(1, 8)
+        mcts.stop()
+        analyzing = false
+        netReady = false
+        activeBackendText = "загрузка ${backend.label}…"
+        scope.launch {
+            val res = withContext(Dispatchers.IO) {
+                evaluator.ensureLoaded(backend, cpuThreads) { msg ->
+                    scope.launch { activeBackendText = msg }
+                }
+            }
+            res.onSuccess { desc ->
+                netReady = true
+                activeBackendText = desc
+                statusMessage = "Сеть готова ($desc). Нажмите «Анализ» для расчёта"
+            }.onFailure { err ->
+                netReady = false
+                activeBackendText = "ошибка: ${err.message ?: "unknown"}"
+                statusMessage = "Ошибка сети: ${err.message}"
+            }
+        }
+    }
+
+    fun reloadTraps(minGames: Int = 25, minWinPct: Int = 62) {
+        val v = variant
+        scope.launch {
+            openingTraps = withContext(Dispatchers.IO) {
+                bookManager.findTraps(v, minGames, minWinPct)
+            }
+        }
+    }
+
+    fun setVariantAndReset(v: Variant) {
+        variant = v
+        customStartFen = ""
+        newGame()
+        reloadTraps()
+    }
+
+    fun startFromCustomFen(fen: String, mode: PlayMode, section: AppSection) {
+        if (!NativeEngine.validateFen(fen)) {
+            statusMessage = "Некорректный FEN (нужны оба короля и верная разметка 10×8)"
+            return
+        }
+        stopAllSearch()
+        customStartFen = fen
+        movesInt = emptyList()
+        movesUci = emptyList()
+        moveMarks = emptyList()
+        cursorPly = 0
+        currentSnapshot = SearchSnapshot()
+        evalsByPly.clear()
+        reviewsByPly.clear()
+        currentGameSavedId = null
+        clearGameOutcome()
+        playMode = mode
+        if (mode == PlayMode.PLAY_BLACK) flipped = true
+        else if (mode == PlayMode.PLAY_WHITE) flipped = false
+        mcts.clearTree()
+        refreshPosition()
+        currentSection = section
+        maybeTriggerTurnAction()
+    }
+
+    fun openOpeningLine(ucis: List<String>, targetSection: AppSection = AppSection.ANALYSIS) {
+        stopAllSearch()
+        customStartFen = ""
+        val ints = mutableListOf<Int>()
+        val validUcis = mutableListOf<String>()
+        val marks = mutableListOf<String>()
+        val fen = effectiveStartFen
+        for (u in ucis) {
+            val arr = ints.toIntArray()
+            val mv = NativeEngine.parseUci(arr, fen, u)
+            if (mv == 0) break
+            marks.add(NativeEngine.moveCheckMark(arr, fen, mv))
+            ints.add(mv)
+            validUcis.add(u)
+        }
+        playMode = PlayMode.ANALYZE
+        movesInt = ints
+        movesUci = validUcis
+        moveMarks = marks
+        cursorPly = ints.size
+        evalsByPly.clear()
+        reviewsByPly.clear()
+        currentSnapshot = SearchSnapshot()
+        currentGameSavedId = null
+        clearGameOutcome()
+        mcts.clearTree()
+        refreshPosition()
+        currentSection = targetSection
+        statusMessage = "Открыт вариант (${ints.size} полуходов)"
+    }
+
+    fun startPlayVsAi(asWhite: Boolean, v: Variant = variant) {
+        if (variant != v || customStartFen.isNotEmpty()) {
+            variant = v
+            customStartFen = ""
+        }
+        playMode = if (asWhite) PlayMode.PLAY_WHITE else PlayMode.PLAY_BLACK
+        flipped = !asWhite
+        newGame(keepMode = true)
+        currentSection = AppSection.PLAY
+    }
+
+    fun navigateTo(section: AppSection) {
+        if (currentSection == section) return
+        stopAllSearch()
+        if (section == AppSection.ANALYSIS) {
+            playMode = PlayMode.ANALYZE
+        }
+        currentSection = section
+    }
+
+    fun switchToAnalyzeMode() {
+        stopAllSearch()
+        playMode = PlayMode.ANALYZE
+        currentSection = AppSection.ANALYSIS
+    }
+
+    fun newGame(keepMode: Boolean = true) {
+        stopAllSearch()
+        movesInt = emptyList()
+        movesUci = emptyList()
+        moveMarks = emptyList()
+        cursorPly = 0
+        currentSnapshot = SearchSnapshot()
+        evalsByPly.clear()
+        reviewsByPly.clear()
+        currentGameSavedId = null
+        pendingDrawOffer = false
+        clearGameOutcome()
+        mcts.clearTree()
+        if (!keepMode) playMode = PlayMode.ANALYZE
+        refreshPosition()
+        maybeTriggerTurnAction()
+    }
+
+    fun loadSavedGame(game: SavedGame, targetSection: AppSection = AppSection.ANALYSIS) {
+        stopAllSearch()
+        variant = if (game.variantId == Variant.GOTHIC.id) Variant.GOTHIC else Variant.CAPABLANCA
+        customStartFen = game.startFen
+        playMode = PlayMode.ANALYZE
+        val fen = effectiveStartFen
+        val builtMarks = ArrayList<String>(game.movesInt.size)
+        val prefix = ArrayList<Int>(game.movesInt.size)
+        for (mv in game.movesInt) {
+            builtMarks.add(NativeEngine.moveCheckMark(prefix.toIntArray(), fen, mv))
+            prefix.add(mv)
+        }
+        movesInt = game.movesInt
+        movesUci = if (game.movesUci.size == game.movesInt.size) {
+            game.movesUci
+        } else {
+            game.movesInt.map { NativeEngine.moveUci(it) }
+        }
+        moveMarks = builtMarks
+        cursorPly = movesInt.size
+        evalsByPly.clear()
+        reviewsByPly.clear()
+        currentSnapshot = SearchSnapshot()
+        currentGameSavedId = game.id
+        gameOutcomePgn = game.resultPgn.ifBlank { null }
+        gameOutcomeReason = game.termText
+        showGameOverDialog = false
+        mcts.clearTree()
+        refreshPosition()
+        currentSection = targetSection
+        statusMessage = "Загружена партия: ${game.whiteName} — ${game.blackName}"
+    }
+
+    fun importMovesText(text: String, targetSection: AppSection = AppSection.GAME_REVIEW): Boolean {
+        val tokens = text.replace(Regex("\\{[^}]*\\}"), " ")
+            .split(Regex("\\s+"))
+            .map { it.trim().trimEnd('.').substringAfterLast('.').lowercase() }
+            .filter { it.matches(Regex("^[a-j][1-8][a-j][1-8][nbrqac]?$")) }
+        if (tokens.isEmpty()) {
+            statusMessage = "Не найдено UCI-ходов (пример: e2e4 e7e5)"
+            return false
+        }
+        stopAllSearch()
+        customStartFen = ""
+        val fen = effectiveStartFen
+        val ints = mutableListOf<Int>()
+        val ucis = mutableListOf<String>()
+        val marks = mutableListOf<String>()
+        for (t in tokens) {
+            val arr = ints.toIntArray()
+            val mv = NativeEngine.parseUci(arr, fen, t)
+            if (mv == 0) break
+            marks.add(NativeEngine.moveCheckMark(arr, fen, mv))
+            ints.add(mv)
+            ucis.add(t)
+        }
+        if (ints.isEmpty()) {
+            statusMessage = "Ходы не подходят для ${variant.displayName}"
+            return false
+        }
+        playMode = PlayMode.ANALYZE
+        movesInt = ints
+        movesUci = ucis
+        moveMarks = marks
+        cursorPly = ints.size
+        evalsByPly.clear()
+        reviewsByPly.clear()
+        currentGameSavedId = null
+        clearGameOutcome()
+        mcts.clearTree()
+        refreshPosition()
+        currentSection = targetSection
+        statusMessage = "Импортировано ${ints.size} полуходов"
+        return true
+    }
+
+    fun seekPly(ply: Int) {
+        val target = ply.coerceIn(0, movesInt.size)
+        if (target == cursorPly) return
+        val wasAnalyzing = analyzing
+        stopAllSearch()
+        cursorPly = target
+        currentSnapshot = SearchSnapshot()
+        refreshPosition()
+        if (wasAnalyzing && currentSection == AppSection.ANALYSIS) startAnalysis()
+    }
+
+    fun playMove(moveInt: Int, fromRemote: Boolean = false) {
+        if (!legalMoves.contains(moveInt)) return
+        if (!fromRemote && playMode == PlayMode.FRIEND && !isLocalHumanTurn()) return
+        val wasAnalyzing = analyzing
+        stopAllSearch()
+
+        val truncatedInt = movesInt.take(cursorPly).toMutableList()
+        val truncatedUci = movesUci.take(cursorPly).toMutableList()
+        val truncatedMarks = moveMarks.take(cursorPly).toMutableList()
+
+        evalsByPly.keys.filter { it > cursorPly }.forEach {
+            evalsByPly.remove(it)
+            reviewsByPly.remove(it)
+        }
+
+        val prefixArr = truncatedInt.toIntArray()
+        val fen = effectiveStartFen
+        val mark = NativeEngine.moveCheckMark(prefixArr, fen, moveInt)
+        val uci = NativeEngine.moveUci(moveInt)
+        truncatedInt.add(moveInt)
+        truncatedUci.add(uci)
+        truncatedMarks.add(mark)
+
+        movesInt = truncatedInt
+        movesUci = truncatedUci
+        moveMarks = truncatedMarks
+        cursorPly = truncatedInt.size
+        currentSnapshot = SearchSnapshot()
+        pendingDrawOffer = false
+
+        refreshPosition()
+
+        if (!fromRemote && playMode == PlayMode.FRIEND && connState == ConnectionState.CONNECTED) {
+            currentTransport()?.send(NetMessage.Move(uci))
+        }
+
+        if (posState.isOver) {
+            val reason = drawOrMateReason()
+            val resInt = posState.result.toInt()
+            markGameFinished(resInt, reason)
+            if (autoSavePlayedGames) {
+                autoSaveFinishedGame(
+                    result = resInt,
+                    termText = reason
+                )
+            }
+        } else {
+            if (wasAnalyzing && playMode == PlayMode.ANALYZE && currentSection == AppSection.ANALYSIS) {
+                startAnalysis()
+            } else {
+                maybeTriggerTurnAction()
+            }
+        }
+    }
+
+    fun resignCurrentGame() {
+        if (movesInt.isEmpty()) return
+        stopAllSearch()
+        val loserSide = when (playMode) {
+            PlayMode.PLAY_WHITE -> 0
+            PlayMode.PLAY_BLACK -> 1
+            PlayMode.FRIEND -> if (localPlaysWhiteInMp) 0 else 1
+            PlayMode.ANALYZE -> posState.side
+        }
+        val res = if (loserSide == 0) -1 else 1
+        if (playMode == PlayMode.FRIEND && connState == ConnectionState.CONNECTED) {
+            currentTransport()?.send(NetMessage.Resign)
+        }
+        markGameFinished(res, "сдача")
+        autoSaveFinishedGame(result = res, termText = "сдача", force = true)
+        statusMessage = if (res > 0) "Партия завершена: 1-0 (сдача)" else "Партия завершена: 0-1 (сдача)"
+    }
+
+    fun isBoardInteractive(): Boolean {
+        if (reviewRunning) return false
+        if (currentSection == AppSection.ANALYSIS) return !posState.isOver
+        if (posState.isOver || gameOutcomePgn != null) return false
+        return when (playMode) {
+            PlayMode.ANALYZE -> true
+            PlayMode.PLAY_WHITE -> cursorPly == movesInt.size && posState.side == 0 && !engineThinking
+            PlayMode.PLAY_BLACK -> cursorPly == movesInt.size && posState.side == 1 && !engineThinking
+            PlayMode.FRIEND -> cursorPly == movesInt.size && isLocalHumanTurn() && connState == ConnectionState.CONNECTED
+        }
+    }
+
+    fun isLocalHumanTurn(): Boolean {
+        val side = posState.side
+        return if (localPlaysWhiteInMp) side == 0 else side == 1
+    }
+
+    fun shouldShowEngineHints(): Boolean {
+        if (currentSection == AppSection.GAME_REVIEW || currentSection == AppSection.ANALYSIS) return true
+        if (playMode == PlayMode.FRIEND) return false
+        return showHintsWhenPlaying
+    }
+
+    fun toggleAnalysis() {
+        if (analyzing) stopAllSearch() else startAnalysis()
+    }
+
+    fun startAnalysis() {
+        if (!netReady || reviewRunning) return
+        stopAllSearch()
+        analyzing = true
+        val prefix = movesInt.take(cursorPly).toIntArray()
+        val fen = effectiveStartFen
+        val targetPly = cursorPly
+        mcts.startSearch(
+            moves = prefix,
+            startFen = fen,
+            maxSims = analyzeMaxSims,
+            batchSize = 8,
+            cpuct = cpuct,
+            contempt = contempt,
+            onSnapshot = { snap ->
+                scope.launch {
+                    if (cursorPly == targetPly) {
+                        currentSnapshot = snap
+                        if (snap.sims > 0 || snap.gameOver) {
+                            evalsByPly[targetPly] = MctsController.snapshotWhitePct(snap)
+                        }
+                        if (snap.finished) analyzing = false
+                    }
+                }
+            },
+            onError = { err ->
+                scope.launch {
+                    analyzing = false
+                    statusMessage = "Ошибка анализа: $err"
+                }
+            }
+        )
+    }
+
+    fun stopAllSearch() {
+        mcts.stop()
+        analyzing = false
+        engineThinking = false
+        reviewJob?.cancel()
+        reviewJob = null
+        reviewRunning = false
+    }
+
+    private fun maybeTriggerTurnAction() {
+        if (currentSection != AppSection.PLAY) return
+        if (posState.isOver) return
+        when (playMode) {
+            PlayMode.PLAY_WHITE, PlayMode.PLAY_BLACK -> {
+                val aiSide = if (playMode == PlayMode.PLAY_WHITE) 1 else 0
+                if (cursorPly == movesInt.size && posState.side == aiSide && netReady) {
+                    requestAiMove()
+                }
+            }
+            PlayMode.ANALYZE, PlayMode.FRIEND -> Unit
+        }
+    }
+
+    private fun requestAiMove() {
+        if (!netReady || engineThinking) return
+        engineThinking = true
+        statusMessage = "Сеть думает ($playNodes узл.)…"
+        val prefix = movesInt.toIntArray()
+        val fen = effectiveStartFen
+        scope.launch {
+            try {
+                val snap = mcts.searchOnce(
+                    moves = prefix,
+                    startFen = fen,
+                    sims = playNodes,
+                    batchSize = 8,
+                    cpuct = cpuct,
+                    contempt = contempt
+                )
+                engineThinking = false
+                if (playMode != PlayMode.PLAY_WHITE && playMode != PlayMode.PLAY_BLACK) return@launch
+                evalsByPly[prefix.size] = MctsController.snapshotWhitePct(snap)
+                if (showHintsWhenPlaying) currentSnapshot = snap
+                val best = snap.moves.firstOrNull()?.move ?: legalMoves.firstOrNull()
+                if (best != null && cursorPly == prefix.size) {
+                    playMove(best)
+                    statusMessage = "Ход сети: ${NativeEngine.moveUci(best)} (${snap.sims} узл., ${snap.nps} nps)"
+                }
+            } catch (t: Throwable) {
+                engineThinking = false
+                statusMessage = "Ошибка хода сети: ${t.message}"
+            }
+        }
+    }
+
+    fun openPositionInAnalysis(ply: Int) {
+        stopAllSearch()
+        playMode = PlayMode.ANALYZE
+        seekPly(ply)
+        currentSection = AppSection.ANALYSIS
+        if (netReady) startAnalysis()
+    }
+
+    fun openGameReviewAndAnalyze() {
+        showGameOverDialog = false
+        stopAllSearch()
+        playMode = PlayMode.ANALYZE
+        currentSection = AppSection.GAME_REVIEW
+        if (netReady && movesInt.isNotEmpty() && reviewsByPly.isEmpty()) {
+            startFullGameReview()
+        }
+    }
+
+    fun startFullGameReview() {
+        if (!netReady || movesInt.isEmpty() || reviewRunning) return
+        stopAllSearch()
+        playMode = PlayMode.ANALYZE
+        reviewRunning = true
+        reviewsByPly.clear()
+        reviewProgressText = "Подготовка разбора…"
+        val gameMoves = movesInt.toIntArray()
+        val fen = effectiveStartFen
+        reviewJob = scope.launch {
+            try {
+                val res = mcts.reviewFullGame(
+                    moves = gameMoves,
+                    startFen = fen,
+                    simsPerPly = reviewNodesPerPly
+                ) { done, total, ply, whitePct, _ ->
+                    scope.launch {
+                        evalsByPly[ply] = whitePct
+                        reviewProgressText = "Разбор: $done / $total поз."
+                    }
+                }
+                reviewsByPly.putAll(res)
+                val mistakes = res.values.count { it.nag.isNotEmpty() }
+                val avgDrop = if (res.isNotEmpty()) res.values.map { it.winDropPct }.average() else 0.0
+                reviewProgressText = "Готово · неточностей: $mistakes · ср. потеря: ${String.format("%.1f%%", avgDrop)}"
+                statusMessage = reviewProgressText
+            } catch (_: Throwable) {
+                reviewProgressText = "Разбор остановлен"
+            } finally {
+                reviewRunning = false
+            }
+        }
+    }
+
+    fun saveCurrentGameManually(resultOverride: Int? = null) {
+        if (movesInt.isEmpty()) {
+            statusMessage = "Нет ходов для сохранения"
+            return
+        }
+        val res = resultOverride ?: if (posState.isOver) posState.result.toInt() else {
+            val lastEval = evalsByPly[movesInt.size] ?: 50f
+            when {
+                lastEval >= 62f -> 1
+                lastEval <= 38f -> -1
+                else -> 0
+            }
+        }
+        autoSaveFinishedGame(res, if (posState.isOver) drawOrMateReason() else "сохранено вручную", force = true)
+    }
+
+    private fun autoSaveFinishedGame(result: Int, termText: String, force: Boolean = false) {
+        if (movesInt.isEmpty()) return
+        val id = currentGameSavedId ?: UUID.randomUUID().toString()
+        currentGameSavedId = id
+        val (wName, bName, src) = when (playMode) {
+            PlayMode.PLAY_WHITE -> Triple("Игрок", "CapablancaNet", "vs_ai")
+            PlayMode.PLAY_BLACK -> Triple("CapablancaNet", "Игрок", "vs_ai")
+            PlayMode.FRIEND -> {
+                val me = Build.MODEL.take(18)
+                val tp = if (activeNetTransport == TransportKind.BLUETOOTH) "vs_friend_bt" else "vs_friend_wifi"
+                if (localPlaysWhiteInMp) Triple(me, remotePeerName, tp) else Triple(remotePeerName, me, tp)
+            }
+            PlayMode.ANALYZE -> Triple("Анализ Б", "Анализ Ч", "analysis")
+        }
+        val game = SavedGame(
+            id = id,
+            createdAtMs = System.currentTimeMillis(),
+            variantId = variant.id,
+            startFen = customStartFen,
+            whiteName = wName,
+            blackName = bName,
+            result = result,
+            termText = termText,
+            sourceTag = src,
+            movesInt = movesInt,
+            movesUci = movesUci,
+            exported = false
+        )
+        scope.launch {
+            savedGames = withContext(Dispatchers.IO) { archiveRepo.saveGame(game) }
+            refreshBookOnly()
+            if (force) statusMessage = "Партия сохранена в архив (${game.resultPgn})"
+        }
+    }
+
+    fun deleteSavedGame(id: String) {
+        scope.launch {
+            savedGames = withContext(Dispatchers.IO) { archiveRepo.deleteGame(id) }
+            refreshBookOnly()
+        }
+    }
+
+    fun shareExportedPgn(onlyUnexported: Boolean) {
+        val list = if (onlyUnexported) savedGames.filter { !it.exported } else savedGames
+        if (list.isEmpty()) {
+            statusMessage = "Нет партий для выгрузки"
+            return
+        }
+        scope.launch {
+            val (file, uri) = withContext(Dispatchers.IO) { archiveRepo.writeExportFile(list) }
+            savedGames = withContext(Dispatchers.IO) { archiveRepo.markExported(list.map { it.id }.toSet()) }
+            val intent = Intent(Intent.ACTION_SEND).apply {
+                type = "application/x-chess-pgn"
+                putExtra(Intent.EXTRA_STREAM, uri)
+                putExtra(Intent.EXTRA_SUBJECT, "Capablanca Archive Export (${list.size} games)")
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            val chooser = Intent.createChooser(intent, "Выгрузить ${list.size} парт. (${file.name})")
+            chooser.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            context.startActivity(chooser)
+            statusMessage = "Выгружено ${list.size} парт. в ${file.name}"
+        }
+    }
+
+    fun writePgnToUri(uri: Uri, onlyUnexported: Boolean) {
+        val list = if (onlyUnexported) savedGames.filter { !it.exported } else savedGames
+        if (list.isEmpty()) {
+            statusMessage = "Нет партий для сохранения"
+            return
+        }
+        scope.launch {
+            val text = withContext(Dispatchers.IO) { archiveRepo.buildPgnText(list) }
+            withContext(Dispatchers.IO) {
+                context.contentResolver.openOutputStream(uri)?.use { out ->
+                    out.write(text.toByteArray(Charsets.UTF_8))
+                }
+            }
+            savedGames = withContext(Dispatchers.IO) { archiveRepo.markExported(list.map { it.id }.toSet()) }
+            statusMessage = "Сохранено ${list.size} парт. в PGN (готово для import_pgn.py)"
+        }
+    }
+
+    private fun currentTransport() = when (activeNetTransport ?: activeTransport) {
+        TransportKind.WIFI -> wifiTransport
+        TransportKind.BLUETOOTH -> btTransport
+    }
+
+    fun hostGame(kind: TransportKind, hostAsWhite: Boolean) {
+        disconnectFriend()
+        activeTransport = kind
+        activeNetTransport = kind
+        friendIsHost = true
+        localPlaysWhiteInMp = hostAsWhite
+        if (kind == TransportKind.WIFI) wifiTransport.startHost() else btTransport.startHost()
+    }
+
+    fun discoverPeers(kind: TransportKind) {
+        activeTransport = kind
+        if (kind == TransportKind.WIFI) wifiTransport.startDiscovery() else btTransport.startDiscovery()
+    }
+
+    fun joinPeer(kind: TransportKind, endpointId: String) {
+        disconnectFriend()
+        activeTransport = kind
+        activeNetTransport = kind
+        friendIsHost = false
+        if (kind == TransportKind.WIFI) wifiTransport.connectTo(endpointId) else btTransport.connectTo(endpointId)
+    }
+
+    fun disconnectFriend() {
+        wifiTransport.disconnect()
+        btTransport.disconnect()
+        connState = ConnectionState.IDLE
+        connStatus = "Отключено"
+        pendingDrawOffer = false
+    }
+
+    fun offerDrawFriend() {
+        if (connState == ConnectionState.CONNECTED) {
+            currentTransport()?.send(NetMessage.DrawOffer)
+            statusMessage = "Предложение ничьей отправлено"
+        }
+    }
+
+    fun acceptDrawFriend() {
+        if (connState == ConnectionState.CONNECTED) {
+            currentTransport()?.send(NetMessage.DrawAccept)
+            pendingDrawOffer = false
+            markGameFinished(0, "согласие на ничью")
+            autoSaveFinishedGame(0, "согласие на ничью", force = true)
+            statusMessage = "Ничья по соглашению"
+        }
+    }
+
+    fun startNewFriendMatch() {
+        if (connState != ConnectionState.CONNECTED) return
+        localPlaysWhiteInMp = !localPlaysWhiteInMp
+        playMode = PlayMode.FRIEND
+        flipped = !localPlaysWhiteInMp
+        customStartFen = ""
+        newGame(keepMode = true)
+        currentTransport()?.send(NetMessage.NewGame(variant.id, hostPlaysWhite = localPlaysWhiteInMp))
+    }
+
+    private fun onTransportState(kind: TransportKind, state: ConnectionState, message: String) {
+        scope.launch {
+            activeNetTransport = kind
+            connState = state
+            connStatus = message
+            if (state == ConnectionState.CONNECTED) {
+                playMode = PlayMode.FRIEND
+                customStartFen = ""
+                if (friendIsHost) {
+                    flipped = !localPlaysWhiteInMp
+                    newGame(keepMode = true)
+                    currentTransport()?.send(
+                        NetMessage.Hello(Build.MODEL.take(18), variant.id, localPlaysWhiteInMp)
+                    )
+                } else {
+                    currentTransport()?.send(
+                        NetMessage.Hello(Build.MODEL.take(18), variant.id, true)
+                    )
+                }
+                currentSection = AppSection.PLAY
+            }
+        }
+    }
+
+    private fun handleRemoteMessage(msg: NetMessage) {
+        when (msg) {
+            is NetMessage.Hello -> {
+                remotePeerName = msg.peerName.ifBlank { "Друг" }
+                if (!friendIsHost) {
+                    variant = if (msg.variantId == Variant.GOTHIC.id) Variant.GOTHIC else Variant.CAPABLANCA
+                    customStartFen = ""
+                    localPlaysWhiteInMp = !msg.hostPlaysWhite
+                    flipped = !localPlaysWhiteInMp
+                    playMode = PlayMode.FRIEND
+                    newGame(keepMode = true)
+                }
+                currentSection = AppSection.PLAY
+                statusMessage = "Игра с $remotePeerName (${if (localPlaysWhiteInMp) "белые" else "чёрные"})"
+            }
+            is NetMessage.Move -> {
+                val mv = NativeEngine.parseUci(movesInt.toIntArray(), effectiveStartFen, msg.uci)
+                if (mv != 0) playMove(mv, fromRemote = true)
+            }
+            NetMessage.Resign -> {
+                val res = if (localPlaysWhiteInMp) 1 else -1
+                markGameFinished(res, "сдача соперника")
+                autoSaveFinishedGame(res, "сдача соперника", force = true)
+                statusMessage = "$remotePeerName сдался!"
+            }
+            NetMessage.DrawOffer -> {
+                pendingDrawOffer = true
+                statusMessage = "$remotePeerName предлагает ничью"
+            }
+            NetMessage.DrawAccept -> {
+                pendingDrawOffer = false
+                markGameFinished(0, "согласие на ничью")
+                autoSaveFinishedGame(0, "согласие на ничью", force = true)
+                statusMessage = "Соперник принял ничью"
+            }
+            is NetMessage.NewGame -> {
+                variant = if (msg.variantId == Variant.GOTHIC.id) Variant.GOTHIC else Variant.CAPABLANCA
+                customStartFen = ""
+                localPlaysWhiteInMp = !msg.hostPlaysWhite
+                flipped = !localPlaysWhiteInMp
+                playMode = PlayMode.FRIEND
+                newGame(keepMode = true)
+                statusMessage = "Новая партия с $remotePeerName"
+            }
+        }
+    }
+
+    private fun refreshPosition() {
+        val prefix = movesInt.take(cursorPly).toIntArray()
+        val fen = effectiveStartFen
+        pieces = NativeEngine.pieces(prefix, fen)
+        legalMoves = NativeEngine.legalMoves(prefix, fen)
+        posState = NativeEngine.positionState(prefix, fen)
+        bookMoves = bookManager.lookup(prefix, variant, customStartFen, savedGames)
+    }
+
+    private fun refreshBookOnly() {
+        val prefix = movesInt.take(cursorPly).toIntArray()
+        bookMoves = bookManager.lookup(prefix, variant, customStartFen, savedGames)
+    }
+
+    fun scoreLabelForCurrent(): String {
+        if (posState.isOver) {
+            return when {
+                posState.result > 0.5f -> "1-0"
+                posState.result < -0.5f -> "0-1"
+                else -> "½-½"
+            }
+        }
+        val pct = currentEvalWhitePct()
+        return if (currentSnapshot.sims > 0) {
+            val qWhite = if (currentSnapshot.stm == 0) currentSnapshot.rootQ else -currentSnapshot.rootQ
+            "${pct.toInt()}% (${String.format("%+.2f", qWhite)})"
+        } else {
+            "${pct.toInt()}%"
+        }
+    }
+
+    fun currentEvalWhitePct(): Float {
+        if (posState.isOver) {
+            return when {
+                posState.result > 0.5f -> 100f
+                posState.result < -0.5f -> 0f
+                else -> 50f
+            }
+        }
+        return evalsByPly[cursorPly] ?: 50f
+    }
+
+    private fun drawOrMateReason(): String {
+        if (!posState.isOver) return ""
+        if (posState.result != 0f) return "мат"
+        return when (posState.drawReason) {
+            0 -> "пат"
+            1 -> "50 ходов"
+            2 -> "троекратное повторение"
+            3 -> "недостаток материала"
+            else -> "ничья"
+        }
+    }
+
+    fun release() {
+        stopAllSearch()
+        disconnectFriend()
+        mcts.release()
+        bookManager.close()
+        evaluator.close()
+        scope.cancel()
+    }
+}

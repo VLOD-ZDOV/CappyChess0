@@ -1,0 +1,76 @@
+# Native Qt6 frontend
+
+C++20 + Qt6 Widgets frontend for the Capablanca network. It replaces the Python
+GUI for end users: one native binary, no Python, no PyTorch. The rules come from
+the same Rust engine the training loop uses (through a small C ABI), and the
+search is a port of `gui.py:SearchThread`, so analysis results match.
+
+## What is here
+
+| File | Purpose |
+| --- | --- |
+| `src/main.cpp` | entry point, theme, headless `--shot` mode |
+| `src/mainwindow.*` | tabs, search control, play modes, settings |
+| `src/boardwidget.*` | 10x8 board, vector piece glyphs, arrows, clicks |
+| `src/analysispanel.*` | ranked move list, eval bar |
+| `src/search.*` | MCTS: transposition merging, tree reuse, virtual loss |
+| `src/net.*` | ONNX Runtime session, batched inference |
+| `src/engine.*` | RAII wrapper over `include/capablanca.h` |
+| `src/netsync.*` | newest release `.onnx` from GitHub + SHA256 check |
+| `src/trainertab.*` | training dashboard: presets, live log, loss chart |
+| `include/capablanca.h` | C ABI, mirrored by `rust_engine/src/capi.rs` |
+| `install.sh`, `install.ps1` | one-line installers (release bundle) |
+| `package-linux.sh` | builds the release directory |
+
+## Build (Linux)
+
+Qt6 (6.5+), CMake 3.21+, a Rust toolchain and ONNX Runtime headers/library.
+
+```bash
+# ONNX Runtime: the NuGet package ships headers + libs
+curl -fLo ort.nupkg https://api.nuget.org/v3-flatcontainer/microsoft.ml.onnxruntime.gpu.linux/1.24.4/microsoft.ml.onnxruntime.gpu.linux.1.24.4.nupkg
+unzip -q ort.nupkg 'buildTransitive/native/include/*' 'runtimes/linux-x64/native/*'
+# then point CMake at a directory with include/ and lib/
+
+cmake -S native -B /tmp/cb-gui -DCMAKE_BUILD_TYPE=Release \
+      -DONNXRUNTIME_ROOT=/path/to/ort
+cmake --build /tmp/cb-gui -j4
+/tmp/cb-gui/capablanca-gui
+```
+
+CMake runs `cargo build --release --no-default-features --features capi` for the
+engine. The `python` feature (pyo3) must stay off: otherwise the static library
+references Python symbols and the binary cannot link.
+
+The GUI looks for the network in this order: `capablanca.onnx` next to the
+binary, the path saved in the settings, then the download button on the
+Settings tab.
+
+## Headless checks
+
+```bash
+QT_QPA_PLATFORM=offscreen CB_SHOT_DELAY=8000 ./capablanca-gui --shot /tmp/shot.png
+QT_QPA_PLATFORM=offscreen ./capablanca-gui --tab training --shot /tmp/train.png
+```
+
+`--tab analysis|training|settings` selects the tab, `CB_SHOT_DELAY` waits that
+many milliseconds (needed when the first search has to run), and the process
+exits after saving the window. `--download-net` and `--train-run` trigger the
+two long-running actions without a click.
+
+## Packaging
+
+```bash
+native/package-linux.sh /tmp/cb-gui /tmp/cb-bundle   # ~27 MB, WITH_CUDA=1 adds ~330 MB
+tar --zstd -cf capablanca-gui-<tag>-linux-x64.tar.zst -C /tmp/cb-bundle .
+```
+
+Qt6 is a system dependency on Linux; Windows packaging (`package-windows.ps1`,
+not written yet) has to run `windeployqt` and ship the DLLs.
+
+## Open items
+
+- PGN/JSON game export (`save_pgn` / file dialog) is not added yet (loading `.pgn`/`.txt` is supported).
+- The CUDA provider requires a matching ONNX Runtime + CUDA pair; when CUDA is selected explicitly without a working provider, net loading fails and reports the error instead of silently falling back to CPU.
+- The first CUDA search on a new GPU compiles kernels for up to a minute; the
+  status bar says so instead of pretending the app froze.
