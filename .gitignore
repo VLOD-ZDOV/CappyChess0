@@ -50,6 +50,7 @@ python_src/ps_speed/
 
 # Общий архив партий (доски .fb, meta .npz)
 python_src/archive/
+python_src/archive_gothic/
 *.fb
 skills/
 .claude/skills

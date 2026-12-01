@@ -317,6 +317,25 @@ class TrainingRegressions(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "closed unexpectedly"):
             wrapper.best_move([], nodes=1)
 
+    def test_gumbel_config_exposes_sigma_parameters_and_disables_early_stop(self):
+        cfg_gumbel = train.Config(
+            num_channels=32, num_res_blocks=1, num_transformer_blocks=1,
+            transformer_heads=4, policy_target_mode="gumbel",
+            gumbel_maxvisit_init=20.0, gumbel_value_scale=0.05,
+        )
+        net = train.CapablancaNet(**cfg_gumbel.model_kwargs())
+        mcts_g = train._make_mcts(net, cfg_gumbel, torch.device("cpu"), batch_size=4, add_dirichlet=True)
+        self.assertTrue(mcts_g.disable_early_stop)
+        self.assertEqual(cfg_gumbel.gumbel_maxvisit_init, 20.0)
+        self.assertEqual(cfg_gumbel.gumbel_value_scale, 0.05)
+
+        cfg_visits = train.Config(
+            num_channels=32, num_res_blocks=1, num_transformer_blocks=1,
+            transformer_heads=4, policy_target_mode="visits",
+        )
+        mcts_v = train._make_mcts(net, cfg_visits, torch.device("cpu"), batch_size=4, add_dirichlet=True)
+        self.assertFalse(mcts_v.disable_early_stop)
+
 
 if __name__ == "__main__":
     unittest.main()

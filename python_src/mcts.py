@@ -108,7 +108,7 @@ class UltraFastMCTS:
                  contempt: float = 0.0, rep_search_perslot: bool = False,
                  rust_c_puct: float = None, trt_inference: bool = False,
                  rust_fpu: float = None, policy_temp: float = 1.0,
-                 dirichlet_eps: float = None):
+                 dirichlet_eps: float = None, disable_early_stop: bool = False):
         # compile_mode: None, 'default', 'reduce-overhead', 'max-autotune'.
         # 'reduce-overhead' (CUDA graphs) crashes on Blackwell — do not use.
         #
@@ -225,6 +225,7 @@ class UltraFastMCTS:
         self.kld_threshold = float(kld_threshold)
         self.kld_check_every = max(1, int(kld_check_every))
         self.kld_min_sims_frac = float(kld_min_sims_frac)
+        self.disable_early_stop = bool(disable_early_stop)
         self._kld_early_exits = 0       # how many times early-exit fired
         self._kld_total_calls = 0       # total search calls
         self._kld_sims_saved = 0        # total sims saved
@@ -534,16 +535,20 @@ class UltraFastMCTS:
         self._kld_total_calls += 1
         self._kld_sims_requested += simulations
 
+        min_decided = (-1 if self.disable_early_stop
+                       else max(10, int(np.ceil(simulations * self.kld_min_sims_frac)))
+                       if kld_enabled else 10)
         for step in range(steps):
             # Hard deadline for timed play: checked between batches — a batch cannot be
             # interrupted halfway, Rust is waiting for the network's outputs on its leaves.
             if deadline is not None and step > 0 and time.perf_counter() >= deadline:
                 break
-            leaf_matrix = rust_mcts.collect_leaves(simulations)
+            leaf_matrix = rust_mcts.collect_leaves(simulations, min_decided)
             if leaf_matrix.shape[0] == 0:
-                # An empty batch = all selections hit TERMINALS, select() already rolled
-                # them back, and the next pass goes into another branch. break here killed
-                # the whole search. The loop is bounded by steps.
+                # Exit if no game can accept more leaves (finished/terminal/decided);
+                # otherwise all selections hit terminals and rolled back — keep going.
+                if not rust_mcts.has_active_games(simulations, min_decided):
+                    break
                 continue
             sims_done += int(leaf_matrix.shape[0])
             self.last_sims_done = sims_done
