@@ -86,6 +86,37 @@ Moves use UCI notation (`e2e4`), with promotions `q`, `r`, `b`, `n`, `a`, `c` (e
 
 Cumulative Elo sums direct match gains across consecutive releases; internal iteration checkpoints on the right chart are anchored at `6.0 = 0`. Full game archive (`capablanca-archive-2026-12-05.tar.zst.part00..02`) is attached to release `7.1`.
 
+<details>
+<summary>📊 Direct Gauntlet: 8.0 (29.0M) vs Past Releases at 1 Node & 100 Nodes (200 games each)</summary>
+
+All matches played 200 color-reversed games from `balanced_8ply.txt` without opening temperature. Release `4.0` used an earlier 20-plane board encoding and cannot be loaded alongside the current 139-plane engine.
+
+#### 1 Node per Move (Pure Policy Argmax, No Tree Search)
+
+| Opponent | Architecture | W / D / L (`8.0`) | Score | 95% CI | Elo Diff |
+|---|---|---|---|---|---|
+| **5.0** (`256-15_39`) | ResNet+Trans `256ch x 15+4`, 56.6M | 198 / 2 / 0 | **99.5%** | [97.2%, 99.9%] | **+920** |
+| **5.1** (`256x15-90`) | ResNet+Trans `256ch x 15+4`, 56.6M | 194 / 6 / 0 | **98.5%** | [95.7%, 99.5%] | **+727** |
+| **5.1** (`384x15-5`) | ResNet+Trans `384ch x 15+4`, 82.0M | 195 / 5 / 0 | **98.8%** | [96.1%, 99.6%] | **+766** |
+| **6.0** | Hybrid `256ch x 10+10`, 28.5M | 193 / 6 / 1 | **98.0%** | [95.0%, 99.2%] | **+676** |
+| **6.1** | Hybrid `256ch x 10+10`, 28.5M | 188 / 9 / 3 | **96.2%** | [92.6%, 98.1%] | **+561** |
+| **6.2** | Hybrid `384ch x 10+10`, 47.0M | 163 / 20 / 17 | **86.5%** | [81.1%, 90.6%] | **+323** |
+| **6.3** | Hybrid `384ch x 10+10`, 47.0M | 123 / 45 / 32 | **72.8%** | [66.2%, 78.4%] | **+171** |
+
+#### 100 Nodes per Move (MCTS Search)
+
+| Opponent | Architecture | W / D / L (`8.0`) | Score | 95% CI | Elo Diff |
+|---|---|---|---|---|---|
+| **5.0** (`256-15_39`) | ResNet+Trans `256ch x 15+4`, 56.6M | 200 / 0 / 0 | **100.0%** | [98.1%, 100.0%] | **> +900** |
+| **5.1** (`256x15-90`) | ResNet+Trans `256ch x 15+4`, 56.6M | 200 / 0 / 0 | **100.0%** | [98.1%, 100.0%] | **> +900** |
+| **5.1** (`384x15-5`) | ResNet+Trans `384ch x 15+4`, 82.0M | 200 / 0 / 0 | **100.0%** | [98.1%, 100.0%] | **> +900** |
+| **6.0** | Hybrid `256ch x 10+10`, 28.5M | 200 / 0 / 0 | **100.0%** | [98.1%, 100.0%] | **> +900** |
+| **6.1** | Hybrid `256ch x 10+10`, 28.5M | 198 / 0 / 2 | **99.0%** | [96.4%, 99.7%] | **+798** |
+| **6.2** | Hybrid `384ch x 10+10`, 47.0M | 186 / 10 / 4 | **95.5%** | [91.7%, 97.6%] | **+531** |
+| **6.3** | Hybrid `384ch x 10+10`, 47.0M | 155 / 26 / 19 | **84.0%** | [78.3%, 88.4%] | **+288** |
+
+</details>
+
 ---
 
 ## 🖥️ Screenshots
