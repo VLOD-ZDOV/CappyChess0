@@ -7,12 +7,13 @@ moves-left estimate M. Architecture (channels / blocks / heads) is recovered
 straight from the checkpoint, so no flags are needed.
 
 Usage:
-    python export_onnx.py <checkpoint.pth> [output.onnx]
+    python export_onnx.py <checkpoint.pth[:ema]> [output.onnx] [--static-batch N]
 
 This is a one-off, dev-side step and needs PyTorch. The GUI itself
 (gui.py + onnx_engine.py) needs only onnxruntime — see the README.
 """
 
+import argparse
 import os
 import sys
 
@@ -42,7 +43,7 @@ class _InferWrap(nn.Module):
         return F.softmax(policy, dim=1), q, d, m
 
 
-def export(src, dst, log=print):
+def export(src, dst, log=print, static_batch: int = 0, fp16: bool = False):
     """Convert one .pth checkpoint into a self-contained .onnx graph.
 
     Split out of main() so the GUI can accept a .pth directly instead of
@@ -68,20 +69,19 @@ def export(src, dst, log=print):
     net.eval()
 
     wrap = _InferWrap(net).eval()
-    dummy = torch.zeros(2, CapablancaNet.INPUT_PLANES,
+    batch = static_batch if static_batch > 0 else 2
+    dummy = torch.zeros(batch, CapablancaNet.INPUT_PLANES,
                         CapablancaNet.BOARD_H, CapablancaNet.BOARD_W)
-    dyn = {0: "batch"}
-    # Try the modern (dynamo) exporter first — produces cleaner graphs and is
-    # the recommended path on PyTorch 2.5+. If it can't prove shape constraints
-    # through some op (happens with SDPA + transpose + reshape on some PyTorch
-    # builds), fall back to the legacy TorchScript exporter, which just traces
-    # the graph without symbolic shape analysis.
     common = dict(
         input_names=["board"],
         output_names=["policy", "q", "d", "m"],
-        dynamic_axes={"board": dyn, "policy": dyn, "q": dyn, "d": dyn, "m": dyn},
         opset_version=18, do_constant_folding=True,
     )
+    if static_batch <= 0:
+        dyn = {0: "batch"}
+        common["dynamic_axes"] = {"board": dyn, "policy": dyn, "q": dyn, "d": dyn, "m": dyn}
+    else:
+        log(f"Фиксированный batch={static_batch} (для NPU/статических бэкендов)")
     try:
         torch.onnx.export(wrap, dummy, dst, **common)
     except Exception as e:
@@ -92,6 +92,20 @@ def export(src, dst, log=print):
     # The modern exporter writes weights to a sidecar <name>.data file.
     # Consolidate into a single self-contained .onnx for easy distribution.
     model = onnx.load(dst)                       # resolves external data
+    if fp16:
+        from onnxconverter_common import float16
+        log("Конвертация в FP16 (keep_io_types=True)...")
+        model = float16.convert_float_to_float16(
+            model,
+            keep_io_types=True,
+            op_block_list=[
+                "Softmax",
+                "LayerNormalization",
+                "SimplifiedLayerNormalization",
+                "Range",
+                "TopK",
+            ],
+        )
     onnx.save_model(model, dst, save_as_external_data=False)
     sidecar = dst + ".data"
     if os.path.exists(sidecar):
@@ -100,11 +114,20 @@ def export(src, dst, log=print):
     return dst
 
 
-def main():
-    if len(sys.argv) < 2:
-        print("Usage: python export_onnx.py <checkpoint.pth[:ema]> [output.onnx]")
-        sys.exit(1)
-    export(sys.argv[1], sys.argv[2] if len(sys.argv) > 2 else "capablanca.onnx")
+def build_arg_parser():
+    ap = argparse.ArgumentParser(description="Export CapablancaNet checkpoint to ONNX")
+    ap.add_argument("checkpoint", help="Path to .pth (optionally with :ema or :model suffix)")
+    ap.add_argument("output", nargs="?", default="capablanca.onnx", help="Output .onnx path")
+    ap.add_argument("--static-batch", type=int, default=0,
+                    help="Fixed batch size (e.g. 16 for NPU); 0 = dynamic batch")
+    ap.add_argument("--fp16", action="store_true",
+                    help="Convert ONNX weights to FP16 (~2x smaller; I/O stays FP32)")
+    return ap
+
+
+def main(argv=None):
+    args = build_arg_parser().parse_args(argv)
+    export(args.checkpoint, args.output, static_batch=args.static_batch, fp16=args.fp16)
 
 
 if __name__ == "__main__":

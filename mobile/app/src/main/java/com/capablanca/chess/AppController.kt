@@ -85,6 +85,8 @@ class AppController(private val context: Context) {
 
     // Navigation & top-level state
     var currentSection by mutableStateOf(AppSection.ANALYSIS)
+    var playInSetup by mutableStateOf(true)
+    private val backStack = ArrayDeque<AppSection>()
 
     // Board & game state
     var variant by mutableStateOf(Variant.CAPABLANCA)
@@ -204,16 +206,25 @@ class AppController(private val context: Context) {
         get() = customStartFen.ifBlank { variant.startFen }
 
     init {
+        refreshPosition()
+        loadNetwork(selectedBackend, cpuThreads)
         scope.launch {
             withContext(Dispatchers.IO) {
                 bookManager.init()
                 savedGames = archiveRepo.loadAll()
             }
-            refreshPosition()
+            refreshBookOnly()
             reloadTraps()
-            // Load ONNX model without auto-starting search (search starts only on user tap)
-            loadNetwork(selectedBackend, cpuThreads)
         }
+    }
+
+    fun setCpuThreadsPreview(threads: Int) {
+        cpuThreads = threads.coerceIn(1, 8)
+    }
+
+    fun clearNpuCacheAndReload() {
+        evaluator.clearEpCache()
+        loadNetwork(selectedBackend, cpuThreads)
     }
 
     fun loadNetwork(backend: ComputeBackend, threads: Int = cpuThreads) {
@@ -233,6 +244,7 @@ class AppController(private val context: Context) {
                 netReady = true
                 activeBackendText = desc
                 statusMessage = "Сеть готова ($desc). Нажмите «Анализ» для расчёта"
+                maybeTriggerTurnAction()
             }.onFailure { err ->
                 netReady = false
                 activeBackendText = "ошибка: ${err.message ?: "unknown"}"
@@ -278,6 +290,8 @@ class AppController(private val context: Context) {
         else if (mode == PlayMode.PLAY_WHITE) flipped = false
         mcts.clearTree()
         refreshPosition()
+        pushHistory(currentSection)
+        if (section == AppSection.PLAY) playInSetup = false
         currentSection = section
         maybeTriggerTurnAction()
     }
@@ -313,6 +327,32 @@ class AppController(private val context: Context) {
         statusMessage = "Открыт вариант (${ints.size} полуходов)"
     }
 
+    private fun pushHistory(from: AppSection) {
+        if (backStack.lastOrNull() != from) {
+            if (backStack.size >= 20) backStack.removeFirst()
+            backStack.addLast(from)
+        }
+    }
+
+    fun hasResumablePlayGame(): Boolean =
+        movesInt.isNotEmpty() && !posState.isOver && gameOutcomePgn == null &&
+            (playMode == PlayMode.PLAY_WHITE || playMode == PlayMode.PLAY_BLACK ||
+                (playMode == PlayMode.FRIEND && connState == ConnectionState.CONNECTED))
+
+    fun openPlaySetup() {
+        stopAllSearch()
+        playInSetup = true
+        if (currentSection != AppSection.PLAY) pushHistory(currentSection)
+        currentSection = AppSection.PLAY
+    }
+
+    fun resumeActivePlayGame() {
+        playInSetup = false
+        if (currentSection != AppSection.PLAY) pushHistory(currentSection)
+        currentSection = AppSection.PLAY
+        maybeTriggerTurnAction()
+    }
+
     fun startPlayVsAi(asWhite: Boolean, v: Variant = variant) {
         if (variant != v || customStartFen.isNotEmpty()) {
             variant = v
@@ -320,17 +360,48 @@ class AppController(private val context: Context) {
         }
         playMode = if (asWhite) PlayMode.PLAY_WHITE else PlayMode.PLAY_BLACK
         flipped = !asWhite
-        newGame(keepMode = true)
+        playInSetup = false
+        if (currentSection != AppSection.PLAY) pushHistory(currentSection)
         currentSection = AppSection.PLAY
+        newGame(keepMode = true)
     }
 
     fun navigateTo(section: AppSection) {
         if (currentSection == section) return
         stopAllSearch()
+        pushHistory(currentSection)
         if (section == AppSection.ANALYSIS) {
             playMode = PlayMode.ANALYZE
+        } else if (section == AppSection.PLAY && !hasResumablePlayGame()) {
+            playInSetup = true
         }
         currentSection = section
+    }
+
+    fun navigateBack(): Boolean {
+        if (showGameOverDialog) {
+            dismissGameOverDialog()
+            return true
+        }
+        if (currentSection == AppSection.PLAY && !playInSetup) {
+            stopAllSearch()
+            playInSetup = true
+            return true
+        }
+        if (backStack.isNotEmpty()) {
+            val prev = backStack.removeLast()
+            stopAllSearch()
+            if (prev == AppSection.ANALYSIS) playMode = PlayMode.ANALYZE
+            currentSection = prev
+            return true
+        }
+        if (currentSection != AppSection.ANALYSIS) {
+            stopAllSearch()
+            playMode = PlayMode.ANALYZE
+            currentSection = AppSection.ANALYSIS
+            return true
+        }
+        return false
     }
 
     fun switchToAnalyzeMode() {
@@ -588,7 +659,7 @@ class AppController(private val context: Context) {
     }
 
     private fun maybeTriggerTurnAction() {
-        if (currentSection != AppSection.PLAY) return
+        if (currentSection != AppSection.PLAY || playInSetup) return
         if (posState.isOver) return
         when (playMode) {
             PlayMode.PLAY_WHITE, PlayMode.PLAY_BLACK -> {
@@ -852,6 +923,7 @@ class AppController(private val context: Context) {
             connStatus = message
             if (state == ConnectionState.CONNECTED) {
                 playMode = PlayMode.FRIEND
+                playInSetup = false
                 customStartFen = ""
                 if (friendIsHost) {
                     flipped = !localPlaysWhiteInMp
@@ -936,6 +1008,16 @@ class AppController(private val context: Context) {
                 posState.result > 0.5f -> "1-0"
                 posState.result < -0.5f -> "0-1"
                 else -> "½-½"
+            }
+        }
+        val top = currentSnapshot.moves.firstOrNull()
+        if (top != null) {
+            val mateTag = com.capablanca.chess.ui.formatMateLabelOrNull(top)
+            if (mateTag != null) {
+                val whiteToMove = currentSnapshot.stm == 0
+                val whiteWins = if (mateTag.startsWith("-")) !whiteToMove else whiteToMove
+                val nMoves = mateTag.removePrefix("-").removePrefix("#")
+                return if (whiteWins) "Мат #$nMoves" else "-Мат #$nMoves"
             }
         }
         val pct = currentEvalWhitePct()

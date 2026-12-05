@@ -74,3 +74,15 @@ not written yet) has to run `windeployqt` and ship the DLLs.
 - The CUDA provider requires a matching ONNX Runtime + CUDA pair; when CUDA is selected explicitly without a working provider, net loading fails and reports the error instead of silently falling back to CPU.
 - The first CUDA search on a new GPU compiles kernels for up to a minute; the
   status bar says so instead of pretending the app froze.
+
+## NPU (Intel Core Ultra / AMD Ryzen AI)
+
+The device selector includes `NPU (auto)`, `NPU Intel (OpenVINO)`, and `NPU AMD (VitisAI)` (or CLI flags `--npu` / `--device npu-intel|npu-amd`). In `auto` mode the backend order is `CUDA → Intel NPU → AMD NPU → CPU`.
+
+- **Intel Core Ultra NPU**: uses ONNX Runtime `OpenVINOExecutionProvider` (`device_type=NPU`, `precision=FP16`, disk `cache_dir`). Requires an ONNX Runtime build with OpenVINO EP and the Intel NPU driver.
+- **AMD Ryzen AI NPU (XDNA / XDNA 2)**: uses ONNX Runtime `VitisAIExecutionProvider` (`cacheDir` + `cacheKey`). Requires AMD Ryzen AI Software / VitisAI EP and `vaip_config.json` (discovered via `CAPABLANCA_VAIP_CONFIG`, `VAIP_CONFIG`, `RYZEN_AI_INSTALLATION_PATH`, next to the `.onnx`, or in the working directory).
+- **Batching & static export**: NPU sessions default to static batch `16` (override with `CAPABLANCA_NPU_CACHE` for cache location and `CAPABLANCA_NPU_BATCH` for batch size); `Net::infer` pads/chunks larger or smaller batches automatically. For stricter NPU compilers, export a static-shape graph with:
+  ```bash
+  python python_src/export_onnx.py <checkpoint.pth[:ema]> model_npu.onnx --static-batch 16
+  ```
+- **Packaging note**: standard `microsoft.ml.onnxruntime.gpu` NuGet packages ship CPU + CUDA only; NPU execution requires swapping in an OpenVINO or Ryzen AI ONNX Runtime build/provider library.

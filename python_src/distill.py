@@ -17,7 +17,16 @@ got deeper (39% at 200 sims -> 31% at 5000). Verify with --check after.
         --restricted-policy --abs-pos-embed --wide-value --no-future
 """
 import argparse
+import glob
+import os
+import sys
 import time
+
+_THIS_DIR = os.path.dirname(os.path.abspath(__file__))
+if _THIS_DIR not in sys.path:
+    sys.path.insert(0, _THIS_DIR)
+from compile_cache import configure_compile_cache
+configure_compile_cache()
 
 import numpy as np
 import torch
@@ -30,8 +39,10 @@ PLANES, H, W = 139, 8, 10
 
 
 def load_teacher(path, device):
-    ck = torch.load(path, map_location=device, weights_only=False)
-    raw = ck["model"] if isinstance(ck, dict) and "model" in ck else ck
+    from model import split_weights, pick_state_dict
+    base_path, which = split_weights(path)
+    ck = torch.load(base_path, map_location=device, weights_only=False)
+    raw = pick_state_dict(ck, which)
     net, sd = build_net_from_state_dict(raw)
     net.load_state_dict(sd, strict=False)
     return net.to(device).eval(), raw
@@ -84,6 +95,7 @@ def main():
     ap.add_argument("--abs-pos-embed", action="store_true")
     ap.add_argument("--wide-value", action="store_true")
     ap.add_argument("--attn-policy", action="store_true")
+    ap.add_argument("--smolgen", type=int, default=0)
     ap.add_argument("--no-future", dest="enable_future", action="store_false")
     ap.add_argument("--dca-k", type=int, default=0)
     ap.add_argument("--res-block-type", choices=["default", "bottleneck"],
@@ -95,6 +107,7 @@ def main():
     ap.add_argument("--batch", type=int, default=512)
     ap.add_argument("--lr", type=float, default=4e-4)
     ap.add_argument("--value-weight", type=float, default=1.0)
+    ap.add_argument("--mlh-weight", type=float, default=0.05)
     ap.add_argument("--teacher-batch", type=int, default=1024)
     ap.add_argument("--device", default="cuda")
     ap.add_argument("--fp32", action="store_true",
@@ -103,9 +116,11 @@ def main():
                          "против примерно вдвое меньшего с BF16.")
     a = ap.parse_args()
 
+    from model import split_weights
+    _, t_which = split_weights(a.teacher)
     dev = torch.device(a.device if torch.cuda.is_available() else "cpu")
     teacher, tsd = load_teacher(a.teacher, dev)
-    print(f"учитель:  {describe_arch(teacher)}")
+    print(f"учитель ({t_which}):  {describe_arch(teacher)}")
 
     student = CapablancaNet(
         num_channels=a.channels, num_res_blocks=a.res_blocks,
@@ -114,7 +129,8 @@ def main():
         swiglu=True, qk_norm=True, use_rmsnorm=True, qkv_bias=False,
         enable_future=a.enable_future,
         restricted_policy=a.restricted_policy, abs_pos_embed=a.abs_pos_embed,
-        wide_value=a.wide_value, attn_policy=a.attn_policy, dca_k=a.dca_k,
+        wide_value=a.wide_value, attn_policy=a.attn_policy, smolgen_dim=a.smolgen,
+        dca_k=a.dca_k,
         res_block_type=a.res_block_type,
         global_pool_interval=a.global_pool_interval,
         res_branch_zero_init=a.res_branch_zero_init).to(dev)
@@ -125,8 +141,23 @@ def main():
 
     # NumPy silently ignores mmap_mode on .npz — the field was always read whole.
     import buffer_io
-    boards = buffer_io.read_field(a.buffer, "boards")
+    if os.path.isdir(a.buffer):
+        chunks = sorted(glob.glob(os.path.join(a.buffer, "*.npz")), reverse=True)
+        if not chunks:
+            raise FileNotFoundError(f"Нет .npz чанков в {a.buffer}")
+        parts = []
+        total_loaded = 0
+        for cp in chunks:
+            b = buffer_io.read_field(cp, "boards")
+            parts.append(b)
+            total_loaded += len(b)
+            if a.positions > 0 and total_loaded >= a.positions:
+                break
+        boards = np.concatenate(parts, axis=0)
+    else:
+        boards = buffer_io.read_field(a.buffer, "boards")
     n = len(boards) if a.positions <= 0 else min(a.positions, len(boards))
+    boards = boards[:n]
     print(f"позиций: {n:,} из {a.buffer}")
 
     idx = torch.tensor(reachable_policy_indices(), dtype=torch.long, device=dev)
@@ -135,6 +166,7 @@ def main():
     # 7000) — that is three times the memory saved and exactly what the student can output.
     t_pol = torch.empty((n, K), dtype=torch.float16)
     t_wdl = torch.empty((n, 3), dtype=torch.float16)
+    t_mlh = torch.empty(n, dtype=torch.float16) if a.mlh_weight > 0 else None
     t0 = time.time()
     amp = torch.autocast("cuda", dtype=torch.bfloat16,
                          enabled=(not a.fp32 and dev.type == "cuda"))
@@ -142,9 +174,14 @@ def main():
         for i in range(0, n, a.teacher_batch):
             j = min(i + a.teacher_batch, n)
             xb = torch.from_numpy(np.asarray(boards[i:j])).to(dev).float().view(-1, PLANES, H, W)
-            pl, wl, _, _ = teacher(xb)
+            pl, wl, ml, _ = teacher(xb)
             t_pol[i:j] = F.softmax(pl.float().index_select(1, idx), dim=1).half().cpu()
             t_wdl[i:j] = F.softmax(wl.float(), dim=1).half().cpu()
+            if t_mlh is not None:
+                if ml is None:
+                    t_mlh = None
+                else:
+                    t_mlh[i:j] = torch.sigmoid(ml.float()).reshape(-1).half().cpu()
             if i % (a.teacher_batch * 50) == 0:
                 print(f"  разметка {j:,}/{n:,}  ({time.time()-t0:.0f}s)", flush=True)
     print(f"цели учителя готовы за {time.time()-t0:.0f}s")
@@ -155,30 +192,37 @@ def main():
     sched = torch.optim.lr_scheduler.OneCycleLR(opt, max_lr=a.lr, total_steps=total,
                                                 pct_start=0.1)
     rng = np.random.default_rng(0)
+    use_mlh = t_mlh is not None and getattr(student, "enable_mlh", False) and a.mlh_weight > 0
     step = 0
     student.train()
     for ep in range(a.epochs):
-        pl_sum = vl_sum = 0.0
+        pl_sum = vl_sum = ml_sum = 0.0
         for _ in range(a.steps_per_epoch):
             sel = np.sort(rng.choice(n, a.batch, replace=False))
             xb = torch.from_numpy(np.asarray(boards[sel])).to(dev).float().view(-1, PLANES, H, W)
             tp = t_pol[sel].to(dev).float()
             tw = t_wdl[sel].to(dev).float()
+            tm = t_mlh[sel].to(dev).float() if use_mlh else None
             with amp:
-                pl, wl, _, _ = student(xb)
+                pl, wl, ml_s, _ = student(xb)
             # Losses in fp32: log_softmax over 2672 classes in bf16 loses precision
             # exactly where it matters, in the tail of the distribution.
             logp = F.log_softmax(pl.float().index_select(1, idx), dim=1)
             p_loss = -(tp * logp).sum(dim=1).mean()
             v_loss = -(tw * F.log_softmax(wl.float(), dim=1)).sum(dim=1).mean()
             loss = p_loss + a.value_weight * v_loss
+            if use_mlh and ml_s is not None:
+                m_loss = F.mse_loss(torch.sigmoid(ml_s.float()).reshape(-1), tm)
+                loss = loss + a.mlh_weight * m_loss
+                ml_sum += m_loss.item()
             opt.zero_grad(set_to_none=True)
             loss.backward()
             torch.nn.utils.clip_grad_norm_(student.parameters(), 5.0)
             opt.step(); sched.step(); step += 1
             pl_sum += p_loss.item(); vl_sum += v_loss.item()
+        mlh_msg = f" mlh_MSE={ml_sum/a.steps_per_epoch:.4f}" if use_mlh else ""
         print(f"  эпоха {ep+1}/{a.epochs}: policy_CE={pl_sum/a.steps_per_epoch:.4f} "
-              f"value_CE={vl_sum/a.steps_per_epoch:.4f} lr={sched.get_last_lr()[0]:.2e}",
+              f"value_CE={vl_sum/a.steps_per_epoch:.4f}{mlh_msg} lr={sched.get_last_lr()[0]:.2e}",
               flush=True)
 
     arch = architecture_dict(student)

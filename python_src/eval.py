@@ -21,9 +21,16 @@ import datetime
 import argparse
 import itertools
 from collections import defaultdict
-from typing import List, Tuple, Dict
+from typing import List, Tuple, Dict, Optional
 
 import numpy as np
+
+_THIS_DIR = os.path.dirname(os.path.abspath(__file__))
+if _THIS_DIR not in sys.path:
+    sys.path.insert(0, _THIS_DIR)
+from compile_cache import configure_compile_cache
+configure_compile_cache()
+
 import archive as archive_mod
 import torch
 
@@ -154,6 +161,38 @@ def collect_checkpoints(paths: List[str], last: int = 0) -> List[str]:
 
 # ── Game ──────────────────────────────────────────────────────────────────────
 
+def load_openings(path: str) -> List[List[str]]:
+    """Load and validate a UCI opening book (one space-separated line per opening).
+
+    All openings must leave the same side to move so `play_batch` stays in lockstep.
+    """
+    openings: List[List[str]] = []
+    expected_side = None
+    with open(path, "r", encoding="utf-8") as f:
+        for line_no, raw in enumerate(f, 1):
+            line = raw.strip()
+            if not line or line.startswith("#"):
+                continue
+            tokens = line.split()
+            eng = CapablancaEngine()
+            for uci in tokens:
+                legal_map = {move_to_uci(m): m for m in eng.get_legal_moves_int()}
+                mv = legal_map.get(uci)
+                if mv is None or not eng.make_move_int(mv):
+                    raise ValueError(f"{path}:{line_no}: invalid UCI move '{uci}'")
+            if eng.is_game_over():
+                raise ValueError(f"{path}:{line_no}: opening ends in a terminal position")
+            side = eng.side_to_move()
+            if expected_side is None:
+                expected_side = side
+            elif side != expected_side:
+                raise ValueError(f"{path}:{line_no}: mixed side_to_move in opening book")
+            openings.append(tokens)
+    if not openings:
+        raise ValueError(f"{path}: opening book is empty")
+    return openings
+
+
 def play_batch(
     net_white: CapablancaNet,
     net_black: CapablancaNet,
@@ -183,6 +222,7 @@ def play_batch(
     adjudicate_q: float = 0.0,
     adjudicate_plies: int = 4,
     arch=None,
+    openings: Optional[List[List[str]]] = None,
 ) -> Tuple[List[float], list]:
     """
     Plays num_games games: net_white as white, net_black as black.
@@ -214,6 +254,15 @@ def play_batch(
     results = [None] * num_games
     move_counts = [0] * num_games
     histories = [[] for _ in range(num_games)]  # for verbose and PGN
+    if openings:
+        for gi in range(num_games):
+            line = openings[gi % len(openings)]
+            eng = engines[gi]
+            for uci in line:
+                mv = next((m for m in eng.get_legal_moves_int() if move_to_uci(m) == uci), None)
+                if mv is None or not eng.make_move_int(mv):
+                    raise ValueError(f"Illegal opening move '{uci}' in game {gi}")
+                histories[gi].append(mv)
     arch_rows = [[] for _ in range(num_games)]  # positions for the archive
     adj_streak = [0] * num_games      # sign = who wins, magnitude = the length of the run
     adjudicated = [False] * num_games
@@ -425,6 +474,7 @@ def run_match(
     arch=None,
     sprt: Tuple[float, float] = None,
     sprt_alpha: float = 0.05,
+    openings: Optional[List[List[str]]] = None,
 ) -> Dict:
     """
     Plays `games` games between A and B (half with A as white, half with B as white).
@@ -440,7 +490,9 @@ def run_match(
     pgn1 = os.path.join(pgn_dir, f"{name_a}_vs_{name_b}.pgn") if pgn_dir else None
     pgn2 = os.path.join(pgn_dir, f"{name_b}_vs_{name_a}.pgn") if pgn_dir else None
 
-    def block_a_white(n):
+    def block_a_white(n, offset=0):
+        op_slice = ([openings[(offset + i) % len(openings)] for i in range(n)]
+                    if openings else None)
         return play_batch(net_a, net_b, device, n, simulations,
                           max_moves, temperature_moves, mcts_batch,
                           verbose=verbose, pgn_path=pgn1,
@@ -455,9 +507,11 @@ def run_match(
                           policy_only_after_white=policy_only_after,
                           policy_only_after_black=policy_only_after_b,
                           adjudicate_q=adjudicate_q, adjudicate_plies=adjudicate_plies,
-                          arch=arch)
+                          arch=arch, openings=op_slice)
 
-    def block_b_white(n):
+    def block_b_white(n, offset=0):
+        op_slice = ([openings[(offset + i) % len(openings)] for i in range(n)]
+                    if openings else None)
         return play_batch(net_b, net_a, device, n, simulations,
                           max_moves, temperature_moves, mcts_batch,
                           verbose=verbose, pgn_path=pgn2,
@@ -474,7 +528,7 @@ def run_match(
                           policy_only_after_white=policy_only_after_b,
                           policy_only_after_black=policy_only_after,
                           adjudicate_q=adjudicate_q, adjudicate_plies=adjudicate_plies,
-                          arch=arch)
+                          arch=arch, openings=op_slice)
 
     # Without SPRT — one round for all games, as before. With SPRT — rounds of
     # mcts_batch games per colour (full batches), a check after each round.
@@ -490,7 +544,7 @@ def run_match(
         t0 = time.time()
         if n1 > 0:
             print(f"  [{name_a} белые] {n1} партий...", end="", flush=True)
-            res1, h = block_a_white(n1)
+            res1, h = block_a_white(n1, played_a)
             hist1 += list(h)
             played_a += n1
             for r in res1:
@@ -505,7 +559,7 @@ def run_match(
         t0 = time.time()
         if n2 > 0:
             print(f"  [{name_b} белые] {n2} партий...", end="", flush=True)
-            res2, h = block_b_white(n2)
+            res2, h = block_b_white(n2, played_b)
             hist2 += list(h)
             played_b += n2
             for r in res2:
@@ -763,6 +817,8 @@ def main():
                              "ELO1 (H1) или не сильнее ELO0 (H0); --games — потолок")
     parser.add_argument("--sprt-alpha", type=float, default=0.05,
                         help="Ошибки SPRT обоих родов (default: 0.05)")
+    parser.add_argument("--openings", type=str, default="",
+                        help="Файл дебютной книги (UCI ходы построчно) для парных матчей")
     parser.add_argument("--kld", type=float, default=0.0,
                         help="Порог KLD early-exit: MCTS останавливается раньше, когда "
                              "распределение визитов стабилизировалось. 0 = выкл. "
@@ -809,6 +865,10 @@ def main():
     print(f"   compile={compile_mode or 'none'} | "
           f"KLD early-exit={'off' if args.kld <= 0 else args.kld}")
 
+    openings = load_openings(args.openings) if args.openings else None
+    if openings:
+        print(f"   Дебютная книга: {len(openings)} позиций ({args.openings})")
+
     # Round-robin tournament
     match_results = []
     t_total = time.time()
@@ -850,6 +910,7 @@ def main():
             arch=archive_writer,
             sprt=(tuple(float(x) for x in args.sprt.split(",")) if args.sprt else None),
             sprt_alpha=args.sprt_alpha,
+            openings=openings,
         )
         match_results.append(result)
 

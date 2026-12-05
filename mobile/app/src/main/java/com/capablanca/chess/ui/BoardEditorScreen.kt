@@ -17,6 +17,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Backspace
 import androidx.compose.material3.Button
@@ -137,6 +138,7 @@ fun BoardEditorScreen(controller: AppController) {
         modifier = Modifier
             .fillMaxSize()
             .background(CbColors.Bg)
+            .verticalScroll(rememberScrollState())
             .padding(horizontal = 8.dp, vertical = 4.dp),
         verticalArrangement = Arrangement.spacedBy(6.dp)
     ) {
@@ -231,30 +233,77 @@ fun BoardEditorScreen(controller: AppController) {
         }
 
         // Side to move + castling rights
-        Row(
-            modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(8.dp)).background(CbColors.Panel).padding(horizontal = 8.dp, vertical = 4.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(8.dp))
+                .background(CbColors.Panel)
+                .padding(horizontal = 10.dp, vertical = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp)
         ) {
-            FilterChip(
-                selected = sideToMove == 0,
-                onClick = { sideToMove = 0; syncFenFromBoard() },
-                label = { Text("Ход Б", fontSize = 11.sp) }
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Text("Чей ход:", color = CbColors.TextMuted, fontSize = 12.sp)
+                FilterChip(
+                    selected = sideToMove == 0,
+                    onClick = { sideToMove = 0; syncFenFromBoard() },
+                    label = { Text("Белые", fontSize = 11.sp) }
+                )
+                FilterChip(
+                    selected = sideToMove == 1,
+                    onClick = { sideToMove = 1; syncFenFromBoard() },
+                    label = { Text("Чёрные", fontSize = 11.sp) }
+                )
+            }
+
+            Text(
+                "Права рокировки (для FEN): K/Q — белые, k/q — чёрные",
+                color = CbColors.TextMuted,
+                fontSize = 11.sp
             )
-            FilterChip(
-                selected = sideToMove == 1,
-                onClick = { sideToMove = 1; syncFenFromBoard() },
-                label = { Text("Ход Ч", fontSize = 11.sp) }
-            )
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Checkbox(checked = castleK, onCheckedChange = { castleK = it; syncFenFromBoard() })
-                Text("K", color = CbColors.TextPrimary, fontSize = 11.sp)
-                Checkbox(checked = castleQ, onCheckedChange = { castleQ = it; syncFenFromBoard() })
-                Text("Q", color = CbColors.TextPrimary, fontSize = 11.sp)
-                Checkbox(checked = castlek, onCheckedChange = { castlek = it; syncFenFromBoard() })
-                Text("k", color = CbColors.TextPrimary, fontSize = 11.sp)
-                Checkbox(checked = castleq, onCheckedChange = { castleq = it; syncFenFromBoard() })
-                Text("q", color = CbColors.TextPrimary, fontSize = 11.sp)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Text("Белые:", color = CbColors.TextMuted, fontSize = 11.sp)
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.clickable { castleK = !castleK; syncFenFromBoard() }
+                ) {
+                    Checkbox(checked = castleK, onCheckedChange = { castleK = it; syncFenFromBoard() })
+                    Text("0-0 (K)", color = CbColors.TextPrimary, fontSize = 11.sp)
+                }
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.clickable { castleQ = !castleQ; syncFenFromBoard() }
+                ) {
+                    Checkbox(checked = castleQ, onCheckedChange = { castleQ = it; syncFenFromBoard() })
+                    Text("0-0-0 (Q)", color = CbColors.TextPrimary, fontSize = 11.sp)
+                }
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Text("Чёрные:", color = CbColors.TextMuted, fontSize = 11.sp)
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.clickable { castlek = !castlek; syncFenFromBoard() }
+                ) {
+                    Checkbox(checked = castlek, onCheckedChange = { castlek = it; syncFenFromBoard() })
+                    Text("0-0 (k)", color = CbColors.TextPrimary, fontSize = 11.sp)
+                }
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.clickable { castleq = !castleq; syncFenFromBoard() }
+                ) {
+                    Checkbox(checked = castleq, onCheckedChange = { castleq = it; syncFenFromBoard() })
+                    Text("0-0-0 (q)", color = CbColors.TextPrimary, fontSize = 11.sp)
+                }
             }
         }
 

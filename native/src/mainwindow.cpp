@@ -48,8 +48,10 @@
 namespace {
 
 const QStringList kModes = {"Анализ", "Играть белыми", "Играть чёрными", "Самоигра"};
-const QStringList kDevices = {"авто", "видеокарта", "процессор"};
-const QStringList kDeviceIds = {"auto", "cuda", "cpu"};
+const QStringList kDevices = {
+    "авто", "видеокарта", "процессор",
+    "NPU (авто)", "NPU Intel (OpenVINO)", "NPU AMD (VitisAI)"};
+const QStringList kDeviceIds = {"auto", "cuda", "cpu", "npu", "npu-intel", "npu-amd"};
 
 const char* kGothicFen =
     "rnbqckabnr/pppppppppp/10/10/10/10/PPPPPPPPPP/RNBQCKABNR w KQkq - 0 1";
@@ -349,7 +351,7 @@ QWidget* MainWindow::build_analysis_tab() {
     row2->addWidget(new QLabel("Считать на"));
     device_ = new QComboBox();
     device_->addItems(kDevices);
-    device_->setToolTip("Где считать сеть. Авто — видеокарта, если есть CUDA");
+    device_->setToolTip("Где считать сеть. Авто: CUDA → Intel/AMD NPU → CPU");
     device_->setFocusPolicy(Qt::NoFocus);
     row2->addWidget(device_);
     row2->addWidget(make_vline());
@@ -1398,7 +1400,7 @@ void MainWindow::set_net(const QString& raw_path) {
                                   .arg(path, QString::fromStdString(err)));
         return;
     }
-    net_.set_batch_size(net_.on_gpu() ? 96 : 8);
+    net_.set_batch_size(net_.recommended_batch_size());
     net_path_value_ = path;
     net_path_->setText(path);
     tree_.clear();
@@ -1408,10 +1410,17 @@ void MainWindow::set_net(const QString& raw_path) {
     setWindowTitle(QString("Capablanca AI — %1").arg(QFileInfo(path).fileName()));
     save_settings();
 
-    status_->setText(net_.on_gpu()
-                         ? QString("Сеть загружена (CUDA). Пробел — запустить анализ (первый "
-                                   "поиск собирает ядра до минуты)")
-                         : QString("Сеть загружена (CPU). Пробел — запустить анализ"));
+    if (net_.on_gpu()) {
+        status_->setText(QString("Сеть загружена (CUDA). Пробел — запустить анализ (первый "
+                                 "поиск собирает ядра до минуты)"));
+    } else if (net_.on_npu()) {
+        status_->setText(QString("Сеть загружена (%1, batch=%2). Пробел — запустить анализ "
+                                 "(первый запуск компилирует граф в кеш NPU)")
+                             .arg(QString::fromStdString(net_.description()))
+                             .arg(net_.recommended_batch_size()));
+    } else {
+        status_->setText(QString("Сеть загружена (CPU). Пробел — запустить анализ"));
+    }
 
     if (pending_analysis_ && !in_game()) {
         pending_analysis_ = false;
@@ -1424,7 +1433,7 @@ void MainWindow::set_net(const QString& raw_path) {
 void MainWindow::update_net_label() {
     net_label_->setText(QString("%1 · %2")
                             .arg(QFileInfo(net_path_value_).fileName())
-                            .arg(net_.on_gpu() ? "CUDA" : "CPU"));
+                            .arg(QString::fromStdString(net_.description())));
 }
 
 void MainWindow::download_latest_net() {
@@ -1441,7 +1450,8 @@ void MainWindow::load_settings() {
     if (!net_path_value_.isEmpty() && !QFileInfo::exists(net_path_value_))
         net_path_value_.clear();
     net_path_->setText(net_path_value_);
-    const int dev = s.value("device", 0).toInt();
+    const int dev = std::clamp(s.value("device", 0).toInt(), 0,
+                               static_cast<int>(kDeviceIds.size()) - 1);
     device_->setCurrentIndex(dev);
     device_big_->setCurrentIndex(dev);
     chk_hints_->setChecked(s.value("hints", true).toBool());

@@ -39,6 +39,9 @@ ORT_DIR=$(LD_LIBRARY_PATH="$LD_LIB_PATH" ldd "$BUILD/$NAME" | awk '/libonnxrunti
 if [ -n "${ORT_DIR:-}" ]; then
   ORT_DIR=$(dirname "$ORT_DIR")
   cp -L "$ORT_DIR"/libonnxruntime_providers_shared.so "$OUT/lib/" 2>/dev/null || true
+  for f in "$ORT_DIR"/libonnxruntime_providers_openvino.so "$ORT_DIR"/libonnxruntime_providers_vitisai.so; do
+    [ -e "$f" ] && cp -L "$f" "$OUT/lib/" || true
+  done
   # The GPU provider is 300 MB and still needs the user's CUDA libraries, so it
   # stays out of the default bundle; WITH_CUDA=1 builds the full one.
   if [ "${WITH_CUDA:-0}" = "1" ]; then

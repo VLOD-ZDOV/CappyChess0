@@ -12,6 +12,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -21,18 +22,22 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.BookmarkAdd
 import androidx.compose.material.icons.filled.Flag
 import androidx.compose.material.icons.filled.FlipCameraAndroid
-import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
@@ -58,11 +63,13 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import com.capablanca.chess.AppController
+import com.capablanca.chess.AppSection
 import com.capablanca.chess.PlayMode
 import com.capablanca.chess.TransportKind
 import com.capablanca.chess.engine.Variant
 import com.capablanca.chess.multiplayer.ConnectionState
 import kotlin.math.roundToInt
+import kotlin.random.Random
 
 @Composable
 fun PlayScreen(controller: AppController) {
@@ -74,6 +81,10 @@ fun PlayScreen(controller: AppController) {
     var hostAsWhite by remember { mutableStateOf(true) }
     var manualAddress by remember { mutableStateOf("192.168.43.1:43821") }
     var permNote by remember { mutableStateOf("") }
+
+    // Pre-game setup state (does not mutate or launch an active game until tapped)
+    var chosenVariant by remember { mutableStateOf(controller.variant) }
+    var colorChoice by remember { mutableIntStateOf(0) } // 0 = white, 1 = black, 2 = random
 
     val btPermLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
@@ -91,7 +102,9 @@ fun PlayScreen(controller: AppController) {
         } else {
             arrayOf(Manifest.permission.ACCESS_FINE_LOCATION)
         }
-        val missing = needed.filter { ContextCompat.checkSelfPermission(context, it) != PackageManager.PERMISSION_GRANTED }
+        val missing = needed.filter {
+            ContextCompat.checkSelfPermission(context, it) != PackageManager.PERMISSION_GRANTED
+        }
         if (missing.isNotEmpty()) {
             btPermLauncher.launch(missing.toTypedArray())
             return false
@@ -99,6 +112,270 @@ fun PlayScreen(controller: AppController) {
         return true
     }
 
+    if (controller.playInSetup) {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(CbColors.Bg)
+                .padding(horizontal = 10.dp, vertical = 6.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            // Mode selector: vs AI or vs Friend
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                FilterChip(
+                    selected = playTarget == 0,
+                    onClick = { playTarget = 0 },
+                    label = { Text("Против сети", fontSize = 12.sp) },
+                    colors = FilterChipDefaults.filterChipColors(
+                        selectedContainerColor = CbColors.Good,
+                        selectedLabelColor = Color.Black
+                    )
+                )
+                FilterChip(
+                    selected = playTarget == 1,
+                    onClick = { playTarget = 1 },
+                    label = { Text("С другом (Wi-Fi / BT)", fontSize = 12.sp) },
+                    colors = FilterChipDefaults.filterChipColors(
+                        selectedContainerColor = CbColors.Accent,
+                        selectedLabelColor = Color.White
+                    )
+                )
+            }
+
+            if (playTarget == 1) {
+                if (controller.connState == ConnectionState.CONNECTED) {
+                    Button(
+                        onClick = { controller.resumeActivePlayGame() },
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text("Вернуться в игру с другом")
+                    }
+                }
+                FriendLobbyPanel(
+                    controller = controller,
+                    kind = kind,
+                    onKindChange = { kind = it; controller.activeTransport = it },
+                    hostAsWhite = hostAsWhite,
+                    onHostColor = { hostAsWhite = it },
+                    manualAddress = manualAddress,
+                    onManualAddress = { manualAddress = it },
+                    permNote = permNote,
+                    onHost = {
+                        if (kind == TransportKind.BLUETOOTH && !ensureBtPermissions()) return@FriendLobbyPanel
+                        controller.hostGame(kind, hostAsWhite)
+                    },
+                    onDiscover = {
+                        if (kind == TransportKind.BLUETOOTH && !ensureBtPermissions()) return@FriendLobbyPanel
+                        controller.discoverPeers(kind)
+                    },
+                    onJoin = { epId -> controller.joinPeer(kind, epId) },
+                    onMakeDiscoverable = {
+                        if (!ensureBtPermissions()) return@FriendLobbyPanel
+                        context.startActivity(
+                            Intent(BluetoothAdapter.ACTION_REQUEST_DISCOVERABLE)
+                                .putExtra(BluetoothAdapter.EXTRA_DISCOVERABLE_DURATION, 180)
+                        )
+                    },
+                    modifier = Modifier.weight(1f)
+                )
+            } else {
+                Column(
+                    modifier = Modifier
+                        .weight(1f)
+                        .verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    if (controller.hasResumablePlayGame()) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(CbColors.Card)
+                                .padding(10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text("Незавершённая партия", color = CbColors.TextPrimary, fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
+                                Text(
+                                    "${controller.variant.displayName} · ${(controller.movesInt.size + 1) / 2} ход.",
+                                    color = CbColors.TextMuted,
+                                    fontSize = 11.sp
+                                )
+                            }
+                            Button(onClick = { controller.resumeActivePlayGame() }) {
+                                Text("Продолжить", fontSize = 12.sp)
+                            }
+                        }
+                    }
+
+                    // Variant + brief rules card
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(CbColors.Panel)
+                            .padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Text("Вариант и правила", color = CbColors.TextPrimary, fontWeight = FontWeight.Bold, fontSize = 14.sp)
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            for (v in Variant.entries) {
+                                FilterChip(
+                                    selected = chosenVariant == v,
+                                    onClick = { chosenVariant = v },
+                                    label = { Text("${v.displayName} (10×8)", fontSize = 12.sp) },
+                                    colors = FilterChipDefaults.filterChipColors(
+                                        selectedContainerColor = CbColors.Accent,
+                                        selectedLabelColor = Color.White
+                                    )
+                                )
+                            }
+                        }
+                        HorizontalDivider(color = CbColors.Border)
+                        Text(
+                            "• Доска 10×8 (a–j, 1–8). К обычным фигурам добавлены Архиепископ (A = слон + конь) и Канцлер (C = ладья + конь).",
+                            color = CbColors.TextMuted,
+                            fontSize = 11.sp
+                        )
+                        Text(
+                            "• Рокировка: король перемещается на 3 клетки к ладье. В «Готике» король и ферзь в начале поменяны местами с A и C.",
+                            color = CbColors.TextMuted,
+                            fontSize = 11.sp
+                        )
+                        Text(
+                            "• Пешка на последней горизонтали может превратиться также в Архиепископа или Канцлера.",
+                            color = CbColors.TextMuted,
+                            fontSize = 11.sp
+                        )
+                    }
+
+                    // Color selection card
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(CbColors.Panel)
+                            .padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Text("Цвет фигур", color = CbColors.TextPrimary, fontWeight = FontWeight.Bold, fontSize = 14.sp)
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            FilterChip(
+                                selected = colorChoice == 0,
+                                onClick = { colorChoice = 0 },
+                                label = { Text("Белые", fontSize = 12.sp) }
+                            )
+                            FilterChip(
+                                selected = colorChoice == 1,
+                                onClick = { colorChoice = 1 },
+                                label = { Text("Чёрные", fontSize = 12.sp) }
+                            )
+                            FilterChip(
+                                selected = colorChoice == 2,
+                                onClick = { colorChoice = 2 },
+                                label = { Text("Случайно", fontSize = 12.sp) }
+                            )
+                        }
+                    }
+
+                    // Network strength & behavior card
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(CbColors.Panel)
+                            .padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text("Настройки сети", color = CbColors.TextPrimary, fontWeight = FontWeight.Bold, fontSize = 14.sp)
+                            TextButton(
+                                onClick = { controller.navigateTo(AppSection.SETTINGS) },
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+                            ) {
+                                Text("Все настройки", fontSize = 11.sp)
+                            }
+                        }
+                        Text(
+                            "Движок: ${controller.activeBackendText}",
+                            color = if (controller.netReady) CbColors.Good else CbColors.Warn,
+                            fontSize = 11.sp
+                        )
+                        Text(
+                            "Сила игры: ${controller.playNodes} узлов на ход",
+                            color = CbColors.TextPrimary,
+                            fontSize = 12.sp
+                        )
+                        Slider(
+                            value = controller.playNodes.toFloat(),
+                            onValueChange = { controller.playNodes = (it / 50f).roundToInt() * 50 },
+                            valueRange = 50f..1600f
+                        )
+                        Text(
+                            "100–200 — быстрая лёгкая игра · 400 — средний уровень · 800+ — сильно (дольше думает).",
+                            color = CbColors.TextMuted,
+                            fontSize = 11.sp
+                        )
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable { controller.showHintsWhenPlaying = !controller.showHintsWhenPlaying }
+                        ) {
+                            Checkbox(
+                                checked = controller.showHintsWhenPlaying,
+                                onCheckedChange = { controller.showHintsWhenPlaying = it }
+                            )
+                            Column {
+                                Text("Подсказки на моём ходу", color = CbColors.TextPrimary, fontSize = 12.sp)
+                                Text(
+                                    "Показывать стрелки лучшего ответа во время вашей партии.",
+                                    color = CbColors.TextMuted,
+                                    fontSize = 10.sp
+                                )
+                            }
+                        }
+                    }
+
+                    Button(
+                        onClick = {
+                            val asWhite = when (colorChoice) {
+                                0 -> true
+                                1 -> false
+                                else -> Random.nextBoolean()
+                            }
+                            controller.startPlayVsAi(asWhite = asWhite, v = chosenVariant)
+                        },
+                        enabled = controller.netReady,
+                        colors = ButtonDefaults.buttonColors(containerColor = CbColors.Good),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(48.dp)
+                    ) {
+                        Icon(Icons.Default.PlayArrow, contentDescription = null, tint = Color.Black)
+                        Text(
+                            if (controller.netReady) "Начать партию" else "Загрузка сети…",
+                            color = Color.Black,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 15.sp
+                        )
+                    }
+                }
+            }
+        }
+        return
+    }
+
+    // ── Active Game Screen ────────────────────────────────────────────────────
     val kingInCheckSq = if (controller.posState.isCheck) {
         controller.pieces.firstOrNull { it.ptype == 7 && it.color == controller.posState.side }?.square
     } else null
@@ -111,78 +388,6 @@ fun PlayScreen(controller: AppController) {
             .padding(horizontal = 8.dp, vertical = 4.dp),
         verticalArrangement = Arrangement.spacedBy(6.dp)
     ) {
-        // Opponent mode chips: Против сети / Против друга
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            FilterChip(
-                selected = playTarget == 0,
-                onClick = {
-                    playTarget = 0
-                    if (controller.playMode != PlayMode.PLAY_WHITE && controller.playMode != PlayMode.PLAY_BLACK) {
-                        controller.startPlayVsAi(asWhite = true)
-                    }
-                },
-                label = { Text("Против сети", fontSize = 12.sp) },
-                colors = FilterChipDefaults.filterChipColors(selectedContainerColor = CbColors.Good, selectedLabelColor = Color.Black)
-            )
-            FilterChip(
-                selected = playTarget == 1,
-                onClick = { playTarget = 1 },
-                label = { Text("С другом (Wi-Fi / BT)", fontSize = 12.sp) },
-                colors = FilterChipDefaults.filterChipColors(selectedContainerColor = CbColors.Accent, selectedLabelColor = Color.White)
-            )
-            Spacer(Modifier.weight(1f))
-            if (playTarget == 0) {
-                FilterChip(
-                    selected = controller.playMode == PlayMode.PLAY_WHITE,
-                    onClick = { controller.startPlayVsAi(asWhite = true) },
-                    label = { Text("Бел", fontSize = 11.sp) }
-                )
-                FilterChip(
-                    selected = controller.playMode == PlayMode.PLAY_BLACK,
-                    onClick = { controller.startPlayVsAi(asWhite = false) },
-                    label = { Text("Чёр", fontSize = 11.sp) }
-                )
-            }
-        }
-
-        if (playTarget == 1 && controller.connState != ConnectionState.CONNECTED) {
-            // Wi-Fi / BT setup UI before game connects
-            FriendLobbyPanel(
-                controller = controller,
-                kind = kind,
-                onKindChange = { kind = it; controller.activeTransport = it },
-                hostAsWhite = hostAsWhite,
-                onHostColor = { hostAsWhite = it },
-                manualAddress = manualAddress,
-                onManualAddress = { manualAddress = it },
-                permNote = permNote,
-                onHost = {
-                    if (kind == TransportKind.BLUETOOTH && !ensureBtPermissions()) return@FriendLobbyPanel
-                    controller.hostGame(kind, hostAsWhite)
-                },
-                onDiscover = {
-                    if (kind == TransportKind.BLUETOOTH && !ensureBtPermissions()) return@FriendLobbyPanel
-                    controller.discoverPeers(kind)
-                },
-                onJoin = { epId -> controller.joinPeer(kind, epId) },
-                onMakeDiscoverable = {
-                    if (!ensureBtPermissions()) return@FriendLobbyPanel
-                    context.startActivity(Intent(BluetoothAdapter.ACTION_REQUEST_DISCOVERABLE).putExtra(BluetoothAdapter.EXTRA_DISCOVERABLE_DURATION, 180))
-                },
-                modifier = Modifier.weight(1f)
-            )
-            return
-        }
-
-        if (playTarget == 0 && (controller.playMode == PlayMode.ANALYZE || controller.playMode == PlayMode.FRIEND)) {
-            controller.startPlayVsAi(asWhite = true)
-        }
-
-        // Active game bar
         if (controller.engineThinking) {
             LinearProgressIndicator(modifier = Modifier.fillMaxWidth().height(3.dp), color = CbColors.Good)
         }
@@ -206,9 +411,17 @@ fun PlayScreen(controller: AppController) {
                     "С другом (${if (controller.localPlaysWhiteInMp) "белые" else "чёрные"}) · $turnTxt"
                 }
                 controller.engineThinking -> "Сеть считает (${controller.playNodes} узл.)…"
-                else -> "Ваш ход · ${controller.variant.displayName}"
+                else -> "Ваш ход · ${controller.variant.displayName} (${if (controller.playMode == PlayMode.PLAY_WHITE) "белые" else "чёрные"})"
             }
-            Text(statusTxt, color = CbColors.TextPrimary, fontSize = 12.sp, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+            Text(
+                statusTxt,
+                color = CbColors.TextPrimary,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.Medium,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f)
+            )
             if (playTarget == 1 && controller.pendingDrawOffer) {
                 TextButton(onClick = { controller.acceptDrawFriend() }) {
                     Text("Принять ничью", color = CbColors.Good, fontSize = 11.sp)
@@ -229,7 +442,6 @@ fun PlayScreen(controller: AppController) {
             onMoveSelected = { mv -> controller.playMove(mv) }
         )
 
-        // Play action strip
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -249,49 +461,28 @@ fun PlayScreen(controller: AppController) {
                 IconButton(onClick = { controller.resignCurrentGame() }, modifier = Modifier.size(34.dp)) {
                     Icon(Icons.Default.Flag, "Сдаться", tint = CbColors.Danger)
                 }
-                IconButton(onClick = {
-                    if (playTarget == 1) controller.startNewFriendMatch() else controller.newGame()
-                }, modifier = Modifier.size(34.dp)) {
-                    Icon(Icons.Default.Refresh, "Новая", tint = CbColors.TextPrimary)
-                }
             }
-            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
                 if (playTarget == 1) {
                     OutlinedButton(onClick = { controller.offerDrawFriend() }, modifier = Modifier.height(32.dp)) {
                         Text("Ничья", fontSize = 11.sp)
                     }
-                    OutlinedButton(onClick = { controller.disconnectFriend() }, modifier = Modifier.height(32.dp)) {
+                    OutlinedButton(onClick = {
+                        controller.disconnectFriend()
+                        controller.openPlaySetup()
+                    }, modifier = Modifier.height(32.dp)) {
                         Text("Выйти", color = CbColors.Danger, fontSize = 11.sp)
                     }
                 } else {
-                    for (v in Variant.entries) {
-                        FilterChip(
-                            selected = controller.variant == v,
-                            onClick = { controller.setVariantAndReset(v) },
-                            label = { Text(v.displayName.take(4), fontSize = 11.sp) }
-                        )
+                    OutlinedButton(
+                        onClick = { controller.openPlaySetup() },
+                        modifier = Modifier.height(32.dp),
+                        contentPadding = PaddingValues(horizontal = 10.dp)
+                    ) {
+                        Icon(Icons.Default.Tune, contentDescription = null, modifier = Modifier.size(14.dp))
+                        Text(" Настройки / Новая", fontSize = 11.sp)
                     }
                 }
-            }
-        }
-
-        if (playTarget == 0) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(8.dp))
-                    .background(CbColors.Panel)
-                    .padding(horizontal = 10.dp, vertical = 4.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                Text("Сила (${controller.playNodes} узл.)", color = CbColors.TextMuted, fontSize = 11.sp)
-                Slider(
-                    value = controller.playNodes.toFloat(),
-                    onValueChange = { controller.playNodes = (it / 50f).roundToInt() * 50 },
-                    valueRange = 50f..1600f,
-                    modifier = Modifier.weight(1f)
-                )
             }
         }
 
@@ -334,7 +525,7 @@ fun PlayScreen(controller: AppController) {
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     TextButton(onClick = {
                         controller.dismissGameOverDialog()
-                        if (playTarget == 1) controller.startNewFriendMatch() else controller.newGame()
+                        if (playTarget == 1) controller.startNewFriendMatch() else controller.openPlaySetup()
                     }) { Text("Новая") }
                     TextButton(onClick = { controller.dismissGameOverDialog() }) { Text("Закрыть") }
                 }

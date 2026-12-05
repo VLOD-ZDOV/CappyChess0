@@ -157,6 +157,51 @@ class OnnxEvaluator(private val context: Context) {
         return Triple(s, "CPU (${threads}T · XNNPACK)", ComputeBackend.CPU)
     }
 
+    private fun epCacheDir(): File =
+        File(context.noBackupFilesDir ?: context.filesDir, "ep_cache").apply { mkdirs() }
+
+    fun clearEpCache() {
+        epCacheDir().listFiles()?.forEach { it.deleteRecursively() }
+    }
+
+    fun epCacheStatus(): String {
+        val files = epCacheDir().listFiles()?.filter { it.isFile && it.length() > 0L }.orEmpty()
+        if (files.isEmpty()) return "кеш графа ещё не создан"
+        val mb = files.sumOf { it.length() } / (1024f * 1024f)
+        return String.format("кеш есть (%.1f МБ)", mb)
+    }
+
+    private fun createWithEpContext(
+        modelFile: File,
+        backend: ComputeBackend,
+        buildOpts: (OrtSession.SessionOptions) -> Unit
+    ): OrtSession {
+        val ctxFile = File(epCacheDir(), "ctx_${backend.id}_${modelFile.length()}.onnx")
+        if (ctxFile.exists() && ctxFile.length() > 0L) {
+            try {
+                val opts = OrtSession.SessionOptions().apply(buildOpts)
+                return env.createSession(ctxFile.absolutePath, opts)
+            } catch (t: Throwable) {
+                Log.w("CapablancaORT", "Cached EP context load failed for $backend, recompiling", t)
+                ctxFile.delete()
+            }
+        }
+        try {
+            val opts = OrtSession.SessionOptions().apply {
+                buildOpts(this)
+                addConfigEntry("ep.context_enable", "1")
+                addConfigEntry("ep.context_file_path", ctxFile.absolutePath)
+                addConfigEntry("ep.context_embed_mode", "1")
+            }
+            return env.createSession(modelFile.absolutePath, opts)
+        } catch (t: Throwable) {
+            Log.w("CapablancaORT", "EP context dump not supported for $backend (${t.message}), using direct load")
+            if (ctxFile.exists()) ctxFile.delete()
+            val opts = OrtSession.SessionOptions().apply(buildOpts)
+            return env.createSession(modelFile.absolutePath, opts)
+        }
+    }
+
     private fun tryCreateForBackend(
         modelFile: File,
         backend: ComputeBackend,
@@ -173,11 +218,12 @@ class OnnxEvaluator(private val context: Context) {
                         it.epName.contains("Neuron", ignoreCase = true)
                 }
                 check(devices.isNotEmpty()) { "NeuroPilot EP не найден на устройстве" }
-                val opts = OrtSession.SessionOptions().apply {
-                    setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
-                    setSymbolicDimensionValue("batch", 8L)
-                    setIntraOpNumThreads(threads)
-                    addExecutionProvider(
+                val tLoad = System.nanoTime()
+                val s = createWithEpContext(modelFile, backend) { opts ->
+                    opts.setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
+                    opts.setSymbolicDimensionValue("batch", 8L)
+                    opts.setIntraOpNumThreads(threads)
+                    opts.addExecutionProvider(
                         devices,
                         mapOf(
                             "NEURON_FLAG_USE_FP16" to "1",
@@ -185,8 +231,6 @@ class OnnxEvaluator(private val context: Context) {
                         )
                     )
                 }
-                val tLoad = System.nanoTime()
-                val s = env.createSession(modelFile.absolutePath, opts)
                 val loadMs = (System.nanoTime() - tLoad) / 1_000_000.0
                 Log.i("CapablancaORT", "NeuroPilot session created in ${"%.0f".format(loadMs)} ms")
                 s to "MediaTek NeuroPilot NPU + CPU(${threads}T)"
@@ -201,13 +245,12 @@ class OnnxEvaluator(private val context: Context) {
                     put("htp_graph_finalization_optimization_mode", "3")
                     put("enable_htp_fp16_precision", "1")
                 }
-                val opts = OrtSession.SessionOptions().apply {
-                    setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
-                    setIntraOpNumThreads(threads)
-                    val addQnnMethod = this::class.java.getMethod("addQnn", Map::class.java)
-                    addQnnMethod.invoke(this, qnnOpts)
+                val s = createWithEpContext(modelFile, backend) { opts ->
+                    opts.setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
+                    opts.setIntraOpNumThreads(threads)
+                    val addQnnMethod = opts::class.java.getMethod("addQnn", Map::class.java)
+                    addQnnMethod.invoke(opts, qnnOpts)
                 }
-                val s = env.createSession(modelFile.absolutePath, opts)
                 s to "Qualcomm QNN HTP NPU + CPU(${threads}T)"
             }
 

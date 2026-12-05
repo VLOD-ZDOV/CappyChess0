@@ -23,13 +23,18 @@ import pickle
 import argparse
 import subprocess
 import numpy as np
+
+_THIS_DIR = os.path.dirname(os.path.abspath(__file__))
+if _THIS_DIR not in sys.path:
+    sys.path.insert(0, _THIS_DIR)
+from compile_cache import configure_compile_cache
+configure_compile_cache()
+
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from dataclasses import dataclass
 from typing import List, Tuple, Optional
-
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from model import CapablancaNet
 from mcts import UltraFastMCTS, POLICY_SIZE

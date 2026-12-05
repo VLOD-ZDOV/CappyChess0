@@ -7,8 +7,10 @@ cost 4.5 GB of writes at 200k positions and 22 GB at 1M — about 5 TB a day at
 six minutes an iteration. A chunk is ~145 MB whatever the buffer size, and a
 crash loses at most the iteration in flight.
 
-Every file, chunk or single archive, has the same layout — an uncompressed zip
-of .npy members, exactly what np.savez writes:
+Every file, chunk or single archive, has the same layout — a zip archive of .npy
+members (`ZIP_STORED` by default, or `ZIP_DEFLATED` level 1 when
+`CAPABLANCA_COMPRESS_CHUNKS=1` for ~24x smaller cloud-synced chunks), readable
+identically by `np.load`:
 
     boards   (N, ...) f16      pol_idx (N, K) i16, -1 padding
     values   (N,)     f16      pol_val (N, K) f16,  0 padding
@@ -76,8 +78,15 @@ def write_samples(path, samples, meta):
 
     board_shape = np.shape(samples[0][0])
     tmp = path + ".tmp"
-    with zipfile.ZipFile(tmp, "w", compression=zipfile.ZIP_STORED,
-                         allowZip64=True) as zf:
+    compress = os.environ.get("CAPABLANCA_COMPRESS_CHUNKS", "").strip().lower() in (
+        "1", "true", "yes"
+    )
+    zip_kwargs = (
+        {"compression": zipfile.ZIP_DEFLATED, "compresslevel": 1}
+        if compress
+        else {"compression": zipfile.ZIP_STORED}
+    )
+    with zipfile.ZipFile(tmp, "w", allowZip64=True, **zip_kwargs) as zf:
         with zf.open("boards.npy", "w", force_zip64=True) as f:
             np.lib.format.write_array_header_1_0(f, {
                 "descr": np.lib.format.dtype_to_descr(np.dtype(np.float16)),

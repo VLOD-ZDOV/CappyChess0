@@ -336,6 +336,201 @@ class TrainingRegressions(unittest.TestCase):
         mcts_v = train._make_mcts(net, cfg_visits, torch.device("cpu"), batch_size=4, add_dirichlet=True)
         self.assertFalse(mcts_v.disable_early_stop)
 
+    def test_policy_surprise_weights_emphasize_high_kl_and_keep_unit_mean(self):
+        policies = torch.tensor([[1.0, 0.0, 0.0], [1.0, 0.0, 0.0]])
+        logits = torch.tensor([[4.0, 0.0, 0.0], [0.0, 4.0, 0.0]])
+        log_probs = torch.log_softmax(logits, dim=1)
+
+        w_off = train.compute_policy_surprise_weights(policies, log_probs, alpha=0.0)
+        self.assertTrue(torch.allclose(w_off, torch.ones(2)))
+
+        w_on = train.compute_policy_surprise_weights(policies, log_probs, alpha=0.5)
+        self.assertAlmostEqual(float(w_on.mean()), 1.0, places=5)
+        self.assertGreater(float(w_on[1]), float(w_on[0]))
+
+    def test_balanced_eval_book_loads_cleanly(self):
+        import eval as eval_mod
+        book_path = os.path.join(
+            os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+            "python_src", "books", "balanced_8ply.txt",
+        )
+        openings = eval_mod.load_openings(book_path)
+        self.assertGreaterEqual(len(openings), 100)
+        self.assertTrue(all(len(line) == 8 for line in openings))
+
+    def test_effective_kl_anchor_weight_decay(self):
+        cfg = train.Config(
+            kl_anchor="dummy.pth",
+            kl_anchor_weight=0.20,
+            kl_anchor_min_weight=0.02,
+            kl_anchor_decay_iters=10,
+        )
+        self.assertAlmostEqual(train.effective_kl_anchor_weight(cfg, 1), 0.20, places=6)
+        self.assertAlmostEqual(train.effective_kl_anchor_weight(cfg, 6), 0.11, places=6)
+        self.assertAlmostEqual(train.effective_kl_anchor_weight(cfg, 11), 0.02, places=6)
+        self.assertAlmostEqual(train.effective_kl_anchor_weight(cfg, 20), 0.02, places=6)
+
+    def test_configure_compile_cache_sets_persistent_env_and_respects_override(self):
+        import compile_cache
+
+        keys = ("TORCHINDUCTOR_CACHE_DIR", "TRITON_CACHE_DIR", "TORCHINDUCTOR_FX_GRAPH_CACHE")
+        saved = {k: os.environ.get(k) for k in keys}
+        try:
+            for k in keys:
+                os.environ.pop(k, None)
+            with tempfile.TemporaryDirectory() as tmp:
+                inductor_dir = compile_cache.configure_compile_cache(cache_root=tmp)
+                expected_inductor = os.path.join(tmp, "inductor")
+                expected_triton = os.path.join(tmp, "triton")
+                self.assertEqual(inductor_dir, expected_inductor)
+                self.assertEqual(os.environ.get("TORCHINDUCTOR_CACHE_DIR"), expected_inductor)
+                self.assertEqual(os.environ.get("TRITON_CACHE_DIR"), expected_triton)
+                self.assertEqual(os.environ.get("TORCHINDUCTOR_FX_GRAPH_CACHE"), "1")
+                self.assertTrue(os.path.isdir(expected_inductor))
+                self.assertTrue(os.path.isdir(expected_triton))
+
+                # Explicit caller override must be preserved via setdefault.
+                os.environ["TORCHINDUCTOR_CACHE_DIR"] = expected_inductor + "_custom"
+                compile_cache.configure_compile_cache(cache_root=tmp)
+                self.assertEqual(
+                    os.environ.get("TORCHINDUCTOR_CACHE_DIR"),
+                    expected_inductor + "_custom",
+                )
+        finally:
+            for k, v in saved.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+
+    def test_mcts_sync_weights_updates_copy_and_clears_state(self):
+        import copy
+
+        src = CapablancaNet(
+            num_channels=16,
+            num_res_blocks=1,
+            num_transformer_blocks=0,
+            enable_mlh=False,
+            enable_future=False,
+        )
+        mcts_inst = mcts.UltraFastMCTS(
+            src, torch.device("cpu"), batch_size=4, nn_cache=True,
+        )
+        if mcts_inst.net is src:
+            mcts_inst.net = copy.deepcopy(src)
+
+        mcts_inst.nn_cache[b"k"] = ("cached",)
+        mcts_inst._kld_early_exits = 3
+        mcts_inst._kld_total_calls = 10
+        mcts_inst._kld_sims_saved = 40
+        mcts_inst._kld_sims_requested = 100
+
+        with torch.no_grad():
+            for p in src.parameters():
+                p.add_(0.25)
+
+        self.assertTrue(mcts_inst.sync_weights(src))
+        dst = mcts_inst.net._orig_mod if hasattr(mcts_inst.net, "_orig_mod") else mcts_inst.net
+        for s_p, d_p in zip(src.parameters(), dst.parameters()):
+            self.assertTrue(torch.allclose(d_p.float(), s_p.float(), atol=2e-2))
+        self.assertEqual(len(mcts_inst.nn_cache), 0)
+        self.assertEqual(mcts_inst._kld_early_exits, 0)
+        self.assertEqual(mcts_inst._kld_total_calls, 0)
+        self.assertEqual(mcts_inst._kld_sims_saved, 0)
+        self.assertEqual(mcts_inst._kld_sims_requested, 0)
+
+    def test_entropy_temp_ctrl_default_and_override(self):
+        self.assertTrue(train.Config().entropy_temp_ctrl)
+        self.assertFalse(train.Config(entropy_temp_ctrl=False).entropy_temp_ctrl)
+
+    def test_export_onnx_static_batch_arg_parser(self):
+        import export_onnx
+
+        parser = export_onnx.build_arg_parser()
+        args = parser.parse_args(["ckpt.pth:ema", "out.onnx", "--static-batch", "16"])
+        self.assertEqual(args.checkpoint, "ckpt.pth:ema")
+        self.assertEqual(args.output, "out.onnx")
+        self.assertEqual(args.static_batch, 16)
+
+        defaults = parser.parse_args(["ckpt.pth"])
+        self.assertEqual(defaults.output, "capablanca.onnx")
+        self.assertEqual(defaults.static_batch, 0)
+
+    def test_buffer_io_compress_chunks_env_roundtrip(self):
+        import buffer_io
+
+        samples = [
+            (
+                np.zeros((139, 8, 10), dtype=np.float16),
+                (np.array([1, 5], dtype=np.int16), np.array([0.75, 0.25], dtype=np.float16)),
+                1.0,
+                0.25,
+                42,
+                0.125,
+                np.array([1, 5, 9], dtype=np.int16),
+            )
+            for _ in range(16)
+        ]
+        prev = os.environ.get("CAPABLANCA_COMPRESS_CHUNKS")
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                plain_dir = os.path.join(tmp, "plain")
+                comp_dir = os.path.join(tmp, "comp")
+                os.environ.pop("CAPABLANCA_COMPRESS_CHUNKS", None)
+                self.assertTrue(buffer_io.write_chunk(plain_dir, 1, samples))
+                os.environ["CAPABLANCA_COMPRESS_CHUNKS"] = "1"
+                self.assertTrue(buffer_io.write_chunk(comp_dir, 1, samples))
+
+                plain_path = os.path.join(plain_dir, "iter_000001.npz")
+                comp_path = os.path.join(comp_dir, "iter_000001.npz")
+                self.assertLess(os.path.getsize(comp_path), os.path.getsize(plain_path))
+
+                loaded = buffer_io.read_archive(comp_path)
+                roundtripped = buffer_io.arrays_to_samples(loaded)
+                self.assertEqual(len(roundtripped), len(samples))
+                self.assertTrue(np.array_equal(roundtripped[0][0], samples[0][0]))
+                self.assertTrue(np.array_equal(roundtripped[0][1][0], samples[0][1][0]))
+                self.assertAlmostEqual(roundtripped[0][2], 1.0)
+                self.assertEqual(roundtripped[0][4], 42)
+                self.assertTrue(np.array_equal(roundtripped[0][6], samples[0][6]))
+        finally:
+            if prev is None:
+                os.environ.pop("CAPABLANCA_COMPRESS_CHUNKS", None)
+            else:
+                os.environ["CAPABLANCA_COMPRESS_CHUNKS"] = prev
+
+    def test_distill_load_teacher_honors_ema_and_live(self):
+        import distill
+
+        net = tiny_net(smolgen_dim=8)
+        live_sd = {k: v.clone() for k, v in net.state_dict().items()}
+        ema_sd = {k: (v + 1.0 if v.is_floating_point() else v.clone()) for k, v in live_sd.items()}
+        with tempfile.TemporaryDirectory() as tmp:
+            ckpt_path = os.path.join(tmp, "teacher.pth")
+            torch.save({"model": live_sd, "ema": ema_sd}, ckpt_path)
+
+            t_live, _ = distill.load_teacher(ckpt_path + ":model", torch.device("cpu"))
+            t_ema, _ = distill.load_teacher(ckpt_path + ":ema", torch.device("cpu"))
+
+            p_live = next(t_live.parameters()).detach()
+            p_ema = next(t_ema.parameters()).detach()
+            self.assertFalse(torch.allclose(p_live, p_ema))
+            self.assertTrue(torch.allclose(p_ema, p_live + 1.0, atol=1e-5))
+
+    def test_eval_timed_parse_tc_and_budget_bounds(self):
+        import eval_timed
+
+        self.assertEqual(eval_timed.parse_tc("10+0.15"), (10.0, 0.15))
+        self.assertEqual(eval_timed.parse_tc("30"), (30.0, 0.0))
+        with self.assertRaises(ValueError):
+            eval_timed.parse_tc("0+1")
+
+        b_open = eval_timed.budget_seconds(10.0, 0.15, 2)
+        b_mid = eval_timed.budget_seconds(10.0, 0.15, 20)
+        self.assertGreater(b_mid, b_open)
+        self.assertGreaterEqual(b_open, 0.05)
+        self.assertLessEqual(b_mid, 10.0 * 0.4)
+
 
 if __name__ == "__main__":
     unittest.main()

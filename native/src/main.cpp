@@ -29,6 +29,10 @@ int main(int argc, char** argv) {
 
     const QStringList args = app.arguments();
     if (args.contains("--cpu")) window.set_device_by_name("cpu");
+    if (args.contains("--npu")) window.set_device_by_name("npu");
+    const int dev_arg = args.indexOf("--device");
+    if (dev_arg >= 0 && dev_arg + 1 < args.size())
+        window.set_device_by_name(args[dev_arg + 1].toLower());
 
     const int tab = args.indexOf("--tab");
     if (tab >= 0 && tab + 1 < args.size()) {
@@ -51,7 +55,7 @@ int main(int argc, char** argv) {
     for (int i = 1; i < args.size(); ++i) {
         const QString& a = args[i];
         if (a.startsWith("--")) {
-            if (a != "--cpu" && a != "--analyze" && a != "--train-run" && a != "--download-net")
+            if (a != "--cpu" && a != "--npu" && a != "--analyze" && a != "--train-run" && a != "--download-net")
                 ++i;  // skip flag value
             continue;
         }

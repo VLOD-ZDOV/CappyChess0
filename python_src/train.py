@@ -10,6 +10,7 @@
 
 import hashlib
 import os
+import sys
 import shutil
 import signal
 import time
@@ -17,6 +18,12 @@ import pickle
 import random
 import subprocess
 import numpy as np
+
+_THIS_DIR = os.path.dirname(os.path.abspath(__file__))
+if _THIS_DIR not in sys.path:
+    sys.path.insert(0, _THIS_DIR)
+from compile_cache import configure_compile_cache
+configure_compile_cache()
 
 import archive as archive_mod
 import buffer_io
@@ -761,6 +768,7 @@ class Config:
     temperature_moves: int = 50       # more exploration early in the game
     temperature: float = 1.0          # tau for first temperature_moves moves (1.0 = proportional to visit counts)
     temperature_late: float = 0.0     # tau after a 20-ply linear ramp past temperature_moves; 0.0 = hard argmax
+    entropy_temp_ctrl: bool = True    # raise temperature when visit entropy drops below threshold
     games_per_iter: int = 128
     max_game_length: int = 300  # ply
     # A game that has played this many plies in a row is removed from the pool and
@@ -822,6 +830,14 @@ class Config:
     policy_target_mode: str = "visits"
     gumbel_maxvisit_init: float = 50.0
     gumbel_value_scale: float = 0.1
+    # KataGo policy surprise weighting: 0.0 = uniform, 0.5 = 50% uniform + 50% KL/mean(KL).
+    policy_surprise_alpha: float = 0.0
+    forced_playouts_k: float = 0.0
+    rust_eval_cache: int = 0
+    kl_anchor: Optional[str] = None
+    kl_anchor_weight: float = 0.0
+    kl_anchor_min_weight: float = 0.02
+    kl_anchor_decay_iters: int = 0
     # Mask policy logits to the legal moves stored with each sample. Old samples
     # without the mask keep the legacy full-7000 softmax.
     legal_policy_mask: bool = False
@@ -1067,6 +1083,8 @@ def _make_mcts(net, cfg: Config, device: torch.device, batch_size: int,
         rust_fpu=cfg.fpu, policy_temp=cfg.policy_temp,
         dirichlet_eps=cfg.dirichlet_eps,
         disable_early_stop=(cfg.policy_target_mode == "gumbel"),
+        forced_playouts_k=cfg.forced_playouts_k,
+        rust_eval_cache_size=cfg.rust_eval_cache,
     )
 
 
@@ -1839,7 +1857,8 @@ _LAST_FALSE_RESIGNS = 0
 _LAST_RESIGN_VERDICTS = 0
 
 
-def generate_games(net: nn.Module, cfg: Config, device: torch.device, iteration: int = 0) -> List[Sample]:
+def generate_games(net: nn.Module, cfg: Config, device: torch.device, iteration: int = 0,
+                   mcts: Optional[UltraFastMCTS] = None) -> List[Sample]:
     """Self-play with a slot pool.
 
     By the end of a batch two or three of 32 games are still alive, and a call for 16 leaves
@@ -1855,7 +1874,8 @@ def generate_games(net: nn.Module, cfg: Config, device: torch.device, iteration:
     plies in a row, and `--park-tail` parks the rest of the pool at the end of an iteration; both
     go into the shared `_PARKED_GAMES` queue and are finished later in a full batch
     by the same search. The price is that their positions reach the buffer an iteration or two later."""
-    mcts = _make_mcts(net, cfg, device, cfg.mcts_batch, add_dirichlet=True)
+    if mcts is None:
+        mcts = _make_mcts(net, cfg, device, cfg.mcts_batch, add_dirichlet=True)
     all_samples: List[Sample] = []
 
     # The archive is separate from the training buffer: the buffer is a ring and keeps
@@ -2508,9 +2528,36 @@ def _collate_batch(samples: List[CompactSample]):
 
 # ── Training step ─────────────────────────────────────────────────────────────
 
+def compute_policy_surprise_weights(
+    policies: torch.Tensor,
+    log_probs: torch.Tensor,
+    alpha: float,
+) -> torch.Tensor:
+    """KataGo-style per-sample policy surprise weights: (1 - alpha) + alpha * KL / mean(KL)."""
+    if alpha <= 0.0:
+        return torch.ones(policies.size(0), device=policies.device, dtype=log_probs.dtype)
+    ce = -(policies * log_probs).sum(dim=1)
+    target_entropy = -(policies * torch.log(policies.clamp_min(1e-12))).sum(dim=1)
+    kl = (ce - target_entropy).detach().clamp_min(0.0)
+    mean_kl = kl.mean().clamp_min(1e-6)
+    w = (1.0 - alpha) + alpha * (kl / mean_kl)
+    w = w.clamp(0.1, 4.0)
+    return w / w.mean().clamp_min(1e-6)
+
+
+def effective_kl_anchor_weight(cfg: Config, iteration: int) -> float:
+    """Linearly decay Kickstarting KL anchor weight from kl_anchor_weight to kl_anchor_min_weight."""
+    if not cfg.kl_anchor or cfg.kl_anchor_weight <= 0.0:
+        return 0.0
+    if cfg.kl_anchor_decay_iters <= 0:
+        return cfg.kl_anchor_weight
+    t = min(1.0, max(0.0, (iteration - 1) / max(1, cfg.kl_anchor_decay_iters)))
+    return cfg.kl_anchor_weight + t * (cfg.kl_anchor_min_weight - cfg.kl_anchor_weight)
+
+
 def train_epoch(net: nn.Module, optimizer: torch.optim.Optimizer,
                 buffer: ReplayBuffer, cfg: Config, device: torch.device,
-                iteration: int, ema=None):
+                iteration: int, ema=None, kl_anchor_net: Optional[nn.Module] = None):
     """ema: ModelEMA or None; updated AFTER EACH step. (Once per iteration it was
     ~99% random weights at switchover, so self-play played blind and every game
     hit the length limit.)
@@ -2531,6 +2578,8 @@ def train_epoch(net: nn.Module, optimizer: torch.optim.Optimizer,
     total_value_loss = 0.0
     total_mlh_loss = 0.0
     total_future_loss = 0.0
+    total_kl_loss = 0.0
+    kl_weight = effective_kl_anchor_weight(cfg, iteration) if kl_anchor_net is not None else 0.0
     steps = 0
 
     for step_idx in range(effective_steps):
@@ -2552,7 +2601,13 @@ def train_epoch(net: nn.Module, optimizer: torch.optim.Optimizer,
             policy_logits = (logits.masked_fill(~legal_masks, -1e4)
                              if cfg.legal_policy_mask else logits)
             log_probs   = F.log_softmax(policy_logits, dim=1)
-            policy_loss = -(policies * log_probs).sum(dim=1).mean()
+            per_sample_policy = -(policies * log_probs).sum(dim=1)
+            if cfg.policy_surprise_alpha > 0.0:
+                w = compute_policy_surprise_weights(
+                    policies, log_probs, cfg.policy_surprise_alpha)
+                policy_loss = (per_sample_policy * w).mean()
+            else:
+                policy_loss = per_sample_policy.mean()
 
             # WDL: cross-entropy with soft one-hot [Win, Draw, Loss]
             log_wdl    = F.log_softmax(wdl_logits, dim=1)
@@ -2583,6 +2638,22 @@ def train_epoch(net: nn.Module, optimizer: torch.optim.Optimizer,
                     + cfg.mlh_loss_weight * mlh_loss
                     + cfg.future_loss_weight * future_loss)
 
+            if kl_anchor_net is not None and kl_weight > 0.0:
+                with torch.no_grad():
+                    a_logits, a_wdl, _, _ = kl_anchor_net(boards)
+                    a_logits = a_logits.float()
+                    a_wdl = a_wdl.float()
+                a_policy_logits = (a_logits.masked_fill(~legal_masks, -1e4)
+                                   if cfg.legal_policy_mask else a_logits)
+                a_probs = F.softmax(a_policy_logits, dim=1)
+                a_wdl_probs = F.softmax(a_wdl, dim=1)
+                kl_pol = F.kl_div(log_probs, a_probs, reduction="batchmean")
+                kl_wdl = F.kl_div(log_wdl, a_wdl_probs, reduction="batchmean")
+                kl_loss = kl_pol + cfg.value_loss_weight * kl_wdl
+                loss = loss + kl_weight * kl_loss
+            else:
+                kl_loss = torch.zeros((), device=device)
+
         # bfloat16 has the same exponent range as fp32 — GradScaler is not needed
         # and dangerous (the continue below would break scaler.update() state machine).
         loss.backward()
@@ -2603,6 +2674,7 @@ def train_epoch(net: nn.Module, optimizer: torch.optim.Optimizer,
         total_value_loss += value_loss.detach()
         total_mlh_loss += mlh_loss.detach()
         total_future_loss += future_loss.detach()
+        total_kl_loss += kl_loss.detach()
         steps += 1
 
         if steps % cfg.log_every == 0:
@@ -2611,9 +2683,11 @@ def train_epoch(net: nn.Module, optimizer: torch.optim.Optimizer,
             avg_m = float(total_mlh_loss) / steps
             avg_f = float(total_future_loss) / steps
             avg_t = float(total_loss) / steps
+            kl_str = (f"  kl={float(total_kl_loss) / steps:.4f} (w={kl_weight:.3f})"
+                      if kl_weight > 0.0 else "")
             print(f"    step {steps:4d}/{effective_steps} | "
                   f"policy_loss={avg_p:.4f}  value_loss={avg_v:.4f}  "
-                  f"mlh_loss={avg_m:.4f}  future_loss={avg_f:.4f}  total={avg_t:.4f}")
+                  f"mlh_loss={avg_m:.4f}  future_loss={avg_f:.4f}{kl_str}  total={avg_t:.4f}")
 
     n = max(steps, 1)
     return {
@@ -2622,6 +2696,7 @@ def train_epoch(net: nn.Module, optimizer: torch.optim.Optimizer,
         "value_loss": float(total_value_loss) / n,
         "mlh_loss": float(total_mlh_loss) / n,
         "future_loss": float(total_future_loss) / n,
+        "kl_loss": float(total_kl_loss) / n,
         "steps": steps,
     }
 
@@ -3101,9 +3176,36 @@ def train(cfg: Config = None):
                       "для перехода в self-play.\n")
                 return
 
+    kl_anchor_net = None
+    if cfg.kl_anchor and cfg.kl_anchor_weight > 0.0:
+        anchor_ckpt = torch.load(cfg.kl_anchor, map_location=device, weights_only=False)
+        kl_anchor_net = CapablancaNet(**cfg.model_kwargs()).to(device)
+        anchor_sd = anchor_ckpt.get("model", anchor_ckpt)
+        anchor_sd = {k.replace("_orig_mod.", "").replace("module.", ""): v
+                     for k, v in anchor_sd.items()}
+        kl_anchor_net.load_state_dict(anchor_sd, strict=True)
+        kl_anchor_net.eval()
+        for p in kl_anchor_net.parameters():
+            p.requires_grad_(False)
+        print(f"⚓ KL-якорь (Kickstarting): {cfg.kl_anchor} | weight={cfg.kl_anchor_weight:.3f}"
+              + (f" → {cfg.kl_anchor_min_weight:.3f} за {cfg.kl_anchor_decay_iters} итер."
+                 if cfg.kl_anchor_decay_iters > 0 else " (const)") + "\n")
+
     # Baseline temperature the entropy controller relaxes back toward (see below).
     base_temperature = cfg.temperature
     last_iter = (start_iter + cfg.max_iters) if cfg.max_iters > 0 else 100_000
+    selfplay_mcts = None
+
+    def _get_selfplay_mcts():
+        nonlocal selfplay_mcts
+        if cfg.trt_inference:
+            return None
+        if selfplay_mcts is None:
+            selfplay_mcts = _make_mcts(net, cfg, device, cfg.mcts_batch, add_dirichlet=True)
+        else:
+            selfplay_mcts.sync_weights(net)
+        return selfplay_mcts
+
     for iteration in range(start_iter, last_iter):
         iter_start = time.time()
 
@@ -3172,7 +3274,8 @@ def train(cfg: Config = None):
                         try:
                             net.eval()
                             with torch.inference_mode():
-                                samples = generate_games(net, cfg, device, iteration)
+                                samples = generate_games(net, cfg, device, iteration,
+                                                         mcts=_get_selfplay_mcts())
                         finally:
                             cfg.games_per_iter = orig_games
 
@@ -3233,7 +3336,8 @@ def train(cfg: Config = None):
                 try:
                     net.eval()
                     with torch.inference_mode():
-                        samples = generate_games(net, cfg, device, iteration)
+                        samples = generate_games(net, cfg, device, iteration,
+                                                 mcts=_get_selfplay_mcts())
                 finally:
                     cfg.games_per_iter = orig_games
                 if fsf_games_n > 0:
@@ -3252,7 +3356,8 @@ def train(cfg: Config = None):
                 print(f"[Iter {iteration}] ⚙️  Self-play: {cfg.games_per_iter} игр...")
                 net.eval()
                 with torch.inference_mode():
-                    samples = generate_games(net, cfg, device, iteration)
+                    samples = generate_games(net, cfg, device, iteration,
+                                             mcts=_get_selfplay_mcts())
 
             # Book games come after the branches: there are three branches, any may be chosen.
             # Its own path to the engine (`book_fsf_path`), so the `--fsf-path` mode is not enabled.
@@ -3304,19 +3409,20 @@ def train(cfg: Config = None):
         # raise on low entropy, relax back toward the configured baseline on healthy
         # batches (the old one-way decay left temperature stuck near the 2.5 cap).
         entropy = visit_ent if (cfg.policy_target_mode == "gumbel" and visit_ent is not None) else stats.get('entropy_mean', 2.0)
-        if entropy < 1.0:
-            cfg.temperature = min(cfg.temperature * 1.25, 2.5)
-            print(f"  ⚠️  entropy={entropy:.3f} < 1.0 → temperature→{cfg.temperature:.2f}")
-        elif entropy < 1.6:
-            cfg.temperature = min(cfg.temperature * 1.10, 2.0)
-            print(f"  ⚡ entropy={entropy:.3f} < 1.6 → temperature→{cfg.temperature:.2f}")
-        elif abs(cfg.temperature - base_temperature) > 1e-3:
-            # healthy entropy → pull 25% back toward baseline each iteration
-            cfg.temperature += (base_temperature - cfg.temperature) * 0.25
-            if abs(cfg.temperature - base_temperature) < 1e-3:
-                cfg.temperature = base_temperature
-            print(f"  🌡️  entropy={entropy:.3f} ok → temperature→{cfg.temperature:.2f} "
-                  f"(→ baseline {base_temperature:.2f})")
+        if cfg.entropy_temp_ctrl:
+            if entropy < 1.0:
+                cfg.temperature = min(cfg.temperature * 1.25, 2.5)
+                print(f"  ⚠️  entropy={entropy:.3f} < 1.0 → temperature→{cfg.temperature:.2f}")
+            elif entropy < 1.6:
+                cfg.temperature = min(cfg.temperature * 1.10, 2.0)
+                print(f"  ⚡ entropy={entropy:.3f} < 1.6 → temperature→{cfg.temperature:.2f}")
+            elif abs(cfg.temperature - base_temperature) > 1e-3:
+                # healthy entropy → pull 25% back toward baseline each iteration
+                cfg.temperature += (base_temperature - cfg.temperature) * 0.25
+                if abs(cfg.temperature - base_temperature) < 1e-3:
+                    cfg.temperature = base_temperature
+                print(f"  🌡️  entropy={entropy:.3f} ok → temperature→{cfg.temperature:.2f} "
+                      f"(→ baseline {base_temperature:.2f})")
         print()
 
         # ── Training ─────────────────────────────────────────────────────────
@@ -3336,7 +3442,8 @@ def train(cfg: Config = None):
         print(f"  🏋️  Тренировка (до {cfg.train_steps} шагов, ≤1 эпохи)...")
         train_start = time.time()
         # EMA is updated INSIDE train_epoch after each step (correct per-step semantics).
-        metrics = train_epoch(net, optimizer, buffer, cfg, device, iteration, ema=ema)
+        metrics = train_epoch(net, optimizer, buffer, cfg, device, iteration,
+                              ema=ema, kl_anchor_net=kl_anchor_net)
         train_time = time.time() - train_start
         if torch.cuda.is_available():
             torch.cuda.empty_cache()      # and back, before the next self-play
@@ -3523,6 +3630,9 @@ if __name__ == "__main__":
                         help="Температура выборки из root policy в FSF/lagged партиях")
     parser.add_argument("--temperature-moves",    type=int,   default=50,
                         help="Ходов с высокой температурой")
+    parser.add_argument("--no-entropy-temp-ctrl", dest="entropy_temp_ctrl",
+                        action="store_false", default=True,
+                        help="Отключить автоповышение temperature при низкой энтропии визитов.")
     parser.add_argument("--mcts-parallel-sims", type=int, default=8,
                         help="Листьев за шаг MCTS. ceil(--simulations/это) = число "
                              "ПОСЛЕДОВАТЕЛЬНЫХ раундов PUCT; держать >= 12, иначе "
@@ -3571,6 +3681,20 @@ if __name__ == "__main__":
     parser.add_argument("--no-value-balance",    action="store_true",
                         help="Train on the natural outcome distribution instead of "
                              "rebalancing each batch to 33/33/33 W/D/L.")
+    parser.add_argument("--policy-surprise-alpha", type=float, default=0.0,
+                        help="KataGo policy surprise weighting (0=off, 0.5=50%% uniform + 50%% KL/mean(KL)).")
+    parser.add_argument("--forced-playouts-k",   type=float, default=0.0,
+                        help="KataGo Forced Playouts & Policy Target Pruning k (0=off, 2.0=default).")
+    parser.add_argument("--rust-eval-cache",     type=int,   default=0,
+                        help="In-Rust Zobrist NN eval cache size (0=off, e.g. 65536).")
+    parser.add_argument("--kl-anchor",           type=str,   default=None,
+                        help="Kickstarting KL anchor checkpoint path (distilled reference).")
+    parser.add_argument("--kl-anchor-weight",    type=float, default=0.0,
+                        help="Kickstarting KL loss weight (0=off, e.g. 0.15).")
+    parser.add_argument("--kl-anchor-min-weight", type=float, default=0.02,
+                        help="Minimum Kickstarting KL weight after linear decay.")
+    parser.add_argument("--kl-anchor-decay-iters", type=int, default=0,
+                        help="Iterations to decay KL anchor weight (0=constant).")
     parser.add_argument("--policy-target",       choices=["visits", "gumbel"],
                         default="visits",
                         help="Policy training target: 'visits' (legacy visit-count "
@@ -3767,6 +3891,7 @@ if __name__ == "__main__":
         selfplay_groups=args.selfplay_groups,
         temperature=args.temperature,
         temperature_late=args.temperature_late,
+        entropy_temp_ctrl=args.entropy_temp_ctrl,
         opponent_temperature=args.opponent_temperature,
         opening_plies=args.opening_plies,
         random_plies=args.random_plies,
@@ -3797,6 +3922,13 @@ if __name__ == "__main__":
         policy_target_mode=args.policy_target,
         gumbel_maxvisit_init=args.gumbel_maxvisit_init,
         gumbel_value_scale=args.gumbel_value_scale,
+        policy_surprise_alpha=args.policy_surprise_alpha,
+        forced_playouts_k=args.forced_playouts_k,
+        rust_eval_cache=args.rust_eval_cache,
+        kl_anchor=args.kl_anchor,
+        kl_anchor_weight=args.kl_anchor_weight,
+        kl_anchor_min_weight=args.kl_anchor_min_weight,
+        kl_anchor_decay_iters=args.kl_anchor_decay_iters,
         legal_policy_mask=args.legal_policy_mask,
         adjudicate=args.adjudicate,
         adjudicate_q_gate=args.adjudicate_q_gate,

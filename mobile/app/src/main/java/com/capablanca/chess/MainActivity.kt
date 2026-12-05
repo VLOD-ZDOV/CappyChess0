@@ -1,7 +1,9 @@
 package com.capablanca.chess
 
 import android.os.Bundle
+import android.widget.Toast
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Spacer
@@ -32,7 +34,11 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.rememberDrawerState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
@@ -61,6 +67,27 @@ class MainActivity : ComponentActivity() {
             CapablancaTheme {
                 val drawerState = rememberDrawerState(DrawerValue.Closed)
                 val uiScope = rememberCoroutineScope()
+                var lastBackMs by remember { mutableLongStateOf(0L) }
+
+                BackHandler(enabled = true) {
+                    when {
+                        drawerState.isOpen -> uiScope.launch { drawerState.close() }
+                        controller.navigateBack() -> Unit
+                        else -> {
+                            val now = System.currentTimeMillis()
+                            if (now - lastBackMs < 2000L) {
+                                finish()
+                            } else {
+                                lastBackMs = now
+                                Toast.makeText(
+                                    this@MainActivity,
+                                    "Нажмите «Назад» ещё раз для выхода",
+                                    Toast.LENGTH_SHORT
+                                ).show()
+                            }
+                        }
+                    }
+                }
 
                 fun iconFor(sec: AppSection) = when (sec) {
                     AppSection.ANALYSIS -> Icons.Default.GridOn

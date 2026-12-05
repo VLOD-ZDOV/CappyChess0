@@ -24,9 +24,14 @@ import argparse
 import os
 import sys
 
+_THIS_DIR = os.path.dirname(os.path.abspath(__file__))
+if _THIS_DIR not in sys.path:
+    sys.path.insert(0, _THIS_DIR)
+from compile_cache import configure_compile_cache
+configure_compile_cache()
+
 import torch
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import train as T                                              # noqa: E402
 from model import build_net_from_state_dict, describe_arch     # noqa: E402
 
@@ -68,9 +73,11 @@ def main():
         _orig = T._sample_move_from_policy
         T._sample_move_from_policy = lambda e, p, l, tau=a.tau: _orig(e, p, l, tau)
 
+    from model import split_weights, pick_state_dict
+    ckpt_path, which = split_weights(a.checkpoint)
     dev = torch.device(a.device if torch.cuda.is_available() else "cpu")
-    ck = torch.load(a.checkpoint, map_location=dev, weights_only=False)
-    net, sd = build_net_from_state_dict(ck["model"] if "model" in ck else ck)
+    ck = torch.load(ckpt_path, map_location=dev, weights_only=False)
+    net, sd = build_net_from_state_dict(pick_state_dict(ck, which))
     net.load_state_dict(sd, strict=False)
     net = net.to(dev).eval()
     print(f"{a.checkpoint}\n{describe_arch(net)}\n"

@@ -61,6 +61,8 @@ struct Node {
     double draw_sum = 0.0;
     bool expanded = false;
     bool terminal = false;
+    int8_t lower = -1;
+    int8_t upper = 1;
     std::vector<Edge> children;
 
     double q() const {

@@ -108,7 +108,8 @@ class UltraFastMCTS:
                  contempt: float = 0.0, rep_search_perslot: bool = False,
                  rust_c_puct: float = None, trt_inference: bool = False,
                  rust_fpu: float = None, policy_temp: float = 1.0,
-                 dirichlet_eps: float = None, disable_early_stop: bool = False):
+                 dirichlet_eps: float = None, disable_early_stop: bool = False,
+                 forced_playouts_k: float = 0.0, rust_eval_cache_size: int = 0):
         # compile_mode: None, 'default', 'reduce-overhead', 'max-autotune'.
         # 'reduce-overhead' (CUDA graphs) crashes on Blackwell — do not use.
         #
@@ -226,6 +227,8 @@ class UltraFastMCTS:
         self.kld_check_every = max(1, int(kld_check_every))
         self.kld_min_sims_frac = float(kld_min_sims_frac)
         self.disable_early_stop = bool(disable_early_stop)
+        self.forced_playouts_k = float(forced_playouts_k)
+        self.rust_eval_cache_size = int(rust_eval_cache_size)
         self._kld_early_exits = 0       # how many times early-exit fired
         self._kld_total_calls = 0       # total search calls
         self._kld_sims_saved = 0        # total sims saved
@@ -238,6 +241,26 @@ class UltraFastMCTS:
             self.nn_cache.clear()
         self._cache_hits = 0
         self._cache_misses = 0
+
+    def sync_weights(self, net) -> bool:
+        """Refresh the inference copy's weights in-place so torch.compile stays warm."""
+        if self._trt:
+            return False
+        src = net._orig_mod if hasattr(net, "_orig_mod") else net
+        dst = self.net._orig_mod if hasattr(self.net, "_orig_mod") else self.net
+        if dst is not src:
+            with torch.no_grad():
+                for d_p, s_p in zip(dst.parameters(), src.parameters()):
+                    d_p.copy_(s_p)
+                for d_b, s_b in zip(dst.buffers(), src.buffers()):
+                    d_b.copy_(s_b)
+        dst.eval()
+        self.clear_nn_cache()
+        self._kld_early_exits = 0
+        self._kld_total_calls = 0
+        self._kld_sims_saved = 0
+        self._kld_sims_requested = 0
+        return True
 
     def kld_stats(self) -> dict:
         """KLD-early-exit statistics. Useful for logging."""
@@ -496,6 +519,10 @@ class UltraFastMCTS:
             rust_mcts.set_dirichlet_eps(self._dirichlet_eps)
         if self._rust_fpu is not None:
             rust_mcts.set_fpu_reduction(self._rust_fpu)
+        if getattr(self, "forced_playouts_k", 0.0) > 0.0:
+            rust_mcts.set_forced_playouts_k(self.forced_playouts_k)
+        if getattr(self, "rust_eval_cache_size", 0) > 0:
+            rust_mcts.set_eval_cache_size(self.rust_eval_cache_size)
         return rust_mcts
 
     def run_search(self, rust_mcts, simulations: int, deadline: float = None) -> None:

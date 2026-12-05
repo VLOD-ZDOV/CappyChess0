@@ -169,6 +169,27 @@ fun EvalGraphView(
     }
 }
 
+fun formatMateLabelOrNull(stat: MoveStat): String? {
+    val tokens = stat.pv.trim().split(Regex("\\s+")).filter { it.isNotEmpty() }
+    val winPct = (stat.w + 0.5f * stat.d) * 100f
+    if (tokens.isNotEmpty() && tokens.last().endsWith("#")) {
+        val plies = tokens.size
+        if (plies % 2 == 1 && (stat.mate || winPct >= 95f)) {
+            return "#${(plies + 1) / 2}"
+        }
+        if (plies % 2 == 0 && winPct <= 5f) {
+            return "-#${plies / 2}"
+        }
+    }
+    if (stat.mate) return "#1"
+    return null
+}
+
+fun formatMoveEvalLabel(stat: MoveStat): String {
+    return formatMateLabelOrNull(stat)
+        ?: String.format("%.1f%%", (stat.w + 0.5f * stat.d) * 100f)
+}
+
 @Composable
 fun AnalysisMoveCard(
     rank: Int,
@@ -176,7 +197,7 @@ fun AnalysisMoveCard(
     onClick: () -> Unit
 ) {
     val stripe = CbColors.RankColors.getOrElse(rank) { CbColors.TextMuted }
-    val winPct = (stat.w + 0.5f * stat.d) * 100f
+    val evalLabel = formatMoveEvalLabel(stat)
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -211,7 +232,7 @@ fun AnalysisMoveCard(
                     fontFamily = FontFamily.Monospace
                 )
                 Text(
-                    text = if (stat.mate) "Мат" else String.format("%.1f%%", winPct),
+                    text = evalLabel,
                     color = stripe,
                     fontWeight = FontWeight.Bold,
                     fontSize = 14.sp

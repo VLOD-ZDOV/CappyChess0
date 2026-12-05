@@ -253,6 +253,8 @@ void MctsTree::prune(uint64_t root_hash) {
         dst->draw_sum = src->draw_sum;
         dst->expanded = src->expanded;
         dst->terminal = src->terminal;
+        dst->lower = src->lower;
+        dst->upper = src->upper;
         dst->children = src->children;
         remap[src] = dst;
         next_map[h] = dst;
@@ -309,7 +311,7 @@ SearchSnapshot collect_snapshot(const Node* root, const Engine& root_engine, int
         s.d = std::min(1.0, std::max(0.0, c->draw_sum / n));
         s.w = std::max(0.0, (1.0 - s.d + s.q) / 2.0);
         s.l = std::max(0.0, (1.0 - s.d - s.q) / 2.0);
-        s.mate = c->terminal && c->value_sum <= -n + 1e-6;
+        s.mate = (c->upper == -1) || (c->terminal && c->value_sum <= -n + 1e-6);
 
         std::vector<uint32_t> pv{e.move};
         Engine sim = root_engine;
@@ -406,6 +408,8 @@ SearchSnapshot run_mcts_search(
         if (legal.empty()) {
             root->terminal = true;
             root->expanded = true;
+            const double tv = terminal_value(root_engine);
+            root->lower = root->upper = (tv > 0.5 ? 1 : (tv < -0.5 ? -1 : 0));
         } else {
             double sum = 0.0;
             root->children.reserve(legal.size());
@@ -434,6 +438,37 @@ SearchSnapshot run_mcts_search(
         std::vector<Node*> path;
         std::vector<uint32_t> moves;
         Engine sim;
+    };
+
+    auto propagate_bounds = [](const std::vector<Node*>& bpath) {
+        for (int i = static_cast<int>(bpath.size()) - 2; i >= 0; --i) {
+            Node* parent = bpath[i];
+            if (!parent->expanded || parent->children.empty()) break;
+            bool any_child_loses = false;
+            bool all_children_win = true;
+            for (const auto& e : parent->children) {
+                if (e.child->upper == -1) {
+                    any_child_loses = true;
+                    break;
+                }
+                if (e.child->lower != 1) {
+                    all_children_win = false;
+                }
+            }
+            int8_t nl = -1, nu = 1;
+            if (any_child_loses) {
+                nl = 1;
+                nu = 1;
+            } else if (all_children_win) {
+                nl = -1;
+                nu = -1;
+            } else {
+                break;
+            }
+            if (nl == parent->lower && nu == parent->upper) break;
+            parent->lower = nl;
+            parent->upper = nu;
+        }
     };
 
     while (!stop_flag.load() && total < target_sims) {
@@ -472,6 +507,8 @@ SearchSnapshot run_mcts_search(
                         q_in_parent = fpu;
                     }
                     double score = q_in_parent + cpuct * e.prior * sqrt_n / (1 + started);
+                    if (c->upper == -1) score += 100.0;
+                    else if (c->lower == 1) score -= 100.0;
                     if (score > best_score) {
                         best_score = score;
                         best = &e;
@@ -500,6 +537,7 @@ SearchSnapshot run_mcts_search(
                 Engine sim = root_engine;
                 for (uint32_t m : path_moves) sim.move(m);
                 double tv = terminal_value(sim);
+                node->lower = node->upper = (tv > 0.5 ? 1 : (tv < -0.5 ? -1 : 0));
                 bool sign = true;
                 for (auto it = path.rbegin(); it != path.rend(); ++it) {
                     (*it)->visits += 1;
@@ -507,6 +545,7 @@ SearchSnapshot run_mcts_search(
                     (*it)->draw_sum += (tv == 0.0 ? 1.0 : 0.0);
                     sign = !sign;
                 }
+                propagate_bounds(path);
                 ++total;
                 continue;
             }
@@ -518,6 +557,7 @@ SearchSnapshot run_mcts_search(
                 node->terminal = true;
                 node->expanded = true;
                 double tv = terminal_value(sim);
+                node->lower = node->upper = (tv > 0.5 ? 1 : (tv < -0.5 ? -1 : 0));
                 bool sign = true;
                 for (auto it = path.rbegin(); it != path.rend(); ++it) {
                     (*it)->visits += 1;
@@ -525,6 +565,7 @@ SearchSnapshot run_mcts_search(
                     (*it)->draw_sum += (tv == 0.0 ? 1.0 : 0.0);
                     sign = !sign;
                 }
+                propagate_bounds(path);
                 ++total;
                 continue;
             }
@@ -547,9 +588,11 @@ SearchSnapshot run_mcts_search(
                 Pending& p = pending[i];
                 if (!p.leaf->expanded) {
                     std::vector<uint32_t> legal = p.sim.legal_moves();
-                    if (legal.empty()) {
+                    if (legal.empty() || p.sim.is_over()) {
                         p.leaf->terminal = true;
                         p.leaf->expanded = true;
+                        const double tv = terminal_value(p.sim);
+                        p.leaf->lower = p.leaf->upper = (tv > 0.5 ? 1 : (tv < -0.5 ? -1 : 0));
                     } else {
                         double sum = 0.0;
                         std::vector<double> priors;
@@ -576,14 +619,24 @@ SearchSnapshot run_mcts_search(
                     }
                 }
                 for (Node* n : p.path) n->vloss = std::max(0, n->vloss - kVirtualLoss);
-                double v = std::isfinite(qv[i]) ? std::clamp<double>(qv[i], -1.0, 1.0) : 0.0;
-                double dr = std::isfinite(dv[i]) ? std::clamp<double>(dv[i], 0.0, 1.0) : 0.0;
+                double v, dr;
+                if (p.leaf->terminal) {
+                    v = terminal_value(p.sim);
+                    dr = (v == 0.0 ? 1.0 : 0.0);
+                    p.leaf->lower = p.leaf->upper = (v > 0.5 ? 1 : (v < -0.5 ? -1 : 0));
+                } else {
+                    v = std::isfinite(qv[i]) ? std::clamp<double>(qv[i], -1.0, 1.0) : 0.0;
+                    dr = std::isfinite(dv[i]) ? std::clamp<double>(dv[i], 0.0, 1.0) : 0.0;
+                }
                 bool sign = true;
                 for (auto it = p.path.rbegin(); it != p.path.rend(); ++it) {
                     (*it)->visits += 1;
                     (*it)->value_sum += sign ? v : -v;
                     (*it)->draw_sum += dr;
                     sign = !sign;
+                }
+                if (p.leaf->terminal) {
+                    propagate_bounds(p.path);
                 }
             }
             total += n_eval;
