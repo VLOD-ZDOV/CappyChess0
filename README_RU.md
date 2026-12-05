@@ -55,7 +55,7 @@ irm https://raw.githubusercontent.com/VLOD-ZDOV/CappyChess0/main/native/install.
 ## 🧠 Сеть и обучение (Релиз 8.0)
 
 - **Учитель (`8.0-T`, iter 57):** гибрид ResNet + Transformer (`384ch`, 10 conv + 10 transformer-блоков, 12 голов, `Smolgen-128`, SwiGLU, RMSNorm, QK-Norm, относительные позиции, билинейная policy-голова на 7000 ходов, WDL + MLH + future-головы, `55.4M` параметров).
-- **Игровой дистиллят (`8.0`):** `384ch` 5+5 `Smolgen-128` (`29.0M` параметров: `114 МБ` FP32 ONNX для ПК и `58 МБ` FP16 ONNX внутри `89 МБ` Android APK). Работает в `1.56x` быстрее на GPU (`5 931` против `3 798` сим/с) и в `1.92x` быстрее на CPU (`166` против `87` поз/с у `7.1`), обыгрывая учителя `55.4M` на `+56 Elo` (`58.0%`) при равном контроле времени `10s + 0.15s`.
+- **Игровой дистиллят (`8.0`):** `384ch` 5+5 `Smolgen-128` (`29.0M` параметров: `114 МБ` FP32 ONNX для ПК и внутри `146 МБ` Android APK). Работает в `1.56x` быстрее на GPU (`5 931` против `3 798` сим/с) и в `1.92x` быстрее на CPU (`166` против `87` поз/с у `7.1`), обыгрывая учителя `55.4M` на `+56 Elo` (`58.0%`) при равном контроле времени `10s + 0.15s`.
 - **Инфраструктура и ускорители:** MCTS на Rust с переиспользованием дерева, границами мата и сжатым архивом партий (архив размещён в релизе `7.1`). Десктопный C++ GUI поддерживает CPU, CUDA, Intel OpenVINO NPU и AMD VitisAI / WinML NPU; Android поддерживает CPU, NNAPI, QNN и NeuroPilot.
 
 ---
@@ -91,6 +91,13 @@ irm https://raw.githubusercontent.com/VLOD-ZDOV/CappyChess0/main/native/install.
 ## 🖥️ Скриншоты
 
 ![Desktop C++20/Qt6 GUI](assets/gui_desktop.png)
+
+<details>
+<summary>🎬 Пример партии: автор (белые) против сети 8.0 (чёрные, 50 узлов, 0-1)</summary>
+
+![Автор против сети 8.0 (50 узлов, 0-1)](assets/author_vs_net_8_0.gif)
+
+</details>
 
 ---
 

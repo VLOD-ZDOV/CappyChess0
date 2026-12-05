@@ -55,7 +55,7 @@ Moves use UCI notation (`e2e4`), with promotions `q`, `r`, `b`, `n`, `a`, `c` (e
 ## 🧠 Network & Training (Release 8.0)
 
 - **Teacher Architecture (`8.0-T`, iter 57):** Hybrid ResNet + Transformer (`384ch`, 10 residual + 10 transformer blocks, 12 heads, `Smolgen-128`, SwiGLU, RMSNorm, QK-Norm, RPB, bilinear attention policy head over 7000 actions, WDL + MLH + future heads, `55.4M` parameters).
-- **Playing Distillate (`8.0`):** `384ch` 5+5 `Smolgen-128` (`29.0M` parameters, `114 MB` FP32 ONNX for desktop, `58 MB` FP16 ONNX inside the `89 MB` Android APK). Runs `1.56x` faster on GPU (`5,931` vs `3,798` sims/s) and `1.92x` faster on CPU (`166` vs `87` pos/s than `7.1`), beating the `55.4M` teacher `+56 Elo` (`58.0%`) in `10s + 0.15s` timed match play.
+- **Playing Distillate (`8.0`):** `384ch` 5+5 `Smolgen-128` (`29.0M` parameters, `114 MB` FP32 ONNX for desktop and inside the `146 MB` Android APK). Runs `1.56x` faster on GPU (`5,931` vs `3,798` sims/s) and `1.92x` faster on CPU (`166` vs `87` pos/s than `7.1`), beating the `55.4M` teacher `+56 Elo` (`58.0%`) in `10s + 0.15s` timed match play.
 - **Hardware & Training Pipeline:** Rust batched MCTS with tree reuse, virtual loss, proven endgame bounds, KLD early exit, Q-blended WDL targets, and bit-packed archive (hosted in release `7.1`). Desktop C++ GUI supports CPU, CUDA, Intel OpenVINO NPU, and AMD VitisAI / WinML NPU; Android supports CPU, NNAPI, QNN, and NeuroPilot.
 
 ---
@@ -91,6 +91,13 @@ Cumulative Elo sums direct match gains across consecutive releases; internal ite
 ## 🖥️ Screenshots
 
 ![Desktop C++20/Qt6 GUI](assets/gui_desktop.png)
+
+<details>
+<summary>🎬 Sample game: Author (White) vs Capablanca 8.0 (Black, 50 sims, 0-1)</summary>
+
+![Author vs Capablanca 8.0 (50 sims, 0-1)](assets/author_vs_net_8_0.gif)
+
+</details>
 
 ---
 
