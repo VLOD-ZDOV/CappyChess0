@@ -37,6 +37,9 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.util.UUID
+import kotlin.math.pow
+import kotlin.math.roundToInt
+import kotlin.random.Random
 
 enum class AppSection(val title: String) {
     ANALYSIS("Анализ"),
@@ -126,6 +129,7 @@ class AppController(private val context: Context) {
     var cpuThreads by mutableIntStateOf(4)
         private set
     var playNodes by mutableIntStateOf(400)
+    var playTemp by mutableFloatStateOf(0f)
     var analyzeMaxSims by mutableIntStateOf(2400)
     var reviewNodesPerPly by mutableIntStateOf(160)
     var cpuct by mutableFloatStateOf(1.745f)
@@ -684,7 +688,7 @@ class AppController(private val context: Context) {
                     moves = prefix,
                     startFen = fen,
                     sims = playNodes,
-                    batchSize = 8,
+                    batchSize = playNodes.coerceIn(1, 8),
                     cpuct = cpuct,
                     contempt = contempt
                 )
@@ -692,7 +696,7 @@ class AppController(private val context: Context) {
                 if (playMode != PlayMode.PLAY_WHITE && playMode != PlayMode.PLAY_BLACK) return@launch
                 evalsByPly[prefix.size] = MctsController.snapshotWhitePct(snap)
                 if (showHintsWhenPlaying) currentSnapshot = snap
-                val best = snap.moves.firstOrNull()?.move ?: legalMoves.firstOrNull()
+                val best = pickPlayMove(snap) ?: legalMoves.firstOrNull()
                 if (best != null && cursorPly == prefix.size) {
                     playMove(best)
                     statusMessage = "Ход сети: ${NativeEngine.moveUci(best)} (${snap.sims} узл., ${snap.nps} nps)"
@@ -702,6 +706,30 @@ class AppController(private val context: Context) {
                 statusMessage = "Ошибка хода сети: ${t.message}"
             }
         }
+    }
+
+    private fun pickPlayMove(snap: SearchSnapshot): Int? {
+        val list = snap.moves
+        if (list.isEmpty()) return null
+        val temp = playTemp
+        if (temp <= 0.05f || list.size <= 1) return list.first().move
+        val invT = 1.0 / temp.toDouble()
+        val weights = DoubleArray(list.size)
+        var sum = 0.0
+        for (i in list.indices) {
+            val m = list[i]
+            val base = if (playNodes <= 5) maxOf(m.prior.toDouble(), 1e-4) else maxOf(m.visits.toDouble(), 0.5)
+            val w = base.pow(invT)
+            weights[i] = w
+            sum += w
+        }
+        if (sum <= 0.0) return list.first().move
+        var r = Random.nextDouble() * sum
+        for (i in list.indices) {
+            r -= weights[i]
+            if (r <= 0.0) return list[i].move
+        }
+        return list.last().move
     }
 
     fun openPositionInAnalysis(ply: Int) {
@@ -1059,5 +1087,16 @@ class AppController(private val context: Context) {
         bookManager.close()
         evaluator.close()
         scope.cancel()
+    }
+
+    companion object {
+        fun snapPlayNodes(v: Float): Int {
+            val n = v.roundToInt().coerceIn(1, 1600)
+            return when {
+                n < 10 -> n
+                n < 50 -> (n / 5f).roundToInt() * 5
+                else -> ((n / 50f).roundToInt() * 50).coerceAtLeast(50)
+            }
+        }
     }
 }

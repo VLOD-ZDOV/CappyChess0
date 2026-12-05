@@ -9,6 +9,7 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -68,6 +69,7 @@ import com.capablanca.chess.PlayMode
 import com.capablanca.chess.TransportKind
 import com.capablanca.chess.engine.Variant
 import com.capablanca.chess.multiplayer.ConnectionState
+import kotlin.math.abs
 import kotlin.math.roundToInt
 import kotlin.random.Random
 
@@ -310,18 +312,42 @@ fun PlayScreen(controller: AppController) {
                             color = if (controller.netReady) CbColors.Good else CbColors.Warn,
                             fontSize = 11.sp
                         )
+                        Row(
+                            modifier = Modifier.horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            val presets = listOf(
+                                Triple("Новичок", 1, 1.15f),
+                                Triple("Любитель", 10, 0.6f),
+                                Triple("Сильный", 100, 0f),
+                                Triple("Макс", 400, 0f)
+                            )
+                            for ((label, nodes, temp) in presets) {
+                                val selected = controller.playNodes == nodes &&
+                                    abs(controller.playTemp - temp) < 0.05f
+                                FilterChip(
+                                    selected = selected,
+                                    onClick = {
+                                        controller.playNodes = nodes
+                                        controller.playTemp = temp
+                                    },
+                                    label = { Text(label, fontSize = 12.sp) }
+                                )
+                            }
+                        }
                         Text(
-                            "Сила игры: ${controller.playNodes} узлов на ход",
+                            "Сила игры: ${controller.playNodes} узл./ход" +
+                                if (controller.playTemp > 0.05f) " · мягкий режим" else "",
                             color = CbColors.TextPrimary,
                             fontSize = 12.sp
                         )
                         Slider(
                             value = controller.playNodes.toFloat(),
-                            onValueChange = { controller.playNodes = (it / 50f).roundToInt() * 50 },
-                            valueRange = 50f..1600f
+                            onValueChange = { controller.playNodes = AppController.snapPlayNodes(it) },
+                            valueRange = 1f..1600f
                         )
                         Text(
-                            "100–200 — быстрая лёгкая игра · 400 — средний уровень · 800+ — сильно (дольше думает).",
+                            "Новичок (1 узел + мягкий выбор) — для ~1000 Эло · 50 — уже очень сильно · 200–800 — максимум.",
                             color = CbColors.TextMuted,
                             fontSize = 11.sp
                         )

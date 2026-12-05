@@ -4,9 +4,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag to attach binaries to (e.g. 7.1)"
+        description: "Release tag to attach binaries to (e.g. 8.0)"
         required: true
-        default: "7.1"
+        default: "8.0"
   push:
     tags:
       - "[0-9]+.[0-9]+*"
@@ -75,11 +75,13 @@ jobs:
       - name: Download ONNX Runtime (Linux x64)
         run: |
           VER=1.24.4
-          curl -fLo ort.zip "https://api.nuget.org/v3-flatcontainer/microsoft.ml.onnxruntime.gpu.linux/$VER/microsoft.ml.onnxruntime.gpu.linux.$VER.nupkg"
+          curl -fLo ort.zip "https://api.nuget.org/v3-flatcontainer/microsoft.ml.onnxruntime/$VER/microsoft.ml.onnxruntime.$VER.nupkg"
           unzip -q ort.zip -d ort_pkg
           mkdir -p ort/include ort/lib
-          cp -r ort_pkg/buildTransitive/native/include/* ort/include/
+          cp -r ort_pkg/build/native/include/* ort/include/
           cp ort_pkg/runtimes/linux-x64/native/* ort/lib/
+          ln -sf libonnxruntime.so ort/lib/libonnxruntime.so.1
+          ls -la ort/lib
 
       - name: Configure & Build
         run: |

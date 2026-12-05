@@ -51,6 +51,11 @@ if [ -n "${ORT_DIR:-}" ]; then
   fi
 fi
 
+if ! ls "$OUT/lib"/libonnxruntime.so* >/dev/null 2>&1; then
+  echo "ОШИБКА: libonnxruntime.so* не попала в $OUT/lib" >&2
+  exit 1
+fi
+
 patchelf --set-rpath '$ORIGIN/lib' "$OUT/$NAME"
 
 cat > "$OUT/README.txt" <<'EOF'

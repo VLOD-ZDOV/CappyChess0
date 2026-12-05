@@ -110,11 +110,27 @@ fun SettingsScreen(controller: AppController) {
             Text("Узлов на ход сети в игре: ${controller.playNodes}", color = CbColors.TextPrimary, fontSize = 12.sp)
             Slider(
                 value = controller.playNodes.toFloat(),
-                onValueChange = { controller.playNodes = (it / 50f).roundToInt() * 50 },
-                valueRange = 50f..1600f
+                onValueChange = { controller.playNodes = AppController.snapPlayNodes(it) },
+                valueRange = 1f..1600f
             )
             Text(
-                "Сложность соперника в «Играть»: чем больше узлов, тем сильнее и дольше думает сеть (400 — баланс).",
+                "1 узел — для новичков · 50 — уже очень сильно · 400 — стандарт · 800+ — максимум.",
+                color = CbColors.TextMuted,
+                fontSize = 11.sp
+            )
+
+            Text(
+                String.format("Мягкость игры (температура): %.2f", controller.playTemp),
+                color = CbColors.TextPrimary,
+                fontSize = 12.sp
+            )
+            Slider(
+                value = controller.playTemp,
+                onValueChange = { controller.playTemp = (it * 20f).roundToInt() / 20f },
+                valueRange = 0f..1.5f
+            )
+            Text(
+                "0.00 — всегда сильнейший ход · 0.6–1.2 — иногда выбирает неточные ходы для игры на равных.",
                 color = CbColors.TextMuted,
                 fontSize = 11.sp
             )

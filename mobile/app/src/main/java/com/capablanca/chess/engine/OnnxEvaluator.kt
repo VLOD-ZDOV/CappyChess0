@@ -84,7 +84,8 @@ class OnnxEvaluator(private val context: Context) {
         val expectedSize = context.assets.openFd(MODEL_ASSET).use { it.length }
         if (dst.exists() && dst.length() == expectedSize) return dst
 
-        onStatus("Копирование встроенной сети (184 МБ)…")
+        val sizeMb = expectedSize / (1024f * 1024f)
+        onStatus(String.format("Копирование встроенной сети (%.0f МБ)…", sizeMb))
         val tmp = File(dir, "$MODEL_ASSET.tmp")
         context.assets.open(MODEL_ASSET).use { input ->
             FileOutputStream(tmp).use { out ->
@@ -99,6 +100,7 @@ class OnnxEvaluator(private val context: Context) {
         }
         if (dst.exists()) dst.delete()
         tmp.renameTo(dst)
+        clearEpCache()
         return dst
     }
 
@@ -319,7 +321,8 @@ class OnnxEvaluator(private val context: Context) {
                     true
                 }
             }
-        } catch (_: Throwable) {
+        } catch (t: Throwable) {
+            Log.e("CapablancaORT", "inferBatch failed (count=$count, backend=$activeBackend)", t)
             false
         }
     }

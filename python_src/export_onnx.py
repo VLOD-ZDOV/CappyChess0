@@ -106,6 +106,24 @@ def export(src, dst, log=print, static_batch: int = 0, fp16: bool = False):
                 "TopK",
             ],
         )
+        # Ensure blocked terminal ops (e.g. policy Softmax) still emit FP32.
+        for out in model.graph.output:
+            if out.type.tensor_type.elem_type == onnx.TensorProto.FLOAT16:
+                raw_name = f"{out.name}_fp16"
+                for node in model.graph.node:
+                    for idx, o_name in enumerate(node.output):
+                        if o_name == out.name:
+                            node.output[idx] = raw_name
+                model.graph.node.append(
+                    onnx.helper.make_node(
+                        "Cast",
+                        inputs=[raw_name],
+                        outputs=[out.name],
+                        to=onnx.TensorProto.FLOAT,
+                        name=f"{out.name}_cast_to_fp32",
+                    )
+                )
+                out.type.tensor_type.elem_type = onnx.TensorProto.FLOAT
     onnx.save_model(model, dst, save_as_external_data=False)
     sidecar = dst + ".data"
     if os.path.exists(sidecar):
