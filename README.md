@@ -52,11 +52,45 @@ Moves use UCI notation (`e2e4`), with promotions `q`, `r`, `b`, `n`, `a`, `c` (e
 
 ---
 
-## 🧠 Network & Training
+## 🧠 Network & Training (Release 8.0)
 
-- **Architecture:** Hybrid ResNet + Transformer (`384ch`, 10 residual + 10 transformer blocks, 12 heads, SwiGLU, RMSNorm, QK-Norm, RoPE/RPB, bilinear attention policy head over 7000 actions, WDL + MLH + future heads).
-- **Playing Distillate:** `384ch` 5+5 FFN×2 (~21.6M params) — half the size, 2× faster inference, stronger in match play than the teacher.
-- **Training Pipeline:** Rust batched MCTS with tree reuse, virtual loss, proven endgame bounds, playout cap randomization, KLD early exit, Q-blended WDL targets, and a bit-packed game archive.
+- **Teacher Architecture (`8.0-T`, iter 57):** Hybrid ResNet + Transformer (`384ch`, 10 residual + 10 transformer blocks, 12 heads, `Smolgen-128`, SwiGLU, RMSNorm, QK-Norm, RPB, bilinear attention policy head over 7000 actions, WDL + MLH + future heads, `55.4M` parameters).
+- **Playing Distillate (`8.0`):** `384ch` 5+5 `Smolgen-128` (`29.0M` parameters, `114 MB` FP32 ONNX for desktop, `58 MB` FP16 ONNX inside the `89 MB` Android APK). Runs `1.56x` faster on GPU (`5,931` vs `3,798` sims/s) and `1.92x` faster on CPU (`166` vs `87` pos/s than `7.1`), beating the `55.4M` teacher `+56 Elo` (`58.0%`) in `10s + 0.15s` timed match play.
+- **Hardware & Training Pipeline:** Rust batched MCTS with tree reuse, virtual loss, proven endgame bounds, KLD early exit, Q-blended WDL targets, and bit-packed archive (hosted in release `7.1`). Desktop C++ GUI supports CPU, CUDA, Intel OpenVINO NPU, and AMD VitisAI / WinML NPU; Android supports CPU, NNAPI, QNN, and NeuroPilot.
+
+---
+
+## 📈 Strength Progression
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/elo-releases-dark.svg">
+  <img alt="Release-by-release Elo progression over 4.0: 6.0 +215, 6.1 +538, 6.2 +924, 6.3 +1254, 7.0 +1429, 7.1 +1507, 8.0-T +1857, 8.0 29M +1913" src="assets/elo-releases-light.svg">
+</picture>
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/elo-iterations-dark.svg">
+  <img alt="Measured Elo across training iterations anchored at 6.0 = 0, rising from 6.1 (+309) and 6.2 (+677) through 6.3 (+1094), 7.0 (+1269), 7.1 (+1347), Smolgen warm-start (+1554), v4 iter 57 (+1697), and 8.0 29M (+1753)" src="assets/elo-iterations-light.svg">
+</picture>
+
+| Release | Architecture | Params | Step Gain | Cumulative Elo | Key Result / Anchor |
+|---|---|---|---|---|---|
+| **4.0** | ResNet `256ch x 15` | 56.6M | base | 0 | Baseline reference |
+| **6.0** | ResNet+Trans `256ch x 10+10` | 28.6M | +215 | +215 | `77.5%` (85W/16D/19L) vs `4.0` at 800 sims |
+| **6.1** | ResNet+Trans `256ch x 10+10` | 28.5M | +323 | +538 | `86.5%` (164W/18D/18L) vs `6.0`; iter 250 |
+| **6.2** | Hybrid `384ch x 10+10`, attn-policy | 47.0M | +386 | +924 | `90.2%` (173W/15D/12L) vs `6.1` at 800 sims |
+| **6.3** | Hybrid `384ch x 10+10`, attn-policy | 47.0M | +330 | +1254 | `87.0%` (79W/16D/5L) vs `6.2`; `86.0%` vs FSF NNUE Skill 10 |
+| **7.0** | Distillate `384ch x 5+5 FFNx2` | 21.6M | +175 | +1429 | `73.2%` (193W/53D/54L) vs `6.3`; `77.5%` vs FSF-1000n |
+| **7.1** | Hybrid `384ch x 10+10` (iter 1000) | 47.3M | +78 | +1507 | `61.0%` (158W/50D/92L) vs `7.0`; `75.5%` vs FSF-1000n |
+| **8.0-T** | `384ch x 10+10` + `Smolgen-128` | 55.4M | +350 | +1857 | `87.5%` at iter25 + `+12` at iter57; `80.2%` vs FSF-1k, `12.5%` vs FSF-10k |
+| **8.0** | Distillate `384ch x 5+5` + `Smolgen-128` | 29.0M | +56 | +1913 | `58.0%` (38W/40D/22L) vs `8.0-T` in `10s+0.15s` timed match |
+
+Cumulative Elo sums direct match gains across consecutive releases; internal iteration checkpoints on the right chart are anchored at `6.0 = 0`. Full game archive (`capablanca-archive-2026-12-05.tar.zst.part00..02`) is attached to release `7.1`.
+
+---
+
+## 🖥️ Screenshots
+
+![Desktop C++20/Qt6 GUI](assets/gui_desktop.png)
 
 ---
 
