@@ -28,15 +28,19 @@
 
 namespace {
 
-// Architecture line of the v11b run; the presets below only differ in scale.
+// Architecture line of the 8.0-T (Smolgen-128) run; the presets below only differ in scale.
 const char* kArchFlags =
     "--channels 384 --res-blocks 10 --transformer-blocks 10 --transformer-heads 12 "
     "--ffn-mult 4 --swiglu --qk-norm --rmsnorm --no-qkv-bias --abs-pos-embed "
-    "--wide-value --attn-policy --mcts-batch 16 --selfplay-groups 2 "
-    "--mcts-parallel-sims 8 --fast-simulations 100 --c-puct 1.745 --temperature-moves 24 "
-    "--opening-plies 2 --random-plies 4 --random-plies-fraction 0.5 --batch-size 512 "
-    "--no-value-balance --value-q-weight 0.25 --park-tail --kld-min-sims-frac 0.6 "
-    "--resign-wdl-threshold 0.95 --resign-playthrough 0.20 --compile-inference default";
+    "--wide-value --attn-policy --smolgen 128 --mcts-batch 16 --selfplay-groups 2 "
+    "--mcts-parallel-sims 8 --fast-simulations 500 --fast-sim-fraction 0.0 "
+    "--no-playout-cap --c-puct 1.745 --temperature 0.9 --temperature-moves 12 "
+    "--temperature-late 0.0 --no-entropy-temp-ctrl --opening-plies 2 "
+    "--batch-size 256 --buffer-max 1000000 --buffer-min-to-train 120000 "
+    "--ema-start-iter 1 --ema-window-iters 10 --no-value-balance --value-q-weight 0.25 "
+    "--mlh-loss-weight 0.02 --future-loss-weight 0.0 --park-tail --kld-min-sims-frac 0.75 "
+    "--resign-wdl-threshold 0.95 --resign-playthrough 0.05 --compile-inference default "
+    "--rust-eval-cache 131072";
 
 const char* kSmallFlags =
     "--channels 128 --res-blocks 6 --transformer-blocks 2 --transformer-heads 8 "
@@ -117,8 +121,8 @@ TrainerTab::TrainerTab(QWidget* parent) : QWidget(parent) {
     form->setLabelAlignment(Qt::AlignRight);
 
     preset_ = new QComboBox();
-    preset_->addItem("Продолжить линию (v11b, 384x10 + attention)", "v11b");
-    preset_->addItem("Новый цикл с нуля (v11b)", "fresh");
+    preset_->addItem("Продолжить линию (8.0-T, 384x10 + Smolgen-128)", "v11b");
+    preset_->addItem("Новый цикл с нуля (8.0-T, 384x10 + Smolgen-128)", "fresh");
     preset_->addItem("Быстрый тест на процессоре", "quick");
     form->addRow("Пресет", preset_);
 
@@ -155,10 +159,10 @@ TrainerTab::TrainerTab(QWidget* parent) : QWidget(parent) {
         row1->addWidget(s);
         return s;
     };
-    iters_ = add_spin("итераций", 1, 100000, 20, "Сколько итераций self-play + обучения выполнить");
-    games_ = add_spin("партий", 1, 5000, 784, "Партий за итерацию");
-    sims_ = add_spin("симуляций", 8, 20000, 600, "Симуляций на ход в self-play");
-    train_steps_ = add_spin("шагов", 1, 5000, 160, "Шагов оптимизатора за итерацию");
+    iters_ = add_spin("итераций", 1, 100000, 60, "Сколько итераций self-play + обучения выполнить");
+    games_ = add_spin("партий", 1, 5000, 256, "Партий за итерацию");
+    sims_ = add_spin("симуляций", 8, 20000, 500, "Симуляций на ход в self-play");
+    train_steps_ = add_spin("шагов", 1, 5000, 80, "Шагов оптимизатора за итерацию");
     save_every_ = add_spin("сохранять каждые", 1, 1000, 5, "Период сохранения чекпоинтов");
     row1->addStretch();
     form->addRow("Режим", grid);
@@ -167,7 +171,7 @@ TrainerTab::TrainerTab(QWidget* parent) : QWidget(parent) {
     lr_->setDecimals(6);
     lr_->setRange(1e-6, 1e-2);
     lr_->setSingleStep(1e-5);
-    lr_->setValue(2e-4);
+    lr_->setValue(2e-5);
     form->addRow("Learning rate", lr_);
 
     extra_ = new QLineEdit();
@@ -213,9 +217,10 @@ TrainerTab::TrainerTab(QWidget* parent) : QWidget(parent) {
             sims_->setValue(64);
             train_steps_->setValue(40);
         } else {
-            games_->setValue(784);
-            sims_->setValue(600);
-            train_steps_->setValue(160);
+            games_->setValue(256);
+            sims_->setValue(500);
+            train_steps_->setValue(80);
+            lr_->setValue(2e-5);
         }
     });
 

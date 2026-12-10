@@ -131,6 +131,7 @@ private:
     QSpinBox* spin_cpuct_ = nullptr;
     QSpinBox* spin_contempt_ = nullptr;
     QLabel* net_label_ = nullptr;
+    QLabel* backend_label_ = nullptr;
     QLabel* title_label_ = nullptr;
     QLabel* status_ = nullptr;
     QLabel* hint_label_ = nullptr;

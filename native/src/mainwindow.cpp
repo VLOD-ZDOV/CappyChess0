@@ -354,6 +354,10 @@ QWidget* MainWindow::build_analysis_tab() {
     device_->setToolTip("Где считать сеть. Авто: CUDA → Intel/AMD NPU → CPU");
     device_->setFocusPolicy(Qt::NoFocus);
     row2->addWidget(device_);
+    backend_label_ = new QLabel("—");
+    backend_label_->setStyleSheet(QString("color: %1;").arg(theme::FG_DIM));
+    backend_label_->setToolTip("Фактически используемое устройство для расчёта сети");
+    row2->addWidget(backend_label_);
     row2->addWidget(make_vline());
 
     chk_hints_ = new QCheckBox("Подсказки на моём ходу");
@@ -1431,9 +1435,14 @@ void MainWindow::set_net(const QString& raw_path) {
 }
 
 void MainWindow::update_net_label() {
-    net_label_->setText(QString("%1 · %2")
-                            .arg(QFileInfo(net_path_value_).fileName())
-                            .arg(QString::fromStdString(net_.description())));
+    const QString desc = QString::fromStdString(net_.description());
+    net_label_->setText(QString("%1 · %2").arg(QFileInfo(net_path_value_).fileName(), desc));
+    if (backend_label_) {
+        backend_label_->setText(QString("→ %1").arg(desc));
+        const bool accel = net_.on_gpu() || net_.on_npu();
+        backend_label_->setStyleSheet(
+            QString("color: %1;").arg(accel ? theme::FG : theme::FG_DIM));
+    }
 }
 
 void MainWindow::download_latest_net() {

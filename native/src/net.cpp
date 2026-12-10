@@ -40,18 +40,27 @@ bool has_provider(const std::string& name) {
 // Execution providers live in separate shared libraries. Probe before loading so
 // we never claim hardware acceleration while silently falling back to CPU.
 bool shared_lib_loadable(const char* so_name) {
-#if defined(_WIN32)
-    (void)so_name;
-    return true;
-#else
     static std::unordered_map<std::string, bool> cache;
     auto it = cache.find(so_name);
     if (it != cache.end()) return it->second;
+#if defined(_WIN32)
+    std::string dll_name(so_name);
+    if (dll_name.rfind("lib", 0) == 0) dll_name.erase(0, 3);
+    if (dll_name.size() > 3 && dll_name.compare(dll_name.size() - 3, 3, ".so") == 0) {
+        dll_name.replace(dll_name.size() - 3, 3, ".dll");
+    }
+    DWORD old_mode = 0;
+    SetThreadErrorMode(SEM_FAILCRITICALERRORS | SEM_NOOPENFILEERRORBOX, &old_mode);
+    HMODULE h = LoadLibraryA(dll_name.c_str());
+    const bool ok = (h != nullptr);
+    if (h) FreeLibrary(h);
+    SetThreadErrorMode(old_mode, nullptr);
+#else
     void* h = dlopen(so_name, RTLD_NOW | RTLD_LOCAL);
     const bool ok = (h != nullptr);
+#endif
     cache.emplace(so_name, ok);
     return ok;
-#endif
 }
 
 int npu_batch_size() {
@@ -307,9 +316,16 @@ Net::~Net() = default;
 
 bool Net::load(const std::string& path, const std::string& device, std::string* error) {
     try {
-        session_.reset();
-        env_.reset();
-        env_ = std::make_unique<Ort::Env>(ORT_LOGGING_LEVEL_WARNING, "capablanca-gui");
+        const bool is_auto = (device != "cpu" && device != "cuda" &&
+                              device != "npu-intel" && device != "npu-amd" && device != "npu");
+        const OrtLoggingLevel log_level =
+            (is_auto || device == "npu") ? ORT_LOGGING_LEVEL_FATAL : ORT_LOGGING_LEVEL_WARNING;
+        auto reset_env = [&]() {
+            session_.reset();
+            env_.reset();
+            env_ = std::make_unique<Ort::Env>(log_level, "capablanca-gui");
+        };
+        reset_env();
         gpu_ = false;
         npu_ = false;
         fixed_batch_ = 0;
@@ -333,9 +349,14 @@ bool Net::load(const std::string& path, const std::string& device, std::string* 
         auto try_backend = [&](Backend b, std::string* err_out) -> bool {
             try {
                 if (b == Backend::Cuda) {
-                    if (!shared_lib_loadable("libonnxruntime_providers_cuda.so")) {
+#if defined(_WIN32)
+                    const bool has_nv_driver = shared_lib_loadable("nvcuda.dll");
+#else
+                    const bool has_nv_driver = shared_lib_loadable("libcuda.so.1");
+#endif
+                    if (!has_nv_driver || !shared_lib_loadable("libonnxruntime_providers_cuda.so")) {
                         if (err_out)
-                            *err_out = "CUDA-провайдер не загрузился (нужны CUDA 12.x и cuDNN 9.x, либо выберите другой режим)";
+                            *err_out = "CUDA-провайдер не загрузился (нужны драйвер NVIDIA, CUDA 12.x и cuDNN 9.x, либо выберите другой режим)";
                         return false;
                     }
                     Ort::SessionOptions opts = base_opts();
@@ -520,16 +541,28 @@ bool Net::load(const std::string& path, const std::string& device, std::string* 
         } else if (device == "npu") {
             std::string err_intel, err_amd;
             ok = try_backend(Backend::IntelNpu, &err_intel);
-            if (!ok) ok = try_backend(Backend::AmdNpu, &err_amd);
+            if (!ok) {
+                reset_env();
+                ok = try_backend(Backend::AmdNpu, &err_amd);
+            }
             if (!ok && error) {
                 *error = "NPU недоступен:\n• Intel: " + err_intel + "\n• AMD: " + err_amd;
             }
         } else {
-            // auto: CUDA → Intel NPU → AMD NPU → CPU
-            ok = try_backend(Backend::Cuda, nullptr) ||
-                 try_backend(Backend::IntelNpu, nullptr) ||
-                 try_backend(Backend::AmdNpu, nullptr) ||
-                 try_backend(Backend::Cpu, &backend_err);
+            // auto: CUDA → Intel NPU → AMD NPU → CPU (silent fallback, never fails on missing CUDA/NPU)
+            ok = try_backend(Backend::Cuda, nullptr);
+            if (!ok) {
+                reset_env();
+                ok = try_backend(Backend::IntelNpu, nullptr);
+            }
+            if (!ok) {
+                reset_env();
+                ok = try_backend(Backend::AmdNpu, nullptr);
+            }
+            if (!ok) {
+                reset_env();
+                ok = try_backend(Backend::Cpu, &backend_err);
+            }
             if (!ok && error) *error = backend_err;
         }
         if (!ok || !session_) {

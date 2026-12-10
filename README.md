@@ -24,42 +24,6 @@ irm https://raw.githubusercontent.com/VLOD-ZDOV/CappyChess0/main/native/install.
 
 ---
 
-## 📦 Components
-
-| Component | Stack | Role |
-|---|---|---|
-| [`rust_engine/`](rust_engine) | Rust + PyO3 + C ABI | Legal move generation, board rules, batched MCTS |
-| [`python_src/`](python_src) | Python + PyTorch | Self-play trainer, replay buffer, archive, evaluation |
-| [`native/`](native) | C++20 + Qt6 + ONNX Runtime | Native desktop GUI (analysis, play, training dashboard) |
-| [`mobile/`](mobile) | Kotlin + Compose + NDK | Android app (CPU / NNAPI / QNN / NeuroPilot + LAN/BT) |
-
----
-
-## ♟️ Rules in 30 Seconds
-
-Board size is **10×8** (files `a`–`j`, ranks `1`–`8`), starting rank `R N A B Q K B C N R` (king on `f1` / `f8`):
-
-| Piece | Movement |
-|---|---|
-| **A** — Archbishop | Bishop + Knight |
-| **C** — Chancellor | Rook + Knight |
-
-**Castling moves the king three squares:**
-- Kingside: `f1` → `i1` (`f1i1`), rook `j1` → `h1`
-- Queenside: `f1` → `c1` (`f1c1`), rook `a1` → `d1`
-
-Moves use UCI notation (`e2e4`), with promotions `q`, `r`, `b`, `n`, `a`, `c` (e.g. `e7e8a`).
-
----
-
-## 🧠 Network & Training (Release 8.0)
-
-- **Teacher Architecture (`8.0-T`, iter 57):** Hybrid ResNet + Transformer (`384ch`, 10 residual + 10 transformer blocks, 12 heads, `Smolgen-128`, SwiGLU, RMSNorm, QK-Norm, RPB, bilinear attention policy head over 7000 actions, WDL + MLH + future heads, `55.4M` parameters).
-- **Playing Distillate (`8.0`):** `384ch` 5+5 `Smolgen-128` (`29.0M` parameters, `114 MB` FP32 ONNX for desktop and inside the `146 MB` Android APK). Runs `1.56x` faster on GPU (`5,931` vs `3,798` sims/s) and `1.92x` faster on CPU (`166` vs `87` pos/s than `7.1`), beating the `55.4M` teacher `+56 Elo` (`58.0%`) in `10s + 0.15s` timed match play.
-- **Hardware & Training Pipeline:** Rust batched MCTS with tree reuse, virtual loss, proven endgame bounds, KLD early exit, Q-blended WDL targets, and bit-packed archive (hosted in release `7.1`). Desktop C++ GUI supports CPU, CUDA, Intel OpenVINO NPU, and AMD VitisAI / WinML NPU; Android supports CPU, NNAPI, QNN, and NeuroPilot.
-
----
-
 ## 📈 Strength Progression
 
 <picture>
@@ -132,11 +96,70 @@ All matches played 200 color-reversed games from `balanced_8ply.txt` without ope
 
 ---
 
-## 🛠️ Build from Source
+## 🧠 Neural Network Architecture & Design Rationale
+
+### Full Network Stack (`8.0-T` Teacher & `8.0` Distillate)
+
+- **Teacher (`8.0-T`):** `384ch × 10res + 10tb(12h) [55.4M]` — `attn-policy`, `smolgen` (`128`), `qk-norm`, `swiglu`, `rmsnorm`, `no-qkv-bias`, `abs-pos`, `wide-value`, `ffn×4`, `WDL + MLH + Future`
+- **Playing Distillate (`8.0`):** `384ch × 5res + 5tb(12h) [29.0M]` — `attn-policy`, `smolgen` (`128`), `qk-norm`, `swiglu`, `rmsnorm`, `no-qkv-bias`, `abs-pos`, `wide-value`, `ffn×4`, `WDL` (`114 MB` FP32 ONNX)
+
+```
+Input (B, 139, 8, 10)
+  │
+  ▼
+Stem: Conv 3×3 (384ch) → GroupNorm(8ch/grp) → Mish
+  │
+  ▼
+Residual Tower: 10× [Conv → GN → Mish → Conv → GN + SE + Skip]  (5× in 8.0)
+  │
+  ▼  reshape → 80 tokens (10×8 board) + learnable abs-pos embedding
+Transformer Tower: 10× Pre-LN (RMSNorm)  (5× in 8.0)
+  ├── MHA (12 heads, no-qkv-bias) + QK-Norm + 2D RPB + Smolgen-128 (zero-init)
+  └── SwiGLU FFN (ffn×4)
+  │
+  ├──► Policy Head: Bilinear Attention over 80 squares → 7,000 actions
+  ├──► Value Head: Wide WDL (512ch → 3 logits: Win / Draw / Loss)
+  └──► Aux Heads (train only): MLH (plies/200) + Future Move (t+2)
+```
+
+- **Input Representation (`139 × 8 × 10`):** 8 history plies × 17 planes (8 own piece types, 8 opponent piece types, repetition flag) + 3 meta planes (castling rights, halfmove clock, constant ones), canonically flipped to the side-to-move's perspective.
+- **Policy Space (`7,000` actions):** indices `0..6399` encode `from_sq * 80 + to_sq`; `6400..6999` encode promotions across all 6 piece types (`Q, R, B, N, A, C`).
+
+### Why This Architecture?
+
+| Component | Why It Was Chosen |
+|---|---|
+| **Hybrid ResNet + Transformer (`10+10`)** | Convolutions cheaply model local piece geometry (pawn chains, knight forks), while self-attention connects any two squares on the wider `10×8` board in one hop — critical for long-range compound pieces (Archbishop, Chancellor). |
+| **`Smolgen-128` + `RelativePositionBias` + `abs-pos`** | RPB adds translation-invariant `(Δrank, Δfile)` biases, `abs-pos` anchors edge/corner/back-rank geometry, and `Smolgen` squeezes the board into a 128-dim vector to generate position-dependent attention biases (e.g. open vs. closed positions) with a shared projection and zero-init. |
+| **`RMSNorm` + `QK-Norm` + `no-qkv-bias`** | Pre-LN `RMSNorm` and `QK-Norm` prevent attention logit explosion in deep transformer stacks without the extra overhead of `LayerNorm` mean-centering; dropping QKV bias saves parameters without hurting quality. |
+| **`SwiGLU` (`ffn×4`)** | Gated linear units with SiLU gating outperform plain ReLU/GELU FFNs per parameter in the transformer trunk. |
+| **`GroupNorm` + `Mish` in ResNet** | MCTS inference runs at variable batch sizes (down to `batch=1`) over a shifting self-play distribution. `GroupNorm` (8 channels/group) has no running stats, eliminating train/eval drift. |
+| **Bilinear Attention Policy Head** | A dense linear head to `7,000` actions on `10×8` costs `17.9M` parameters; the bilinear `Q/K` attention head shrinks it to `0.18M` parameters while naturally modeling `from → to` square affinity. |
+| **Wide WDL + MLH + Future Heads** | WDL (`3` logits) models draw-heavy chess outcomes better than a scalar tanh value; `wide-value` (`512ch`) adds capacity to the value bottleneck; `MLH` and `Future Move` act as dense auxiliary supervision during training. |
+| **Distillation (`55.4M` → `29.0M`)** | The `5+5` distillate preserves the teacher's positional knowledge while running `1.56×` faster on GPU (`5,931` vs `3,798` sims/s) and `1.92×` faster on CPU (`166` vs `87` pos/s vs `7.1`). Under equal time (`10s + 0.15s`), extra search depth lets `8.0` beat the `55.4M` teacher by `+56 Elo` (`58.0%`). |
+
+---
+
+## 🛠️ Developer Guide: Structure, Build & Run
+
+### Repository Layout
+
+| Directory / File | Stack | Purpose |
+|---|---|---|
+| [`rust_engine/`](rust_engine) | Rust + PyO3 + C ABI | `src/lib.rs` (board, move gen, batched MCTS), `src/capi.rs` (C ABI for C++/NDK) |
+| [`python_src/`](python_src) | Python + PyTorch | `model.py`, `train.py`, `mcts.py`, `distill.py`, `eval.py`, `eval_timed.py`, `export_onnx.py`, `archive.py`, `gui.py` |
+| [`native/`](native) | C++20 + Qt6 + ONNX Runtime | Desktop GUI (`src/`), `include/capablanca.h`, `CMakeLists.txt`, `install.sh`, `install.ps1`, `package-linux.sh` |
+| [`mobile/`](mobile) | Kotlin + Compose + NDK | Android app (`app/src/main/cpp/` JNI bridge + mobile search) |
+| [`tests/`](tests) | Python | Regression tests (`test_review_regressions.py`) |
+| [`assets/`](assets) | SVG / PNG / GIF | Elo progression charts, GUI screenshot, sample game GIF |
+
+---
 
 ### 1. Rust Engine + Python Training
+
 Requires **Python 3.10+**, **Rust** (`rustup.rs`), and an NVIDIA CUDA GPU for self-play training.
 
+**Compile the Rust PyO3 module & run Rust tests:**
 ```bash
 python -m venv venv
 source venv/bin/activate
@@ -144,29 +167,38 @@ pip install maturin numpy torch
 
 cd rust_engine
 PYO3_USE_ABI3_FORWARD_COMPATIBILITY=1 maturin develop --release
+cargo test --release
 cd ..
 
 python -c "import capablanca_engine; print('ok')"
 ```
 
-**Start self-play training:**
+**Start self-play training (`8.0-T` Smolgen-128):**
 ```bash
 cd python_src
 python -u train.py \
   --channels 384 --res-blocks 10 --transformer-blocks 10 --transformer-heads 12 --ffn-mult 4 \
-  --swiglu --qk-norm --rmsnorm --no-qkv-bias --abs-pos-embed --wide-value --attn-policy \
-  --games 784 --mcts-batch 16 --selfplay-groups 2 --mcts-parallel-sims 8 \
-  --simulations 600 --fast-simulations 100 --batch-size 512 --train-steps 160 \
-  --buffer-max 1000000 --lr 2e-4 --value-q-weight 0.25 --no-value-balance \
-  --resign-wdl-threshold 0.95 --compile-inference default --checkpoint-dir checkpoints
+  --swiglu --qk-norm --rmsnorm --no-qkv-bias --abs-pos-embed --wide-value --attn-policy --smolgen 128 \
+  --games 256 --mcts-batch 16 --selfplay-groups 2 --mcts-parallel-sims 8 \
+  --simulations 500 --fast-simulations 500 --fast-sim-fraction 0.0 --no-playout-cap --c-puct 1.745 \
+  --temperature 0.9 --temperature-moves 12 --temperature-late 0.0 --no-entropy-temp-ctrl \
+  --opening-plies 2 --batch-size 256 --train-steps 80 \
+  --buffer-max 1000000 --buffer-min-to-train 120000 --lr 2e-5 --save-every 5 \
+  --ema-start-iter 1 --ema-window-iters 10 --no-value-balance --value-q-weight 0.25 \
+  --mlh-loss-weight 0.02 --future-loss-weight 0.0 --park-tail --kld-min-sims-frac 0.75 \
+  --resign-wdl-threshold 0.95 --resign-playthrough 0.05 --compile-inference default \
+  --rust-eval-cache 131072 --checkpoint-dir checkpoints
 ```
 
-**Export `.pth` to `.onnx`:**
+**Export `.pth` to `.onnx` (use `--static-batch 16` for strict NPU compilers):**
 ```bash
 python python_src/export_onnx.py weights.pth capablanca.onnx
 ```
 
+---
+
 ### 2. Native C++20 / Qt6 GUI
+
 Requires **Qt6 (6.5+)**, **CMake 3.21+**, **Rust**, and **ONNX Runtime** headers/libs (`ONNXRUNTIME_ROOT`):
 ```bash
 cmake -S native -B /tmp/cb-gui -DCMAKE_BUILD_TYPE=Release -DONNXRUNTIME_ROOT=/path/to/ort
@@ -174,7 +206,15 @@ cmake --build /tmp/cb-gui -j
 /tmp/cb-gui/capablanca-gui
 ```
 
+Headless screenshot / verification mode:
+```bash
+QT_QPA_PLATFORM=offscreen CB_SHOT_DELAY=8000 /tmp/cb-gui/capablanca-gui --shot /tmp/shot.png
+```
+
+---
+
 ### 3. Android APK
+
 Requires **Android SDK** + **NDK** and compiled `libcapablanca_jni.so` (`arm64-v8a`):
 ```bash
 cd mobile && ./gradlew assembleRelease

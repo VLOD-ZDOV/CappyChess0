@@ -24,42 +24,6 @@ irm https://raw.githubusercontent.com/VLOD-ZDOV/CappyChess0/main/native/install.
 
 ---
 
-## 📦 Состав проекта
-
-| Модуль | Стек | Назначение |
-|---|---|---|
-| [`rust_engine/`](rust_engine) | Rust + PyO3 + C ABI | Генерация ходов, правила, батчевый MCTS |
-| [`python_src/`](python_src) | Python + PyTorch | Самоигра, буфер повторов, архив, оценка |
-| [`native/`](native) | C++20 + Qt6 + ONNX Runtime | Нативный GUI (анализ, игра, панель обучения) |
-| [`mobile/`](mobile) | Kotlin + Compose + NDK | Android-клиент (CPU / NNAPI / QNN / NeuroPilot + LAN/BT) |
-
----
-
-## ♟️ Правила за 30 секунд
-
-Доска **10×8** (вертикали `a`–`j`, горизонтали `1`–`8`), начальная расстановка `R N A B Q K B C N R` (король на `f1` / `f8`):
-
-| Фигура | Как ходит |
-|---|---|
-| **A** — архиепископ | Слон + Конь |
-| **C** — канцлер | Ладья + Конь |
-
-**Рокировка двигает короля на три клетки:**
-- Короткая: `f1` → `i1` (`f1i1`), ладья `j1` → `h1`
-- Длинная: `f1` → `c1` (`f1c1`), ладья `a1` → `d1`
-
-Ходы в UCI (`e2e4`), превращения: `q`, `r`, `b`, `n`, `a`, `c` (например, `e7e8a`).
-
----
-
-## 🧠 Сеть и обучение (Релиз 8.0)
-
-- **Учитель (`8.0-T`, iter 57):** гибрид ResNet + Transformer (`384ch`, 10 conv + 10 transformer-блоков, 12 голов, `Smolgen-128`, SwiGLU, RMSNorm, QK-Norm, относительные позиции, билинейная policy-голова на 7000 ходов, WDL + MLH + future-головы, `55.4M` параметров).
-- **Игровой дистиллят (`8.0`):** `384ch` 5+5 `Smolgen-128` (`29.0M` параметров: `114 МБ` FP32 ONNX для ПК и внутри `146 МБ` Android APK). Работает в `1.56x` быстрее на GPU (`5 931` против `3 798` сим/с) и в `1.92x` быстрее на CPU (`166` против `87` поз/с у `7.1`), обыгрывая учителя `55.4M` на `+56 Elo` (`58.0%`) при равном контроле времени `10s + 0.15s`.
-- **Инфраструктура и ускорители:** MCTS на Rust с переиспользованием дерева, границами мата и сжатым архивом партий (архив размещён в релизе `7.1`). Десктопный C++ GUI поддерживает CPU, CUDA, Intel OpenVINO NPU и AMD VitisAI / WinML NPU; Android поддерживает CPU, NNAPI, QNN и NeuroPilot.
-
----
-
 ## 📈 Рост силы (Elo и итерации)
 
 <picture>
@@ -132,11 +96,70 @@ irm https://raw.githubusercontent.com/VLOD-ZDOV/CappyChess0/main/native/install.
 
 ---
 
-## 🛠️ Сборка из исходников
+## 🧠 Архитектура нейросети и почему она такая
+
+### Полный стек сети (`8.0-T` и дистиллят `8.0`)
+
+- **Учитель (`8.0-T`):** `384ch × 10res + 10tb(12h) [55.4M]` — `attn-policy`, `smolgen` (`128`), `qk-norm`, `swiglu`, `rmsnorm`, `no-qkv-bias`, `abs-pos`, `wide-value`, `ffn×4`, `WDL + MLH + Future`
+- **Игровой дистиллят (`8.0`):** `384ch × 5res + 5tb(12h) [29.0M]` — `attn-policy`, `smolgen` (`128`), `qk-norm`, `swiglu`, `rmsnorm`, `no-qkv-bias`, `abs-pos`, `wide-value`, `ffn×4`, `WDL` (`114 МБ` FP32 ONNX)
+
+```
+Вход (B, 139, 8, 10)
+  │
+  ▼
+Stem: Conv 3×3 (384ch) → GroupNorm(8ch/группа) → Mish
+  │
+  ▼
+ResNet-башня: 10× [Conv → GN → Mish → Conv → GN + SE + Skip]  (5× в 8.0)
+  │
+  ▼  reshape → 80 токенов (доска 10×8) + обучаемый abs-pos
+Transformer-башня: 10× Pre-LN (RMSNorm)  (5× в 8.0)
+  ├── MHA (12 голов, no-qkv-bias) + QK-Norm + 2D RPB + Smolgen-128 (zero-init)
+  └── SwiGLU FFN (ffn×4)
+  │
+  ├──► Policy-голова: билинейное внимание по 80 клеткам → 7 000 ходов
+  ├──► Value-голова: Wide WDL (512ch → 3 логита: победа / ничья / поражение)
+  └──► Вспомогательные головы (только при обучении): MLH (plies/200) + Future Move (t+2)
+```
+
+- **Вход (`139 × 8 × 10`):** 8 полуходов истории × 17 плоскостей (8 типов своих фигур, 8 типов фигур соперника, флаг повторения позиции) + 3 мета-плоскости (права на рокировку, счётчик полуходов без взятия/пешек, константные единицы) в канонической ориентации со стороны ходящего.
+- **Пространство ходов (`7 000`):** индексы `0..6399` — обычные ходы `from_sq * 80 + to_sq`; `6400..6999` — превращения пешек во все 6 фигур (`Q, R, B, N, A, C`).
+
+### Почему выбран именно такой стек
+
+| Компонент | Зачем и почему так |
+|---|---|
+| **Гибрид ResNet + Transformer (`10+10`)** | Свёртки дёшево ловят локальную геометрию (пешечные цепи, вилки коня), а трансформер связывает любые две клетки доски `10×8` за один шаг — это критично для дальнобойных составных фигур (архиепископ и канцлер). |
+| **`Smolgen-128` + `RelativePositionBias` + `abs-pos`** | RPB задаёт трансляционно-инвариантное смещение по `(Δrank, Δfile)`, `abs-pos` фиксирует геометрию краёв и углов доски, а `Smolgen` сжимает позицию в 128-мерный вектор и генерирует зависимые от позиции bias-матрицы внимания (открытая игра против закрытой) с общим проектором и zero-init. |
+| **`RMSNorm` + `QK-Norm` + `no-qkv-bias`** | Pre-LN `RMSNorm` и `QK-Norm` не дают логитам внимания взрываться в глубоком трансформере без лишнего центрирования среднего как в `LayerNorm`; отказ от QKV-bias убирает лишние параметры без потери качества. |
+| **`SwiGLU` (`ffn×4`)** | Вентильный FFN с SiLU-активацией даёт более высокую выразительность на один параметр, чем обычный ReLU/GELU FFN. |
+| **`GroupNorm` + `Mish` в ResNet** | В MCTS размер батча меняется (вплоть до `batch=1`), а распределение данных в самоигре постоянно сдвигается. `GroupNorm` (8 каналов на группу) не хранит скользящих статистик и не деградирует при смене режима. |
+| **Билинейная attention policy-голова** | Полносвязный слой на `7 000` ходов для доски `10×8` раздувает голову до `17.9M` параметров. Билинейная `Q/K`-голова сокращает её до `0.18M` параметров и естественно описывает связь «откуда → куда». |
+| **Wide WDL + MLH + Future-головы** | WDL (`3` логита) точнее скалярного tanh-value моделирует ничейные позиции; `wide-value` (`512ch`) расширяет узкое место оценки; `MLH` и `Future Move` дают плотный дополнительный сигнал при обучении. |
+| **Дистилляция (`55.4M` → `29.0M`)** | Уменьшенный ученик `5+5` сохраняет позиционное понимание учителя, но работает в `1.56x` быстрее на GPU (`5 931` против `3 798` сим/с) и в `1.92x` быстрее на CPU (`166` против `87` поз/с у `7.1`). При равном контроле времени (`10s + 0.15s`) больший перебор даёт `+56 Elo` (`58.0%`) против самого учителя `55.4M`. |
+
+---
+
+## 🛠️ Для разработчиков: структура, сборка и запуск
+
+### Где что лежит
+
+| Папка / файл | Стек | Назначение |
+|---|---|---|
+| [`rust_engine/`](rust_engine) | Rust + PyO3 + C ABI | `src/lib.rs` (правила, генерация ходов, батчевый MCTS), `src/capi.rs` (C ABI для C++/NDK) |
+| [`python_src/`](python_src) | Python + PyTorch | `model.py`, `train.py`, `mcts.py`, `distill.py`, `eval.py`, `eval_timed.py`, `export_onnx.py`, `archive.py`, `gui.py` |
+| [`native/`](native) | C++20 + Qt6 + ONNX Runtime | Десктопный GUI (`src/`), `include/capablanca.h`, `CMakeLists.txt`, `install.sh`, `install.ps1`, `package-linux.sh` |
+| [`mobile/`](mobile) | Kotlin + Compose + NDK | Android-клиент (`app/src/main/cpp/` — JNI-мост и мобильный поиск) |
+| [`tests/`](tests) | Python | Регрессионные тесты (`test_review_regressions.py`) |
+| [`assets/`](assets) | SVG / PNG / GIF | Графики Elo, скриншот GUI, GIF с примером партии |
+
+---
 
 ### 1. Rust-движок и обучение на Python
+
 Нужны **Python 3.10+**, **Rust** (`rustup.rs`) и видеокарта NVIDIA CUDA для обучения.
 
+**Сборка Python-модуля на Rust и прогон тестов ядра:**
 ```bash
 python -m venv venv
 source venv/bin/activate
@@ -144,29 +167,38 @@ pip install maturin numpy torch
 
 cd rust_engine
 PYO3_USE_ABI3_FORWARD_COMPATIBILITY=1 maturin develop --release
+cargo test --release
 cd ..
 
 python -c "import capablanca_engine; print('ok')"
 ```
 
-**Запуск самоигры и обучения:**
+**Запуск самоигры и обучения (`8.0-T` Smolgen-128):**
 ```bash
 cd python_src
 python -u train.py \
   --channels 384 --res-blocks 10 --transformer-blocks 10 --transformer-heads 12 --ffn-mult 4 \
-  --swiglu --qk-norm --rmsnorm --no-qkv-bias --abs-pos-embed --wide-value --attn-policy \
-  --games 784 --mcts-batch 16 --selfplay-groups 2 --mcts-parallel-sims 8 \
-  --simulations 600 --fast-simulations 100 --batch-size 512 --train-steps 160 \
-  --buffer-max 1000000 --lr 2e-4 --value-q-weight 0.25 --no-value-balance \
-  --resign-wdl-threshold 0.95 --compile-inference default --checkpoint-dir checkpoints
+  --swiglu --qk-norm --rmsnorm --no-qkv-bias --abs-pos-embed --wide-value --attn-policy --smolgen 128 \
+  --games 256 --mcts-batch 16 --selfplay-groups 2 --mcts-parallel-sims 8 \
+  --simulations 500 --fast-simulations 500 --fast-sim-fraction 0.0 --no-playout-cap --c-puct 1.745 \
+  --temperature 0.9 --temperature-moves 12 --temperature-late 0.0 --no-entropy-temp-ctrl \
+  --opening-plies 2 --batch-size 256 --train-steps 80 \
+  --buffer-max 1000000 --buffer-min-to-train 120000 --lr 2e-5 --save-every 5 \
+  --ema-start-iter 1 --ema-window-iters 10 --no-value-balance --value-q-weight 0.25 \
+  --mlh-loss-weight 0.02 --future-loss-weight 0.0 --park-tail --kld-min-sims-frac 0.75 \
+  --resign-wdl-threshold 0.95 --resign-playthrough 0.05 --compile-inference default \
+  --rust-eval-cache 131072 --checkpoint-dir checkpoints
 ```
 
-**Конвертация `.pth` в `.onnx`:**
+**Конвертация `.pth` в `.onnx` (для строгих NPU-компиляторов добавь `--static-batch 16`):**
 ```bash
 python python_src/export_onnx.py weights.pth capablanca.onnx
 ```
 
+---
+
 ### 2. Нативный C++20 / Qt6 GUI
+
 Нужны **Qt6 (6.5+)**, **CMake 3.21+**, **Rust** и **ONNX Runtime** (`ONNXRUNTIME_ROOT`):
 ```bash
 cmake -S native -B /tmp/cb-gui -DCMAKE_BUILD_TYPE=Release -DONNXRUNTIME_ROOT=/path/to/ort
@@ -174,7 +206,15 @@ cmake --build /tmp/cb-gui -j
 /tmp/cb-gui/capablanca-gui
 ```
 
+Headless-проверка со снятием скриншота:
+```bash
+QT_QPA_PLATFORM=offscreen CB_SHOT_DELAY=8000 /tmp/cb-gui/capablanca-gui --shot /tmp/shot.png
+```
+
+---
+
 ### 3. Android APK
+
 Нужны **Android SDK** + **NDK** и собранная `libcapablanca_jni.so` (`arm64-v8a`):
 ```bash
 cd mobile && ./gradlew assembleRelease
