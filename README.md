@@ -28,12 +28,12 @@ irm https://raw.githubusercontent.com/VLOD-ZDOV/CappyChess0/main/native/install.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/elo-releases-dark.svg">
-  <img alt="Release-by-release Elo progression over 4.0: 6.0 +215, 6.1 +538, 6.2 +924, 6.3 +1254, 7.0 +1429, 7.1 +1507, 8.0-T +1857, 8.0 29M +1913" src="assets/elo-releases-light.svg">
+  <img alt="Release-by-release Elo progression over 4.0: 6.0 +215, 6.1 +538, 6.2 +924, 6.3 +1254, 7.0 +1429, 7.1 +1507, 8.0-T +1857, 8.0 29M +1913, 9.0 31M +2152" src="assets/elo-releases-light.svg">
 </picture>
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/elo-iterations-dark.svg">
-  <img alt="Measured Elo across training iterations anchored at 6.0 = 0, rising from 6.1 (+309) and 6.2 (+677) through 6.3 (+1094), 7.0 (+1269), 7.1 (+1347), Smolgen warm-start (+1554), v4 iter 57 (+1697), and 8.0 29M (+1753)" src="assets/elo-iterations-light.svg">
+  <img alt="Measured Elo across training iterations anchored at 6.0 = 0, rising from 6.1 (+309) and 6.2 (+677) through 6.3 (+1094), 7.0 (+1269), 7.1 (+1347), Smolgen warm-start (+1554), 8.0-T (+1697), 8.0 29M (+1753), and the 9.0 line (+1992)" src="assets/elo-iterations-light.svg">
 </picture>
 
 | Release | Architecture | Params | Step Gain | Cumulative Elo | Key Result / Anchor |
@@ -47,6 +47,7 @@ irm https://raw.githubusercontent.com/VLOD-ZDOV/CappyChess0/main/native/install.
 | **7.1** | Hybrid `384ch x 10+10` (iter 1000) | 47.3M | +78 | +1507 | `61.0%` (158W/50D/92L) vs `7.0`; `75.5%` vs FSF-1000n |
 | **8.0-T** | `384ch x 10+10` + `Smolgen-128` | 55.4M | +350 | +1857 | `87.5%` at iter25 + `+12` at iter57; `80.2%` vs FSF-1k, `12.5%` vs FSF-10k |
 | **8.0** | Distillate `384ch x 5+5` + `Smolgen-128` | 29.0M | +56 | +1913 | `58.0%` (38W/40D/22L) vs `8.0-T` in `10s+0.15s` timed match |
+| **9.0** | `384ch x 5+5` + `ChessRayMix` + `Smolgen-128` | 31.0M | +239 | +2152 | `79.8%` (144W/31D/25L) vs `8.0` at 800 sims; `91.5%` vs FSF-1k, `24.5%` vs FSF-10k; `+44 Elo` timed (`c_puct=1.0, ptemp=1.3`) |
 
 Cumulative Elo sums direct match gains across consecutive releases; internal iteration checkpoints on the right chart are anchored at `6.0 = 0`. Full game archive (`capablanca-archive-2026-12-05.tar.zst.part00..02`) is attached to release `7.1`.
 
@@ -98,10 +99,10 @@ All matches played 200 color-reversed games from `balanced_8ply.txt` without ope
 
 ## 🧠 Neural Network Architecture & Design Rationale
 
-### Full Network Stack (`8.0-T` Teacher & `8.0` Distillate)
+### Current Release Stack (`9.0`, `31.0M`)
 
-- **Teacher (`8.0-T`):** `384ch × 10res + 10tb(12h) [55.4M]` — `attn-policy`, `smolgen` (`128`), `qk-norm`, `swiglu`, `rmsnorm`, `no-qkv-bias`, `abs-pos`, `wide-value`, `ffn×4`, `WDL + MLH + Future`
-- **Playing Distillate (`8.0`):** `384ch × 5res + 5tb(12h) [29.0M]` — `attn-policy`, `smolgen` (`128`), `qk-norm`, `swiglu`, `rmsnorm`, `no-qkv-bias`, `abs-pos`, `wide-value`, `ffn×4`, `WDL` (`114 MB` FP32 ONNX)
+- **Release `9.0`:** `384ch x 5res + 5tb(12h) [31.0M]` with `ChessRayMix`, `attn-policy`, `smolgen` (`128`), `qk-norm`, `swiglu`, `rmsnorm`, `no-qkv-bias`, `abs-pos`, `wide-value`, `ffn x 4`, `WDL + MLH`, plus training-only `attack-head`, `hl-gauss`, `opt-policy`, `value-err`, and 3-ply `MTP` (`115 MB` FP32 ONNX with `policy_temp=1.3` baked in)
+- **Previous Teacher (`8.0-T`):** `384ch x 10res + 10tb(12h) [55.4M]` (distilled into `8.0` `29.0M`)
 
 ```
 Input (B, 139, 8, 10)
@@ -138,6 +139,26 @@ Transformer Tower: 10× Pre-LN (RMSNorm)  (5× in 8.0)
 | **Wide WDL + MLH + Future Heads** | WDL (`3` logits) models draw-heavy chess outcomes better than a scalar tanh value; `wide-value` (`512ch`) adds capacity to the value bottleneck; `MLH` and `Future Move` act as dense auxiliary supervision during training. |
 | **Distillation (`55.4M` → `29.0M`)** | The `5+5` distillate preserves the teacher's positional knowledge while running `1.56×` faster on GPU (`5,931` vs `3,798` sims/s) and `1.92×` faster on CPU (`166` vs `87` pos/s vs `7.1`). Under equal time (`10s + 0.15s`), extra search depth lets `8.0` beat the `55.4M` teacher by `+56 Elo` (`58.0%`). |
 
+### Architecture Comparison: Capablanca Chess Zero vs Leela Chess Zero (BT4 / BT5)
+
+| Component | Capablanca Chess Zero | Lc0 (BT4 / BT5) | Practical Effect |
+|---|---|---|---|
+| **2D occlusion ray scan + knight graph (`ChessRayMix`)** | Custom fused Triton op (`ray_scan_triton.py`, active in `9.0`: `+134` -> `+239 Elo` vs `8.0`) | No | Models pins, rays, and knight/compound jumps in one pass (`-0.94%` compiled speed overhead) |
+| **Backbone structure** | Hybrid ResNet + Transformer (`5+5` / `10+10`, `29M-55M`, 10x8) | Pure Transformer (`15` layers, `~190M`, 8x8) | Fast local patterns plus global board view in a compact model |
+| **Normalization** | Pre-LN `RMSNorm`, `GroupNorm`, `QK-Norm` | Post-LayerNorm + DeepNet | Stable attention logits and safe variable-batch inference down to `batch=1` |
+| **Attention and FFN** | SDPA attention + `SwiGLU` (`--gated-attention` is opt-in and measured neutral, ~1% slower) | Standard MHA + `Mish` FFN | Higher accuracy per parameter on the 10x8 board |
+| **Positional encoding** | `Smolgen` + `2D RPB` + `abs-pos` | `Smolgen` (plus RPE/RoPE tests in BT5) | Combines fixed 2D move geometry with position-dependent biases |
+| **Value head** | Wide `WDL` + `HL-Gauss` (`9.0`: `91.5%` vs FSF-1000n, `24.5%` vs FSF-10000n) | `WDL` + scalar Q | Better calibrated evaluations across bins |
+| **Tactical aux supervision** | `Attack / Defense Head` + 3-ply `MTP` (`--mtp-head`, `0%` inference cost) | No | Teaches square control and 3-ply tactics at 0% inference overhead |
+| **Legal-move policy mask** | Masked softmax over 7,000 actions during training (`9.0` line) | Fixed 1,858-move space without dynamic training mask | Avoids wasting capacity on illegal moves on the larger 10x8 board |
+| **Optimizer and replay** | `AdamW` (`Muon` opt-in); `Blunder Replay` (`+22 Elo` A/B at 800 sims, `-21 Elo` timed); `3-ply MTP + Optimistic Policy + Value Error` (`9.0`: `+239 Elo` vs `8.0` at 800 sims, `+44 Elo` extra timed with `c_puct=1.0, policy_temp=1.3`); `value_err` backup weighting tested neutral (`49.6%`) | Nadam/AdamW distributed self-play (BT4 has uncertainty head, no KataGo-style optimistic policy or 3-ply MTP) | Faster convergence, blunder focus, and measurable self-play Elo gains |
+| **GPU inference runtime** | PyTorch SDPA + custom Triton (`smolgen_attn_triton.py`); TensorRT FP16+REFIT (`trt_engine.py`, `23,089 l/s` @ `B=256`); native C++/CUDA engine (`cuda_engine/`, `25,110 l/s` @ `B=256`, `1,850 l/s` @ `B=1`) | C++ CUTLASS fused MHA / TensorRT | Native CUDA engine beats compiled BF16 (`1.40x` at `B=256`, `>2.3x` at `B=1`) and TensorRT FP16 (`1.09x` at `B=256`, `2.49x` at `B=1`) |
+| **Quantization tooling** | `INT8 QAT` + Hadamard rotations (`qat.py`, `top1=95.2%`, `3.6x` lower policy KL vs PTQ) | FP16 / INT8 backends | Ready for quantized deployment without accuracy collapse |
+| **Tree search** | Rust batched MCTS with `c_puct=1.0, policy_temp=1.3` play defaults and optional `Q(s,a)`-FPU (`--q-head` / `--q-fpu-weight`) | C++ DAG search with transpositions + Syzygy tablebases | Zero-cost search tuning adds `+44 Elo` timed and `2.3x` wins vs FSF-10000n |
+| **Next targets** | Wire native `cuda_engine` into `UltraFastMCTS` async self-play, train & A/B test `Q(s,a)`-FPU | Distributed scaling | Faster self-play iterations and sharper first-visit move priors |
+
+Note: `9.0` (`31.0M`, `iter 523`) scored `+239 Elo` (`79.8%`, `144W/31D/25L`, 200g @ 800 sims) over `8.0`, and `+42 Elo` (`56.0%`, `88W/48D/64L`) over its earlier `9.0` checkpoint (`MTP+Opt`). With `c_puct=1.0, policy_temp=1.3` (`+44 Elo` over `1.745 / 1.0` in `10+0.15s` timed match), `9.0` scored `91.5%` (`+178/=10/-12`) vs `FSF-1000n` and `24.5%` (`+41/=16/-143`) vs `FSF-10000n` (`200g @ 800 sims`, `--tau 0`).
+
 ---
 
 ## 🛠️ Developer Guide: Structure, Build & Run
@@ -146,8 +167,9 @@ Transformer Tower: 10× Pre-LN (RMSNorm)  (5× in 8.0)
 
 | Directory / File | Stack | Purpose |
 |---|---|---|
-| [`rust_engine/`](rust_engine) | Rust + PyO3 + C ABI | `src/lib.rs` (board, move gen, batched MCTS), `src/capi.rs` (C ABI for C++/NDK) |
-| [`python_src/`](python_src) | Python + PyTorch | `model.py`, `train.py`, `mcts.py`, `distill.py`, `eval.py`, `eval_timed.py`, `export_onnx.py`, `archive.py`, `gui.py` |
+| [`rust_engine/`](rust_engine) | Rust + PyO3 + C ABI | `src/lib.rs` (board, move gen, batched MCTS with `Q-head` FPU), `src/capi.rs` (C ABI for C++/NDK) |
+| [`cuda_engine/`](cuda_engine) | C++17 + CUDA + cuDNN 9 + cuBLASLt | Native FP16 NHWC inference engine (`25,110 l/s` @ `B=256`, `1,850 l/s` @ `B=1`) |
+| [`python_src/`](python_src) | Python + PyTorch | `model.py`, `train.py`, `mcts.py`, `qat.py`, `distill.py`, `eval.py`, `eval_timed.py`, `export_onnx.py`, `archive.py`, `gui.py` |
 | [`native/`](native) | C++20 + Qt6 + ONNX Runtime | Desktop GUI (`src/`), `include/capablanca.h`, `CMakeLists.txt`, `install.sh`, `install.ps1`, `package-linux.sh` |
 | [`mobile/`](mobile) | Kotlin + Compose + NDK | Android app (`app/src/main/cpp/` JNI bridge + mobile search) |
 | [`tests/`](tests) | Python | Regression tests (`test_review_regressions.py`) |

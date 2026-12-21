@@ -108,6 +108,8 @@ def main():
     ap.add_argument("--fpu", type=float, default=None,
                     help="Пессимизм поиска к непосещённым ходам; в игре "
                          "1.0 доказан матчем (+72 Elo к умолчанию 0.33)")
+    ap.add_argument("--c-puct", type=float, default=1.0)
+    ap.add_argument("--policy-temp", type=float, default=1.3)
     ap.add_argument("--fsf-threads", type=int, default=4)
     ap.add_argument("--fsf-hash", type=int, default=256)
     ap.add_argument("--archive-dir", default="",
@@ -129,7 +131,8 @@ def main():
         sys.exit(f"веса не сошлись: пропущено {len(res.missing_keys)}, "
                  f"лишних {len(res.unexpected_keys)}")
     net = net.to(dev).eval()
-    mcts = UltraFastMCTS(net, dev, c_puct=1.745, batch_size=a.mcts_batch,
+    mcts = UltraFastMCTS(net, dev, c_puct=a.c_puct, rust_c_puct=a.c_puct,
+                         policy_temp=a.policy_temp, batch_size=a.mcts_batch,
                          parallel_sims=a.parallel_sims, add_dirichlet=False,
                          compile_mode=None, nn_cache=True, rust_fpu=a.fpu)
     fsf = TimedFSF(a.fsf_path, threads=a.fsf_threads, hash_mb=a.fsf_hash)

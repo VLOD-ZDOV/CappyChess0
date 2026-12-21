@@ -1732,9 +1732,10 @@ mod tests {
         let b = Board::start();
         let h = compute_board_hash(&b);
         assert!(cache.get(h).is_none());
-        cache.insert(h, CachedEval { priors: vec![0.5, 0.5], v: 0.25, d: 0.1, m_ply: 40.0 });
+        cache.insert(h, CachedEval { priors: vec![0.5, 0.5], q_priors: None, v: 0.25, d: 0.1, m_ply: 40.0, err: 0.5 });
         let hit = cache.get(h).expect("cache should hit");
         assert!((hit.v - 0.25).abs() < 1e-6);
+        assert!((hit.err - 0.5).abs() < 1e-6);
         assert_eq!(cache.stats(), (1, 1));
         cache.clear();
         assert_eq!(cache.stats(), (0, 0));
@@ -1777,6 +1778,161 @@ mod tests {
         assert!(!pruned.iter().any(|&(ci, _)| ci == c2));
         let c1_kept = pruned.iter().find(|&&(ci, _)| ci == c1).map(|&(_, v)| v).unwrap_or(0);
         assert!(c1_kept < 10, "expected c1 visits < 10 after pruning, got {c1_kept}");
+    }
+
+    #[test]
+    fn test_kld_compute_gain_fast_and_reordered_paths() {
+        let mut mcts = SingleMcts::new(Board::start());
+        let root = mcts.root;
+        let c0 = mcts.arena.add(MctsNode::new(1 << 10, 0.7, 1, Some(root)));
+        let c1 = mcts.arena.add(MctsNode::new(2 << 10, 0.3, 1, Some(root)));
+        mcts.arena.get_mut(c0).visits = 30;
+        mcts.arena.get_mut(c1).visits = 10;
+        {
+            let r = mcts.arena.get_mut(root);
+            r.is_expanded = true;
+            r.children = vec![c0, c1];
+            r.visits = 40;
+        }
+        mcts.kld_take_snapshot();
+
+        mcts.arena.get_mut(c0).visits = 50;
+        mcts.arena.get_mut(c1).visits = 30;
+        let expected_kl = {
+            let eps = 1e-8_f32;
+            let p0 = 30.0 / 40.0;
+            let p1 = 10.0 / 40.0;
+            let q0 = 50.0 / 80.0;
+            let q1 = 30.0 / 80.0;
+            p0 * ((p0 + eps).ln() - (q0 + eps).ln()) + p1 * ((p1 + eps).ln() - (q1 + eps).ln())
+        };
+        let kl_fast = mcts.kld_compute_gain();
+        assert!((kl_fast - expected_kl).abs() < 1e-6, "fast path KL {kl_fast} != {expected_kl}");
+
+        // Reorder children to exercise fallback lookup.
+        mcts.arena.get_mut(root).children = vec![c1, c0];
+        let kl_fallback = mcts.kld_compute_gain();
+        assert!((kl_fallback - expected_kl).abs() < 1e-6, "fallback KL {kl_fallback} != {expected_kl}");
+    }
+
+    #[test]
+    fn test_revalidate_twofold_uses_position_hash() {
+        let mut mcts = SingleMcts::new(Board::start());
+        let root = mcts.root;
+        let root_hash = mcts.arena.get(root).position_hash;
+
+        // Node still repeating an ancestor inside the tree (root_hash).
+        let keep_node = mcts.arena.add(MctsNode::new(1 << 10, 0.5, 1, Some(root)));
+        {
+            let n = mcts.arena.get_mut(keep_node);
+            n.is_terminal = true;
+            n.is_expanded = true;
+            n.terminal_kind = TERMINAL_KIND_TWOFOLD;
+            n.position_hash = root_hash;
+            n.lower = 0;
+            n.upper = 0;
+        }
+
+        // Node whose hash no longer repeats anything in tree or position_history.
+        let reset_node = mcts.arena.add(MctsNode::new(2 << 10, 0.5, 1, Some(root)));
+        {
+            let n = mcts.arena.get_mut(reset_node);
+            n.is_terminal = true;
+            n.is_expanded = true;
+            n.terminal_kind = TERMINAL_KIND_TWOFOLD;
+            n.position_hash = root_hash ^ 0x1234_5678_9abc_def0;
+            n.lower = 0;
+            n.upper = 0;
+        }
+
+        mcts.arena.get_mut(root).children = vec![keep_node, reset_node];
+        mcts.arena.get_mut(root).is_expanded = true;
+
+        mcts.revalidate_after_root_shift();
+
+        let kept = mcts.arena.get(keep_node);
+        assert!(kept.is_terminal);
+        assert_eq!(kept.terminal_kind, TERMINAL_KIND_TWOFOLD);
+
+        let reset = mcts.arena.get(reset_node);
+        assert!(!reset.is_terminal);
+        assert!(!reset.is_expanded);
+        assert_eq!(reset.terminal_kind, TERMINAL_KIND_NONE);
+        assert_eq!((reset.lower, reset.upper), (-1, 1));
+    }
+
+    #[test]
+    fn test_value_err_weight_and_terminal_certainty() {
+        let mut mcts = SingleMcts::new(Board::start());
+        assert!((mcts.err_weight(0.0) - 1.0).abs() < 1e-6);
+        assert!((mcts.err_weight(0.5) - 1.0).abs() < 1e-6);
+
+        mcts.value_err_power = 1.0;
+        let w_term = mcts.err_weight(0.0);
+        let w_unc = mcts.err_weight(0.5);
+        assert!((w_term - 20.0).abs() < 1e-4, "expected terminal weight 20.0, got {w_term}");
+        assert!((w_unc - (1.0 / 0.55)).abs() < 1e-4, "expected 0.5 err weight ~1.818, got {w_unc}");
+        assert!(w_term > w_unc);
+
+        let cache = EvalCache::new(16);
+        let h = compute_board_hash(&Board::start());
+        cache.insert(h, CachedEval { priors: vec![1.0], q_priors: None, v: 0.1, d: 0.2, m_ply: 10.0, err: 0.25 });
+        let hit = cache.get(h).expect("cache hit");
+        assert!((hit.err - 0.25).abs() < 1e-6);
+    }
+
+    #[test]
+    fn test_q_fpu_blending_and_unvisited_selection() {
+        let b = Board::start();
+        let legal = b.gen_legal();
+        assert!(legal.len() >= 2);
+        let side = b.side;
+        let mut pol = vec![1e-4_f32; POLICY_SIZE_MCTS];
+        let mut q_moves = vec![-0.9_f32; POLICY_SIZE_MCTS];
+        let p0 = Board::move_to_idx(legal[0].0, legal[0].1, legal[0].2, side);
+        let p1 = Board::move_to_idx(legal[1].0, legal[1].1, legal[1].2, side);
+        pol[p0] = 0.6;
+        pol[p1] = 0.3;
+        q_moves[p0] = -0.9;
+        q_moves[p1] = 0.9;
+
+        let mut rng = 42u64;
+        let mut mcts_off = SingleMcts::new(b.clone());
+        mcts_off.add_dirichlet = false;
+        mcts_off.q_fpu_weight = 0.0;
+        mcts_off.expand_extract_priors(mcts_off.root, &b, &pol, Some(&q_moves), false, &mut rng);
+        let c_off = mcts_off.arena.get(mcts_off.root).children[0];
+        let m_off = mcts_off.arena.get(c_off).move_from_parent;
+        let leaf_off = mcts_off.select().expect("leaf with q_fpu off");
+        assert_eq!(mcts_off.arena.get(leaf_off).move_from_parent, m_off);
+
+        let mut mcts_on = SingleMcts::new(b.clone());
+        mcts_on.add_dirichlet = false;
+        mcts_on.q_fpu_weight = 1.0;
+        mcts_on.expand_extract_priors(mcts_on.root, &b, &pol, Some(&q_moves), false, &mut rng);
+        let leaf_on = mcts_on.select().expect("leaf with q_fpu on");
+        let chosen = mcts_on.arena.get(leaf_on).move_from_parent;
+        let expected_m = (legal[1].0 << 10) | (legal[1].1 << 3) | legal[1].2.map(|pr| pr as u32 + 1).unwrap_or(0);
+        assert_eq!(chosen, expected_m, "lower-prior unvisited child with q_prior=+0.9 must beat higher-prior q_prior=-0.9");
+
+        // EvalCache hit preserves q_priors on re-expansion.
+        let cache = EvalCache::new(64);
+        let h = compute_board_hash(&b);
+        let priors = vec![1.0 / legal.len() as f32; legal.len()];
+        let mut q_priors = vec![-0.8_f32; legal.len()];
+        q_priors[1] = 0.85;
+        cache.insert(h, CachedEval { priors, q_priors: Some(q_priors.clone()), v: 0.0, d: 0.0, m_ply: 40.0, err: 0.5 });
+        let mut mcts_c = SingleMcts::new(b.clone());
+        mcts_c.add_dirichlet = false;
+        mcts_c.q_fpu_weight = 1.0;
+        let leaves = mcts_c.select_leaves_cached(1, Some(&cache));
+        assert_eq!(leaves.len(), 1, "cache hit expands root, then attempt 2 selects best child");
+        assert!(mcts_c.arena.get(mcts_c.root).is_expanded);
+        let found = mcts_c.arena.get(mcts_c.root).children.iter()
+            .find(|&&ci| mcts_c.arena.get(ci).move_from_parent == expected_m)
+            .copied().expect("child present");
+        assert!((mcts_c.arena.get(found).q_prior - 0.85).abs() < 1e-6);
+        assert_eq!(mcts_c.pending[0], found, "attempt 2 must pick the q_prior=+0.85 child");
     }
 }
 
@@ -1828,9 +1984,11 @@ pub(crate) struct MctsNode {
     pub(crate) move_from_parent: u32,  // move used to reach this node
     pub(crate) prior: f32,             // selection prior, possibly mixed with root noise
     pub(crate) prior_raw: f32,         // normalized network prior, used for Gumbel targets
+    pub(crate) q_prior: f32,           // optional per-move Q(s,a) prior from q_head (NAN = absent)
     pub(crate) visits: i32,
     pub(crate) wl: f32,               // running average Q (lc0: FinalizeScoreUpdate)
     pub(crate) d: f32,                // running average Draw probability (for contempt: Q = WL + draw_score*D)
+    pub(crate) wsum: f32,             // sum of value_err weights for the weighted WL average
     pub(crate) m: f32,                // running average remaining plies (LC0 MLH). In PLY units (not normalized).
     pub(crate) virtual_loss: i32,
     pub(crate) children: Vec<usize>,
@@ -1849,8 +2007,8 @@ pub(crate) struct MctsNode {
 impl MctsNode {
     pub(crate) fn new(move_from_parent: u32, prior: f32, side: u8, parent: Option<usize>) -> Self {
         MctsNode {
-            move_from_parent, prior, prior_raw: prior, side,
-            visits: 0, wl: 0.0, d: 0.0, m: 0.0, virtual_loss: 0,
+            move_from_parent, prior, prior_raw: prior, q_prior: f32::NAN, side,
+            visits: 0, wl: 0.0, d: 0.0, wsum: 0.0, m: 0.0, virtual_loss: 0,
             children: Vec::new(),
             is_expanded: false, is_terminal: false,
             terminal_kind: TERMINAL_KIND_NONE,
@@ -1968,6 +2126,10 @@ pub(crate) struct SingleMcts {
     // Per-slot repetition planes in search (as in training's get_board_tensor).
     // Default false = slot-0-only. See ROADMAP / KNOWN_QUIRKS.
     pub(crate) rep_search_perslot: bool,
+    // Uncertainty weighting: weight = 1/(0.05 + value_err)^power; 0 = off.
+    pub(crate) value_err_power: f32,
+    // Blend weight for per-move Q(s,a) prior into FPU on unvisited nodes (0 = off).
+    pub(crate) q_fpu_weight: f32,
     // Python-side "game is done" (resigned / adjudicated / dropped), invisible to
     // is_over(). Without it collect_leaves kept spending batch slots on dead games.
     pub(crate) finished: bool,
@@ -2039,6 +2201,8 @@ impl SingleMcts {
             add_dirichlet: true,
             dirichlet_eps: DIRICHLET_EPS_V as f32,
             rep_search_perslot: false,
+            value_err_power: 0.0,
+            q_fpu_weight: 0.0,
             finished: false,
             over_cache: None,
         }
@@ -2088,7 +2252,7 @@ impl SingleMcts {
 
     /// KL(prev || curr) over root visits. Returns +inf if no snapshot
     /// or if either side has 0 visits (KL undefined).
-    /// O(N_children^2) due to linear search, but N is usually < 60.
+    /// O(N_children) fast path when child order is unchanged, with linear fallback.
     pub(crate) fn kld_compute_gain(&self) -> f32 {
         let prev = match &self.kld_prev_snapshot {
             Some(s) if !s.is_empty() => s,
@@ -2102,17 +2266,16 @@ impl SingleMcts {
         let ct = curr_total as f32;
         let eps = 1e-8_f32;
         let mut kl = 0.0_f32;
-        for &(m, pv) in prev {
+        for (idx_i, &(m, pv)) in prev.iter().enumerate() {
             if pv == 0 { continue; }
             let p = pv as f32 / pt;
-            // Find curr visits for move m (linear search; N_children usually < 60)
-            let mut cv: i32 = 0;
-            for &ci in &root.children {
-                if self.arena.get(ci).move_from_parent == m {
-                    cv = self.arena.get(ci).visits;
-                    break;
-                }
-            }
+            let cv = match root.children.get(idx_i) {
+                Some(&ci) if self.arena.get(ci).move_from_parent == m => self.arena.get(ci).visits,
+                _ => root.children.iter()
+                    .map(|&ci| self.arena.get(ci))
+                    .find(|c| c.move_from_parent == m)
+                    .map_or(0, |c| c.visits),
+            };
             let q = cv as f32 / ct;
             kl += p * ((p + eps).ln() - (q + eps).ln());
         }
@@ -2218,7 +2381,7 @@ impl SingleMcts {
             };
             if is_terminal {
                 self.dbg[0] += 1;
-                self.backup(idx, terminal_v, terminal_d, terminal_m);
+                self.backup_weighted(idx, terminal_v, terminal_d, terminal_m, self.err_weight(0.0));
                 return None;
             }
             let is_exp = self.arena.get(idx).is_expanded;
@@ -2263,14 +2426,20 @@ impl SingleMcts {
                 let ci = self.arena.get(idx).children[ci_pos];
                 let c = self.arena.get(ci);
                 let started = c.visits + c.virtual_loss;
-                if started == 0 && (c.lower, c.upper) == (-1, 1) {
+                if self.q_fpu_weight == 0.0 && started == 0 && (c.lower, c.upper) == (-1, 1) {
                     // Later ordinary unvisited children have <= prior and the
                     // same FPU. Non-default bounds, however, must still be read.
                     if seen_unvisited { continue; }
                     seen_unvisited = true;
                 }
                 // child.q() is in the child's POV: negate for the parent.
-                let q_val = if started > 0 { -c.q_with_contempt(self.contempt) } else { fpu };
+                let q_val = if started > 0 {
+                    -c.q_with_contempt(self.contempt)
+                } else if self.q_fpu_weight > 0.0 && !c.q_prior.is_nan() {
+                    ((1.0 - self.q_fpu_weight) * fpu + self.q_fpu_weight * c.q_prior).clamp(-1.0, 1.0)
+                } else {
+                    fpu
+                };
                 let mut score = q_val + cpuct * c.prior * sqrt_n / (1 + started) as f32;
                 // Bounds-aware bias (LC0 StickyEndgames):
                 //   c.upper == -1 → child guaranteed losing → parent wins: boost.
@@ -2312,7 +2481,10 @@ impl SingleMcts {
     /// (root included) plus on the path root (excl.) -> leaf (incl., if leaf != root),
     /// using position_hash stored in nodes by expand().
     pub(crate) fn rep_count_at_leaf(&self, leaf_idx: usize, leaf_board: &Board) -> u32 {
-        let leaf_hash = compute_board_hash(leaf_board);
+        self.rep_count_at_leaf_hash(leaf_idx, compute_board_hash(leaf_board))
+    }
+
+    pub(crate) fn rep_count_at_leaf_hash(&self, leaf_idx: usize, leaf_hash: u64) -> u32 {
         let history_count = self.position_history.iter()
             .filter(|&&h| h == leaf_hash).count() as u32;
 
@@ -2339,19 +2511,24 @@ impl SingleMcts {
     /// root that already repeated once would expand as a childless terminal
     /// (a real 3-fold root is handled by `is_over()`).
     pub(crate) fn is_repetition_at_leaf(&self, leaf_idx: usize, leaf_board: &Board) -> bool {
+        self.is_repetition_at_leaf_hash(leaf_idx, compute_board_hash(leaf_board))
+    }
+
+    pub(crate) fn is_repetition_at_leaf_hash(&self, leaf_idx: usize, h: u64) -> bool {
         if leaf_idx == self.root { return false; }
-        let h = compute_board_hash(leaf_board);
         let mut cur = leaf_idx;
         while let Some(p) = self.arena.get(cur).parent {
-            if self.arena.get(p).position_hash == h { return true; }
+            let pn = self.arena.get(p);
+            if pn.position_hash != 0 && pn.position_hash == h { return true; }
             if p == self.root { break; }
             cur = p;
         }
-        self.rep_count_at_leaf(leaf_idx, leaf_board) >= 3
+        // No tree ancestor matched `h`, so path_count is 1 (the leaf itself).
+        self.position_history.iter().filter(|&&x| x == h).count() >= 2
     }
 
     pub(crate) fn expand(&mut self, idx: usize, board: &Board, policy: &[f32], add_noise: bool, rng: &mut u64) {
-        let _ = self.expand_extract_priors(idx, board, policy, add_noise, rng);
+        let _ = self.expand_extract_priors(idx, board, policy, None, add_noise, rng);
     }
 
     pub(crate) fn expand_with_legal_priors(
@@ -2360,6 +2537,7 @@ impl SingleMcts {
         board: &Board,
         legal: &[(u32, u32, Option<usize>)],
         raw_priors: &[f32],
+        raw_q_priors: Option<&[f32]>,
         add_noise: bool,
         rng: &mut u64,
     ) {
@@ -2397,10 +2575,18 @@ impl SingleMcts {
         let parent_side = board.side;
         let child_side = (1 - parent_side) as u8;
         let mut child_ids = Vec::with_capacity(n);
+        let has_q = raw_q_priors.map_or(false, |qp| qp.len() == n);
         for (i, &(f, t, p)) in legal.iter().enumerate() {
             let m = (f << 10) | (t << 3) | p.map(|pr| pr as u32 + 1).unwrap_or(0);
             let ci = self.arena.add(MctsNode::new(m, priors[i], child_side, Some(idx)));
-            self.arena.get_mut(ci).prior_raw = raw_priors[i];
+            let node = self.arena.get_mut(ci);
+            node.prior_raw = raw_priors[i];
+            if has_q {
+                let qv = raw_q_priors.unwrap()[i];
+                if qv.is_finite() {
+                    node.q_prior = qv.clamp(-1.0, 1.0);
+                }
+            }
             child_ids.push(ci);
         }
         let mut pairs: Vec<(usize, f32)> = child_ids.iter()
@@ -2411,7 +2597,15 @@ impl SingleMcts {
         self.arena.get_mut(idx).is_expanded = true;
     }
 
-    pub(crate) fn expand_extract_priors(&mut self, idx: usize, board: &Board, policy: &[f32], add_noise: bool, rng: &mut u64) -> Option<Vec<f32>> {
+    pub(crate) fn expand_extract_priors(
+        &mut self,
+        idx: usize,
+        board: &Board,
+        policy: &[f32],
+        q_moves: Option<&[f32]>,
+        add_noise: bool,
+        rng: &mut u64,
+    ) -> Option<(Vec<f32>, Option<Vec<f32>>)> {
         let board_hash = compute_board_hash(board);
         self.arena.get_mut(idx).position_hash = board_hash;
         let legal = board.gen_legal();
@@ -2420,7 +2614,7 @@ impl SingleMcts {
             || board.is_insufficient_material();
         let twofold_terminal = !natural_terminal && self.is_repetition_at_leaf(idx, board);
         if natural_terminal || twofold_terminal {
-            self.expand_with_legal_priors(idx, board, &legal, &[], add_noise, rng);
+            self.expand_with_legal_priors(idx, board, &legal, &[], None, add_noise, rng);
             return None;
         }
         let n = legal.len();
@@ -2432,23 +2626,45 @@ impl SingleMcts {
         let sum: f32 = priors.iter().sum();
         if sum <= 1e-12 { priors.iter_mut().for_each(|x| *x = 1.0/n as f32); }
         else { priors.iter_mut().for_each(|x| *x /= sum); }
-        self.expand_with_legal_priors(idx, board, &legal, &priors, add_noise, rng);
-        Some(priors)
+        let q_priors = q_moves.map(|qm| {
+            legal.iter().map(|&(f, t, p)| {
+                let pi = Board::move_to_idx(f, t, p, side);
+                if pi < qm.len() && qm[pi].is_finite() { qm[pi].clamp(-1.0, 1.0) } else { f32::NAN }
+            }).collect::<Vec<f32>>()
+        });
+        self.expand_with_legal_priors(idx, board, &legal, &priors, q_priors.as_deref(), add_noise, rng);
+        Some((priors, q_priors))
     }
 
-    pub(crate) fn backup(&mut self, mut idx: usize, value: f32, draw_prob: f32, mlh_ply: f32) {
+    #[inline]
+    pub(crate) fn err_weight(&self, err: f32) -> f32 {
+        if self.value_err_power > 0.0 {
+            (0.05_f32 + err.clamp(0.0, 1.0)).powf(-self.value_err_power)
+        } else {
+            1.0
+        }
+    }
+
+    pub(crate) fn backup(&mut self, idx: usize, value: f32, draw_prob: f32, mlh_ply: f32) {
+        self.backup_weighted(idx, value, draw_prob, mlh_ply, 1.0);
+    }
+
+    pub(crate) fn backup_weighted(&mut self, mut idx: usize, value: f32, draw_prob: f32,
+                                  mlh_ply: f32, weight: f32) {
         // Running averages (LC0 FinalizeScoreUpdate); wl flips sign per level (negamax),
         // d does not, m grows by one ply per level going up from the leaf.
         // virtual_loss is NOT touched here: the caller pairs apply_vloss(+V) at select
         // time with apply_vloss(-V) in apply_inference_flat. Removing it here too
         // double-removed other in-flight leaves' vloss on shared ancestors (and the
         // terminal path in select() has no +V at all), collapsing parallel selects.
+        let w = weight.max(1e-4);
         let mut sign = 1.0f32;
         let mut plies_from_leaf = 0.0f32;
         loop {
             let n = self.arena.get_mut(idx);
             n.visits += 1;
-            n.wl += (value * sign - n.wl) / n.visits as f32;
+            n.wsum += w;
+            n.wl += (value * sign - n.wl) * (w / n.wsum);
             n.d  += (draw_prob - n.d) / n.visits as f32;
             n.m  += (mlh_ply + plies_from_leaf - n.m) / n.visits as f32;
             sign *= -1.0;
@@ -2616,7 +2832,7 @@ impl SingleMcts {
                             let legal = leaf_board.gen_legal();
                             if legal.len() == cached.priors.len() {
                                 let mut dummy_rng = 0u64;
-                                self.expand_with_legal_priors(leaf, &leaf_board, &legal, &cached.priors, false, &mut dummy_rng);
+                                self.expand_with_legal_priors(leaf, &leaf_board, &legal, &cached.priors, cached.q_priors.as_deref(), false, &mut dummy_rng);
                                 let leaf_terminal = self.arena.get(leaf).is_terminal;
                                 let (v, d, m_ply) = if leaf_terminal {
                                     let n = self.arena.get(leaf);
@@ -2624,7 +2840,12 @@ impl SingleMcts {
                                 } else {
                                     (cached.v, cached.d, cached.m_ply)
                                 };
-                                self.backup(leaf, v, d, m_ply);
+                                let w = if leaf_terminal {
+                                    self.err_weight(0.0)
+                                } else {
+                                    self.err_weight(cached.err)
+                                };
+                                self.backup_weighted(leaf, v, d, m_ply, w);
                                 if leaf_terminal {
                                     self.propagate_bounds_from(leaf);
                                 }
@@ -2655,12 +2876,12 @@ impl SingleMcts {
     #[allow(dead_code)]
     pub(crate) fn apply_inference_flat(&mut self, pol_flat: &[f32], policy_size: usize,
                             values: &[f32], draws: &[f32], mlhs: &[f32], rng: &mut u64) {
-        self.apply_inference_flat_cached(pol_flat, policy_size, values, draws, mlhs, rng, None);
+        self.apply_inference_flat_cached(pol_flat, policy_size, values, draws, mlhs, &[], None, rng, None);
     }
 
     pub(crate) fn apply_inference_flat_cached(&mut self, pol_flat: &[f32], policy_size: usize,
-                            values: &[f32], draws: &[f32], mlhs: &[f32], rng: &mut u64,
-                            eval_cache: Option<&EvalCache>) {
+                            values: &[f32], draws: &[f32], mlhs: &[f32], value_errs: &[f32],
+                            q_moves_flat: Option<&[f32]>, rng: &mut u64, eval_cache: Option<&EvalCache>) {
         debug_assert_eq!(self.pending.len(), values.len());
         if self.pending.len() != values.len() {
             eprintln!("apply_inference_flat: pending/value length mismatch — draining virtual loss");
@@ -2676,13 +2897,16 @@ impl SingleMcts {
             self.apply_vloss(leaf, -VIRTUAL_LOSS_V);
             let is_root = leaf == self.root && self.add_dirichlet;
             let was_unexpanded = !self.arena.get(leaf).is_expanded;
-            let mut extracted_priors: Option<Vec<f32>> = None;
+            let mut extracted: Option<(Vec<f32>, Option<Vec<f32>>)> = None;
             if was_unexpanded {
                 let start = i * policy_size;
                 let end = start + policy_size;
                 if end <= pol_flat.len() {
+                    let qm_slice = q_moves_flat.and_then(|qm| {
+                        if end <= qm.len() { Some(&qm[start..end]) } else { None }
+                    });
                     if let Some(board) = boards.get(i) {
-                        extracted_priors = self.expand_extract_priors(leaf, board, &pol_flat[start..end], is_root, rng);
+                        extracted = self.expand_extract_priors(leaf, board, &pol_flat[start..end], qm_slice, is_root, rng);
                     }
                 }
             }
@@ -2695,12 +2919,14 @@ impl SingleMcts {
                 let mv = if i < mlhs.len() { mlhs[i].clamp(0.0, 1.0) * MLH_PLY_NORM } else { 0.0 };
                 (values[i], dv, mv)
             };
+            let leaf_err = value_errs.get(i).copied().unwrap_or(0.5).clamp(0.0, 1.0);
             if !leaf_terminal {
-                if let (Some(cache), Some(priors), Some(board)) = (eval_cache, extracted_priors, boards.get(i)) {
-                    cache.insert(compute_board_hash(board), CachedEval { priors, v, d, m_ply });
+                if let (Some(cache), Some((priors, q_priors)), Some(board)) = (eval_cache, extracted, boards.get(i)) {
+                    cache.insert(compute_board_hash(board), CachedEval { priors, q_priors, v, d, m_ply, err: leaf_err });
                 }
             }
-            self.backup(leaf, v, d, m_ply);
+            let err_w = if leaf_terminal { self.err_weight(0.0) } else { self.err_weight(leaf_err) };
+            self.backup_weighted(leaf, v, d, m_ply, err_w);
             if was_unexpanded && leaf_terminal {
                 self.propagate_bounds_from(leaf);
             }
@@ -2910,6 +3136,7 @@ impl SingleMcts {
             new_parent,
         );
         new_node.prior_raw     = old_node.prior_raw;
+        new_node.q_prior       = old_node.q_prior;
         new_node.visits        = old_node.visits;
         new_node.wl            = old_node.wl;
         new_node.d             = old_node.d;
@@ -2985,8 +3212,13 @@ impl SingleMcts {
             if !term { continue; }
             if kind == TERMINAL_KIND_NATURAL { continue; }
             if kind == TERMINAL_KIND_TWOFOLD {
-                let board = self.board_at(idx);
-                if self.is_repetition_at_leaf(idx, &board) {
+                let stored_hash = self.arena.get(idx).position_hash;
+                let h = if stored_hash != 0 {
+                    stored_hash
+                } else {
+                    compute_board_hash(&self.board_at(idx))
+                };
+                if self.is_repetition_at_leaf_hash(idx, h) {
                     continue;  // still a repetition
                 }
                 // No longer a repetition: back to an unexpanded leaf.
@@ -3046,9 +3278,11 @@ impl SingleMcts {
 #[derive(Clone)]
 pub(crate) struct CachedEval {
     pub(crate) priors: Vec<f32>,
+    pub(crate) q_priors: Option<Vec<f32>>,
     pub(crate) v: f32,
     pub(crate) d: f32,
     pub(crate) m_ply: f32,
+    pub(crate) err: f32,
 }
 
 const EVAL_CACHE_SHARDS: usize = 64;
@@ -3188,6 +3422,16 @@ impl RustMCTS {
     /// Set the contempt factor on every per-game MCTS. 0.0 = standard play.
     /// Positive values make the search avoid draws; negative values welcome them.
     /// Takes effect on the next selection — accumulated wl/d stay valid.
+    pub fn set_value_err_weight_power(&mut self, power: f32) {
+        let p = if power.is_finite() && power > 0.0 { power } else { 0.0 };
+        for g in self.games.iter_mut() { g.value_err_power = p; }
+    }
+
+    pub fn set_q_fpu_weight(&mut self, weight: f32) {
+        let w = if weight.is_finite() { weight.clamp(0.0, 1.0) } else { 0.0 };
+        for g in self.games.iter_mut() { g.q_fpu_weight = w; }
+    }
+
     pub fn set_contempt(&mut self, contempt: f32) {
         for g in self.games.iter_mut() { g.contempt = contempt; }
     }
@@ -3244,9 +3488,9 @@ impl RustMCTS {
     pub fn reset_game(&mut self, game_idx: usize, engine: PyRef<CapablancaEngine>) {
         if game_idx >= self.games.len() { return; }
         let old = &self.games[game_idx];
-        let (contempt, c_puct, fpu, forced_k, dirichlet, dirichlet_eps, perslot) =
+        let (contempt, c_puct, fpu, forced_k, dirichlet, dirichlet_eps, perslot, verr_pow, q_fpu_w) =
             (old.contempt, old.c_puct, old.fpu_reduction, old.forced_playouts_k, old.add_dirichlet,
-             old.dirichlet_eps, old.rep_search_perslot);
+             old.dirichlet_eps, old.rep_search_perslot, old.value_err_power, old.q_fpu_weight);
         let mut fresh = SingleMcts::new_with_history(
             engine.board.clone(), engine.board_history.clone(),
             engine.position_history.clone());
@@ -3257,6 +3501,8 @@ impl RustMCTS {
         fresh.add_dirichlet = dirichlet;
         fresh.dirichlet_eps = dirichlet_eps;
         fresh.rep_search_perslot = perslot;
+        fresh.value_err_power = verr_pow;
+        fresh.q_fpu_weight = q_fpu_w;
         self.games[game_idx] = fresh;
         if game_idx < self.leaf_counts.len() { self.leaf_counts[game_idx] = 0; }
     }
@@ -3354,6 +3600,7 @@ impl RustMCTS {
     }
 
     /// apply_inference with explicit batch_counts for correct double-buffering.
+    #[pyo3(signature = (policies, values, draws, mlhs, batch_counts, value_errs=None, q_moves=None))]
     pub fn apply_inference_buffered(
         &mut self,
         py: Python<'_>,
@@ -3362,26 +3609,42 @@ impl RustMCTS {
         draws: PyReadonlyArray1<f32>,
         mlhs: PyReadonlyArray1<f32>,
         batch_counts: Vec<usize>,
+        value_errs: Option<PyReadonlyArray1<f32>>,
+        q_moves: Option<PyReadonlyArray2<f32>>,
     ) {
         let pol_flat    = policies.as_slice().expect("policies must be C-contiguous");
         let val         = values.as_slice().expect("values must be contiguous");
         let drw         = draws.as_slice().expect("draws must be contiguous");
         let mlh         = mlhs.as_slice().expect("mlhs must be contiguous");
+        let err_vec: Vec<f32> = match value_errs {
+            Some(a) => a.as_slice().expect("value_errs must be contiguous").to_vec(),
+            None => Vec::new(),
+        };
+        let err         = err_vec.as_slice();
         let shape       = policies.shape();
         let n_leaves    = shape[0];
         let policy_size = shape[1];
         let total: usize = batch_counts.iter().sum();
 
-        if total != n_leaves || val.len() != n_leaves || drw.len() != n_leaves || mlh.len() != n_leaves {
+        let qm_shape_ok = match &q_moves {
+            Some(qm) => {
+                let qs = qm.shape();
+                qs[0] == n_leaves && qs[1] == policy_size
+            }
+            None => true,
+        };
+        if total != n_leaves || val.len() != n_leaves || drw.len() != n_leaves || mlh.len() != n_leaves
+            || (!err.is_empty() && err.len() != n_leaves) || !qm_shape_ok {
             // Python/Rust desync: a silent return would leave vloss on pending leaves.
             eprintln!(
-                "apply_inference_buffered: size mismatch (batch_counts.sum={} n_leaves={} val.len={} drw.len={} mlh.len={}) — resetting vloss",
-                total, n_leaves, val.len(), drw.len(), mlh.len()
+                "apply_inference_buffered: size mismatch (batch_counts.sum={} n_leaves={} val.len={} drw.len={} mlh.len={} qm_ok={}) — resetting vloss",
+                total, n_leaves, val.len(), drw.len(), mlh.len(), qm_shape_ok
             );
             let n = self.games.len();
             self.drain_pending_vloss(0, n);
             return;
         }
+        let qm_slice: Option<&[f32]> = q_moves.as_ref().map(|a| a.as_slice().expect("q_moves must be C-contiguous"));
 
         let mut offset = 0;
         let mut break_at: Option<usize> = None;
@@ -3402,9 +3665,15 @@ impl RustMCTS {
         }
         let cache = if self.eval_cache.is_enabled() { Some(&self.eval_cache) } else { None };
         let run = |game: &mut SingleMcts, off: usize, count: usize, rng: &mut u64| {
+            let e = if err.len() >= off + count { &err[off..off + count] } else { &[][..] };
+            let qm_game = qm_slice.and_then(|qm| {
+                let s = off * policy_size;
+                let end = (off + count) * policy_size;
+                if end <= qm.len() { Some(&qm[s..end]) } else { None }
+            });
             game.apply_inference_flat_cached(
                 &pol_flat[off * policy_size..(off + count) * policy_size], policy_size,
-                &val[off..off + count], &drw[off..off + count], &mlh[off..off + count], rng,
+                &val[off..off + count], &drw[off..off + count], &mlh[off..off + count], e, qm_game, rng,
                 cache,
             );
         };

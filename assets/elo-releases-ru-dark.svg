@@ -1,0 +1,75 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="780" height="408" viewBox="0 0 780 408" role="img" aria-label="Прирост Elo по релизам (от 4.0), чем выше, тем лучше">
+<rect width="780" height="408" fill="#1a1a19" rx="8"/>
+<text x="24.00" y="34.00" font-family="system-ui, -apple-system, 'Segoe UI', sans-serif" font-size="17" font-weight="600" fill="#ffffff">Прирост Elo по релизам (от 4.0), чем выше, тем лучше</text>
+<rect x="24" y="52" width="12" height="12" rx="3" fill="#3987e5"/>
+<text x="42.00" y="62.00" font-family="system-ui, -apple-system, 'Segoe UI', sans-serif" font-size="12" fill="#c3c2b7">6.0-6.3</text>
+<rect x="108" y="52" width="12" height="12" rx="3" fill="#199e70"/>
+<text x="126.40" y="62.00" font-family="system-ui, -apple-system, 'Segoe UI', sans-serif" font-size="12" fill="#c3c2b7">7.0-7.1</text>
+<rect x="193" y="52" width="12" height="12" rx="3" fill="#d95926"/>
+<text x="210.80" y="62.00" font-family="system-ui, -apple-system, 'Segoe UI', sans-serif" font-size="12" fill="#c3c2b7">Smolgen-128 (8.0)</text>
+<rect x="349" y="52" width="12" height="12" rx="3" fill="#a855f7"/>
+<text x="367.20" y="62.00" font-family="system-ui, -apple-system, 'Segoe UI', sans-serif" font-size="12" fill="#c3c2b7">9.0 (ChessRayMix + MTP)</text>
+<text x="54.00" y="334.00" font-family="system-ui, -apple-system, 'Segoe UI', sans-serif" font-size="11" fill="#898781" text-anchor="end">0</text>
+<line x1="62" y1="284.00" x2="756" y2="284.00" stroke="#2c2c2a" stroke-width="1"/>
+<text x="54.00" y="288.00" font-family="system-ui, -apple-system, 'Segoe UI', sans-serif" font-size="11" fill="#898781" text-anchor="end">500</text>
+<line x1="62" y1="238.00" x2="756" y2="238.00" stroke="#2c2c2a" stroke-width="1"/>
+<text x="54.00" y="242.00" font-family="system-ui, -apple-system, 'Segoe UI', sans-serif" font-size="11" fill="#898781" text-anchor="end">1000</text>
+<line x1="62" y1="192.00" x2="756" y2="192.00" stroke="#2c2c2a" stroke-width="1"/>
+<text x="54.00" y="196.00" font-family="system-ui, -apple-system, 'Segoe UI', sans-serif" font-size="11" fill="#898781" text-anchor="end">1500</text>
+<line x1="62" y1="146.00" x2="756" y2="146.00" stroke="#2c2c2a" stroke-width="1"/>
+<text x="54.00" y="150.00" font-family="system-ui, -apple-system, 'Segoe UI', sans-serif" font-size="11" fill="#898781" text-anchor="end">2000</text>
+<line x1="62" y1="100.00" x2="756" y2="100.00" stroke="#2c2c2a" stroke-width="1"/>
+<text x="54.00" y="104.00" font-family="system-ui, -apple-system, 'Segoe UI', sans-serif" font-size="11" fill="#898781" text-anchor="end">2500</text>
+<line x1="62" y1="330" x2="756" y2="330" stroke="#383835" stroke-width="1"/>
+<rect x="74.70" y="327.00" width="44.00" height="3" rx="1.5" fill="#5c5b55"/>
+<text x="96.70" y="310.00" font-family="system-ui, -apple-system, 'Segoe UI', sans-serif" font-size="12" font-weight="600" fill="#ffffff" text-anchor="middle">0</text>
+<text x="96.70" y="324.00" font-family="system-ui, -apple-system, 'Segoe UI', sans-serif" font-size="10" fill="#898781" text-anchor="middle">(база)</text>
+<text x="96.70" y="349.00" font-family="system-ui, -apple-system, 'Segoe UI', sans-serif" font-size="12" font-weight="600" fill="#c3c2b7" text-anchor="middle">4.0</text>
+<text x="96.70" y="364.00" font-family="system-ui, -apple-system, 'Segoe UI', sans-serif" font-size="10" fill="#898781" text-anchor="middle">256x15</text>
+<path d="M 144.10 330.00 L 144.10 314.22 Q 144.10 310.22 148.10 310.22 L 184.10 310.22 Q 188.10 310.22 188.10 314.22 L 188.10 330.00 Z" fill="#3987e5"/>
+<text x="166.10" y="290.22" font-family="system-ui, -apple-system, 'Segoe UI', sans-serif" font-size="12" font-weight="600" fill="#ffffff" text-anchor="middle">215</text>
+<text x="166.10" y="304.22" font-family="system-ui, -apple-system, 'Segoe UI', sans-serif" font-size="10" fill="#898781" text-anchor="middle">(+215)</text>
+<text x="166.10" y="349.00" font-family="system-ui, -apple-system, 'Segoe UI', sans-serif" font-size="12" font-weight="600" fill="#c3c2b7" text-anchor="middle">6.0</text>
+<text x="166.10" y="364.00" font-family="system-ui, -apple-system, 'Segoe UI', sans-serif" font-size="10" fill="#898781" text-anchor="middle">28.6M</text>
+<path d="M 213.50 330.00 L 213.50 284.50 Q 213.50 280.50 217.50 280.50 L 253.50 280.50 Q 257.50 280.50 257.50 284.50 L 257.50 330.00 Z" fill="#3987e5"/>
+<text x="235.50" y="260.50" font-family="system-ui, -apple-system, 'Segoe UI', sans-serif" font-size="12" font-weight="600" fill="#ffffff" text-anchor="middle">538</text>
+<text x="235.50" y="274.50" font-family="system-ui, -apple-system, 'Segoe UI', sans-serif" font-size="10" fill="#898781" text-anchor="middle">(+323)</text>
+<text x="235.50" y="349.00" font-family="system-ui, -apple-system, 'Segoe UI', sans-serif" font-size="12" font-weight="600" fill="#c3c2b7" text-anchor="middle">6.1</text>
+<text x="235.50" y="364.00" font-family="system-ui, -apple-system, 'Segoe UI', sans-serif" font-size="10" fill="#898781" text-anchor="middle">28.5M</text>
+<path d="M 282.90 330.00 L 282.90 248.99 Q 282.90 244.99 286.90 244.99 L 322.90 244.99 Q 326.90 244.99 326.90 248.99 L 326.90 330.00 Z" fill="#3987e5"/>
+<text x="304.90" y="224.99" font-family="system-ui, -apple-system, 'Segoe UI', sans-serif" font-size="12" font-weight="600" fill="#ffffff" text-anchor="middle">924</text>
+<text x="304.90" y="238.99" font-family="system-ui, -apple-system, 'Segoe UI', sans-serif" font-size="10" fill="#898781" text-anchor="middle">(+386)</text>
+<text x="304.90" y="349.00" font-family="system-ui, -apple-system, 'Segoe UI', sans-serif" font-size="12" font-weight="600" fill="#c3c2b7" text-anchor="middle">6.2</text>
+<text x="304.90" y="364.00" font-family="system-ui, -apple-system, 'Segoe UI', sans-serif" font-size="10" fill="#898781" text-anchor="middle">47.0M</text>
+<path d="M 352.30 330.00 L 352.30 218.63 Q 352.30 214.63 356.30 214.63 L 392.30 214.63 Q 396.30 214.63 396.30 218.63 L 396.30 330.00 Z" fill="#3987e5"/>
+<text x="374.30" y="194.63" font-family="system-ui, -apple-system, 'Segoe UI', sans-serif" font-size="12" font-weight="600" fill="#ffffff" text-anchor="middle">1254</text>
+<text x="374.30" y="208.63" font-family="system-ui, -apple-system, 'Segoe UI', sans-serif" font-size="10" fill="#898781" text-anchor="middle">(+330)</text>
+<text x="374.30" y="349.00" font-family="system-ui, -apple-system, 'Segoe UI', sans-serif" font-size="12" font-weight="600" fill="#c3c2b7" text-anchor="middle">6.3</text>
+<text x="374.30" y="364.00" font-family="system-ui, -apple-system, 'Segoe UI', sans-serif" font-size="10" fill="#898781" text-anchor="middle">47.0M</text>
+<path d="M 421.70 330.00 L 421.70 202.53 Q 421.70 198.53 425.70 198.53 L 461.70 198.53 Q 465.70 198.53 465.70 202.53 L 465.70 330.00 Z" fill="#199e70"/>
+<text x="443.70" y="178.53" font-family="system-ui, -apple-system, 'Segoe UI', sans-serif" font-size="12" font-weight="600" fill="#ffffff" text-anchor="middle">1429</text>
+<text x="443.70" y="192.53" font-family="system-ui, -apple-system, 'Segoe UI', sans-serif" font-size="10" fill="#898781" text-anchor="middle">(+175)</text>
+<text x="443.70" y="349.00" font-family="system-ui, -apple-system, 'Segoe UI', sans-serif" font-size="12" font-weight="600" fill="#c3c2b7" text-anchor="middle">7.0</text>
+<text x="443.70" y="364.00" font-family="system-ui, -apple-system, 'Segoe UI', sans-serif" font-size="10" fill="#898781" text-anchor="middle">21.6M</text>
+<path d="M 491.10 330.00 L 491.10 195.36 Q 491.10 191.36 495.10 191.36 L 531.10 191.36 Q 535.10 191.36 535.10 195.36 L 535.10 330.00 Z" fill="#199e70"/>
+<text x="513.10" y="171.36" font-family="system-ui, -apple-system, 'Segoe UI', sans-serif" font-size="12" font-weight="600" fill="#ffffff" text-anchor="middle">1507</text>
+<text x="513.10" y="185.36" font-family="system-ui, -apple-system, 'Segoe UI', sans-serif" font-size="10" fill="#898781" text-anchor="middle">(+78)</text>
+<text x="513.10" y="349.00" font-family="system-ui, -apple-system, 'Segoe UI', sans-serif" font-size="12" font-weight="600" fill="#c3c2b7" text-anchor="middle">7.1</text>
+<text x="513.10" y="364.00" font-family="system-ui, -apple-system, 'Segoe UI', sans-serif" font-size="10" fill="#898781" text-anchor="middle">47.3M</text>
+<path d="M 560.50 330.00 L 560.50 163.16 Q 560.50 159.16 564.50 159.16 L 600.50 159.16 Q 604.50 159.16 604.50 163.16 L 604.50 330.00 Z" fill="#d95926"/>
+<text x="582.50" y="139.16" font-family="system-ui, -apple-system, 'Segoe UI', sans-serif" font-size="12" font-weight="600" fill="#ffffff" text-anchor="middle">1857</text>
+<text x="582.50" y="153.16" font-family="system-ui, -apple-system, 'Segoe UI', sans-serif" font-size="10" fill="#898781" text-anchor="middle">(+350)</text>
+<text x="582.50" y="349.00" font-family="system-ui, -apple-system, 'Segoe UI', sans-serif" font-size="12" font-weight="600" fill="#c3c2b7" text-anchor="middle">8.0-T</text>
+<text x="582.50" y="364.00" font-family="system-ui, -apple-system, 'Segoe UI', sans-serif" font-size="10" fill="#898781" text-anchor="middle">55.4M</text>
+<path d="M 629.90 330.00 L 629.90 158.00 Q 629.90 154.00 633.90 154.00 L 669.90 154.00 Q 673.90 154.00 673.90 158.00 L 673.90 330.00 Z" fill="#d95926"/>
+<text x="651.90" y="134.00" font-family="system-ui, -apple-system, 'Segoe UI', sans-serif" font-size="12" font-weight="600" fill="#ffffff" text-anchor="middle">1913</text>
+<text x="651.90" y="148.00" font-family="system-ui, -apple-system, 'Segoe UI', sans-serif" font-size="10" fill="#898781" text-anchor="middle">(+56*)</text>
+<text x="651.90" y="349.00" font-family="system-ui, -apple-system, 'Segoe UI', sans-serif" font-size="12" font-weight="600" fill="#c3c2b7" text-anchor="middle">8.0</text>
+<text x="651.90" y="364.00" font-family="system-ui, -apple-system, 'Segoe UI', sans-serif" font-size="10" fill="#898781" text-anchor="middle">29.0M</text>
+<path d="M 699.30 330.00 L 699.30 136.02 Q 699.30 132.02 703.30 132.02 L 739.30 132.02 Q 743.30 132.02 743.30 136.02 L 743.30 330.00 Z" fill="#a855f7"/>
+<text x="721.30" y="112.02" font-family="system-ui, -apple-system, 'Segoe UI', sans-serif" font-size="12" font-weight="600" fill="#a855f7" text-anchor="middle">2152</text>
+<text x="721.30" y="126.02" font-family="system-ui, -apple-system, 'Segoe UI', sans-serif" font-size="10" fill="#898781" text-anchor="middle">(+239)</text>
+<text x="721.30" y="349.00" font-family="system-ui, -apple-system, 'Segoe UI', sans-serif" font-size="12" font-weight="600" fill="#a855f7" text-anchor="middle">9.0</text>
+<text x="721.30" y="364.00" font-family="system-ui, -apple-system, 'Segoe UI', sans-serif" font-size="10" fill="#898781" text-anchor="middle">31.0M</text>
+<text x="24.00" y="394.00" font-family="system-ui, -apple-system, 'Segoe UI', sans-serif" font-size="10.2" fill="#898781">* 8.0 vs 8.0-T: +56 Elo на часах (10s+0.15s). 9.0 vs 8.0: +239 Elo на 800 sims (+44 Elo на часах от поиска).</text>
+</svg>

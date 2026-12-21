@@ -27,13 +27,13 @@ irm https://raw.githubusercontent.com/VLOD-ZDOV/CappyChess0/main/native/install.
 ## 📈 Рост силы (Elo и итерации)
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="assets/elo-releases-dark.svg">
-  <img alt="Рост Elo по релизам относительно 4.0: 6.0 +215, 6.1 +538, 6.2 +924, 6.3 +1254, 7.0 +1429, 7.1 +1507, 8.0-T +1857, 8.0 29M +1913" src="assets/elo-releases-light.svg">
+  <source media="(prefers-color-scheme: dark)" srcset="assets/elo-releases-ru-dark.svg">
+  <img alt="Рост Elo по релизам относительно 4.0: 6.0 +215, 6.1 +538, 6.2 +924, 6.3 +1254, 7.0 +1429, 7.1 +1507, 8.0-T +1857, 8.0 29M +1913, 9.0 31M +2152" src="assets/elo-releases-ru-light.svg">
 </picture>
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="assets/elo-iterations-dark.svg">
-  <img alt="Измеренный рост Elo по итерациям относительно 6.0 = 0: 6.1 (+309), 6.2 (+677), 6.3 (+1094), 7.0 (+1269), 7.1 (+1347), Smolgen (+1554), v4 iter 57 (+1697) и 8.0 29M (+1753)" src="assets/elo-iterations-light.svg">
+  <source media="(prefers-color-scheme: dark)" srcset="assets/elo-iterations-ru-dark.svg">
+  <img alt="Измеренный рост Elo по итерациям относительно 6.0 = 0: 6.1 (+309), 6.2 (+677), 6.3 (+1094), 7.0 (+1269), 7.1 (+1347), Smolgen (+1554), 8.0-T (+1697), 8.0 29M (+1753) и линейка 9.0 (+1992)" src="assets/elo-iterations-ru-light.svg">
 </picture>
 
 | Релиз | Архитектура | Параметры | Прирост за шаг | Накопленное Elo | Ключевой замер / ориентир |
@@ -47,6 +47,7 @@ irm https://raw.githubusercontent.com/VLOD-ZDOV/CappyChess0/main/native/install.
 | **7.1** | Hybrid `384ch x 10+10` (iter 1000) | 47.3M | +78 | +1507 | `61.0%` (158W/50D/92L) vs `7.0`; `75.5%` vs FSF-1000n |
 | **8.0-T** | `384ch x 10+10` + `Smolgen-128` | 55.4M | +350 | +1857 | `87.5%` на iter25 + `+12` на iter57; `80.2%` vs FSF-1k, `12.5%` vs FSF-10k |
 | **8.0** | Дистиллят `384ch x 5+5` + `Smolgen-128` | 29.0M | +56 | +1913 | `58.0%` (38W/40D/22L) vs `8.0-T` в матче `10s+0.15s` |
+| **9.0** | `384ch x 5+5` + `ChessRayMix` + `Smolgen-128` | 31.0M | +239 | +2152 | `79.8%` (144W/31D/25L) vs `8.0` на 800 sims; `91.5%` vs FSF-1k, `24.5%` vs FSF-10k; `+44 Elo` на часах (`c_puct=1.0, ptemp=1.3`) |
 
 Накопленное Elo слева складывает прямые матчевые перевесы между соседними релизами; кривая итераций справа привязана к `6.0 = 0`. Полный архив партий (`capablanca-archive-2026-12-05.tar.zst.part00..02`) лежит в релизе `7.1`.
 
@@ -98,10 +99,10 @@ irm https://raw.githubusercontent.com/VLOD-ZDOV/CappyChess0/main/native/install.
 
 ## 🧠 Архитектура нейросети и почему она такая
 
-### Полный стек сети (`8.0-T` и дистиллят `8.0`)
+### Текущий стек релиза (`9.0`, `31.0M`)
 
-- **Учитель (`8.0-T`):** `384ch × 10res + 10tb(12h) [55.4M]` — `attn-policy`, `smolgen` (`128`), `qk-norm`, `swiglu`, `rmsnorm`, `no-qkv-bias`, `abs-pos`, `wide-value`, `ffn×4`, `WDL + MLH + Future`
-- **Игровой дистиллят (`8.0`):** `384ch × 5res + 5tb(12h) [29.0M]` — `attn-policy`, `smolgen` (`128`), `qk-norm`, `swiglu`, `rmsnorm`, `no-qkv-bias`, `abs-pos`, `wide-value`, `ffn×4`, `WDL` (`114 МБ` FP32 ONNX)
+- **Релиз `9.0`:** `384ch x 5res + 5tb(12h) [31.0M]` с `ChessRayMix`, `attn-policy`, `smolgen` (`128`), `qk-norm`, `swiglu`, `rmsnorm`, `no-qkv-bias`, `abs-pos`, `wide-value`, `ffn x 4`, `WDL + MLH`, а также обучающими головами `attack-head`, `hl-gauss`, `opt-policy`, `value-err` и 3-ply `MTP` (`115 МБ` FP32 ONNX со встроенной `policy_temp=1.3`)
+- **Предыдущий учитель (`8.0-T`):** `384ch x 10res + 10tb(12h) [55.4M]` (дистиллирован в `8.0` `29.0M`)
 
 ```
 Вход (B, 139, 8, 10)
@@ -138,6 +139,26 @@ Transformer-башня: 10× Pre-LN (RMSNorm)  (5× в 8.0)
 | **Wide WDL + MLH + Future-головы** | WDL (`3` логита) точнее скалярного tanh-value моделирует ничейные позиции; `wide-value` (`512ch`) расширяет узкое место оценки; `MLH` и `Future Move` дают плотный дополнительный сигнал при обучении. |
 | **Дистилляция (`55.4M` → `29.0M`)** | Уменьшенный ученик `5+5` сохраняет позиционное понимание учителя, но работает в `1.56x` быстрее на GPU (`5 931` против `3 798` сим/с) и в `1.92x` быстрее на CPU (`166` против `87` поз/с у `7.1`). При равном контроле времени (`10s + 0.15s`) больший перебор даёт `+56 Elo` (`58.0%`) против самого учителя `55.4M`. |
 
+### Сравнение архитектуры: Capablanca Chess Zero и Leela Chess Zero (BT4 / BT5)
+
+| Компонент | Capablanca Chess Zero | Lc0 (BT4 / BT5) | Что даёт на практике |
+|---|---|---|---|
+| **2D-лучи с окклюзией и граф коня (`ChessRayMix`)** | Кастомное fused Triton-ядро (`ray_scan_triton.py`, в релизе `9.0`: `+134` -> `+239 Elo` к `8.0`) | Нет | Моделирует связки, рентгены и прыжки за один проход (`-0.94%` к скорости) |
+| **Структура ствола** | Гибрид ResNet + Transformer (`5+5` / `10+10`, `29M-55M`, 10x8) | Чистый Transformer (`15` слоёв, `~190M`, 8x8) | Быстрые локальные паттерны плюс глобальный обзор доски в компактной сети |
+| **Нормализация** | Pre-LN `RMSNorm`, `GroupNorm`, `QK-Norm` | Post-LayerNorm + DeepNet | Стабильные логиты внимания и безопасный переменный батч вплоть до `batch=1` |
+| **Внимание и FFN** | SDPA-внимание + `SwiGLU` (`--gated-attention` opt-in, в A/B нейтрально и ~1% медленнее) | Обычный MHA + `Mish` FFN | Выше точность на один параметр на доске 10x8 |
+| **Позиционное кодирование** | `Smolgen` + `2D RPB` + `abs-pos` | `Smolgen` (плюс тесты RPE/RoPE в BT5) | Сочетает жёсткую 2D-геометрию ходов с динамикой конкретной позиции |
+| **Value-голова** | Wide `WDL` + `HL-Gauss` (`9.0`: `91.5%` к FSF-1000n, `24.5%` к FSF-10000n) | `WDL` + скалярное Q | Более точная калибровка оценки по бинам |
+| **Вспомогательный тактический сигнал** | `Attack / Defense Head` + 3-полуходовой `MTP` (`--mtp-head`, `0%` цены на инференсе) | Нет | Бесплатно учит контролю полей и тактике на 3 полухода вперед |
+| **Маска легальных ходов** | Маскированный softmax по 7 000 ходам при обучении (линейка `9.0`) | Фиксированные 1 858 ходов без динамической маски при обучении | Не тратит ёмкость сети на нелегальные ходы на большой доске 10x8 |
+| **Оптимизатор и реплей** | `AdamW` (`Muon` opt-in); `Blunder Replay` (`+22 Elo` в A/B @ 800 sims, `-21 Elo` на часах); `3-ply MTP + Optimistic Policy + Value Error` (`9.0`: `+239 Elo` к `8.0` @ 800 sims, `+44 Elo` на часах от `c_puct=1.0, policy_temp=1.3`); взвешивание `value_err` проверено нейтральным (`49.6%`) | Nadam/AdamW в распределённом self-play (в BT4 есть голова ошибки, без optimistic policy и 3-ply MTP) | Быстрая сходимость, фокус на зевках и измеримый рост Эло в самоигре |
+| **GPU-инференс** | PyTorch SDPA + Triton (`smolgen_attn_triton.py`); TensorRT FP16+REFIT (`trt_engine.py`, `23 089` л/с @ `B=256`); нативный C++/CUDA движок (`cuda_engine/`, `25 110` л/с @ `B=256`, `1 850` л/с @ `B=1`) | C++ CUTLASS fused MHA / TensorRT | Нативный CUDA-движок быстрее `torch.compile BF16` (`1.40x` на `B=256`, `>2.3x` на `B=1`) и `TensorRT FP16` (`1.09x` на `B=256`, `2.49x` на `B=1`) |
+| **Квантование** | `INT8 QAT` + вращения Адамара (`qat.py`, `top1=95.2%`, policy KL ниже в `3.6x` к PTQ) | FP16 / INT8 бэкенды | Готово к квантованному инференсу без провала точности |
+| **Поиск по дереву** | Батчевый MCTS на Rust с дефолтами игры `c_puct=1.0, policy_temp=1.3` и опциональным `Q(s,a)`-FPU (`--q-head` / `--q-fpu-weight`) | C++ DAG-поиск с перестановками + таблицы эндшпилей Syzygy | Бесплатный тюнинг поиска даёт `+44 Elo` на часах и в `2.3x` больше побед над FSF-10000n |
+| **Следующие шаги** | Встроить нативный `cuda_engine` в асинхронный self-play `UltraFastMCTS`, обучить и проверить `Q(s,a)`-FPU | Распределённое масштабирование | Быстрее итерации самоигры и точнее оценка ходов на 1-м визите |
+
+Примечание: `9.0` (`31.0M`, `iter 523`) набрала `+239 Elo` (`79.8%`, `144W/31D/25L`, 200g @ 800 sims) к `8.0` и `+42 Elo` (`56.0%`, `88W/48D/64L`) к прошлому чекпоинту ветки `9.0` (`MTP+Opt`). С `c_puct=1.0, policy_temp=1.3` (`+44 Elo` к `1.745 / 1.0` в матче `10+0.15s`) `9.0` набрала `91.5%` (`+178/=10/-12`) к `FSF-1000n` и `24.5%` (`+41/=16/-143`) к `FSF-10000n` (`200g @ 800 sims`, `--tau 0`).
+
 ---
 
 ## 🛠️ Для разработчиков: структура, сборка и запуск
@@ -146,8 +167,9 @@ Transformer-башня: 10× Pre-LN (RMSNorm)  (5× в 8.0)
 
 | Папка / файл | Стек | Назначение |
 |---|---|---|
-| [`rust_engine/`](rust_engine) | Rust + PyO3 + C ABI | `src/lib.rs` (правила, генерация ходов, батчевый MCTS), `src/capi.rs` (C ABI для C++/NDK) |
-| [`python_src/`](python_src) | Python + PyTorch | `model.py`, `train.py`, `mcts.py`, `distill.py`, `eval.py`, `eval_timed.py`, `export_onnx.py`, `archive.py`, `gui.py` |
+| [`rust_engine/`](rust_engine) | Rust + PyO3 + C ABI | `src/lib.rs` (правила, генерация ходов, батчевый MCTS с `Q-head` FPU), `src/capi.rs` (C ABI для C++/NDK) |
+| [`cuda_engine/`](cuda_engine) | C++17 + CUDA + cuDNN 9 + cuBLASLt | Нативный FP16 NHWC движок инференса (`25 110` л/с @ `B=256`, `1 850` л/с @ `B=1`) |
+| [`python_src/`](python_src) | Python + PyTorch | `model.py`, `train.py`, `mcts.py`, `qat.py`, `distill.py`, `eval.py`, `eval_timed.py`, `export_onnx.py`, `archive.py`, `gui.py` |
 | [`native/`](native) | C++20 + Qt6 + ONNX Runtime | Десктопный GUI (`src/`), `include/capablanca.h`, `CMakeLists.txt`, `install.sh`, `install.ps1`, `package-linux.sh` |
 | [`mobile/`](mobile) | Kotlin + Compose + NDK | Android-клиент (`app/src/main/cpp/` — JNI-мост и мобильный поиск) |
 | [`tests/`](tests) | Python | Регрессионные тесты (`test_review_regressions.py`) |

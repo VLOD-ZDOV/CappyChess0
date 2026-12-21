@@ -45,22 +45,30 @@ class TRTNet:
     takes (B, C, H, W) and returns a tuple of logits."""
 
     def __init__(self, net: nn.Module, device, max_batch: int,
-                 workspace_gb: float = 2.0, log=print):
+                 workspace_gb: float = 2.0, refit: bool = False,
+                 int8_qat: bool = False, log=print):
         import tensorrt as trt                      # import here: not needed when TRT is off
         self._trt = trt
         self._logger = trt.Logger(trt.Logger.WARNING)
         self.device = device
         self.max_batch = int(max_batch)
+        self.refit_enabled = bool(refit)
+        self.int8_qat = bool(int8_qat)
 
         src = net._orig_mod if hasattr(net, "_orig_mod") else net
         # The export runs from the CPU: on the GPU RMSNorm is executed by the fused
         # aten._fused_rms_norm kernel, which has no ONNX representation and
         # the export fails. On the CPU it decomposes into primitives.
         import copy as _copy
-        wrapper = _RawOutputs(_copy.deepcopy(src).float().cpu()).eval()
-
         t0 = time.time()
-        onnx_path = self._export(wrapper)
+        if self.int8_qat:
+            import qat as qat_mod
+            fd, onnx_path = tempfile.mkstemp(suffix=".onnx")
+            os.close(fd)
+            qat_mod.export_qat_onnx(src, onnx_path, log=log)
+        else:
+            wrapper = _RawOutputs(_copy.deepcopy(src).float().cpu()).eval()
+            onnx_path = self._export(wrapper)
         t_export = time.time() - t0
 
         t0 = time.time()
@@ -78,8 +86,10 @@ class TRTNet:
         self.in_dtype = self._dtypes[self._engine.get_tensor_dtype(self._in_name)]
         self._stream = torch.cuda.Stream()
         self._bufs = {}
-        log(f"   TensorRT: движок собран (экспорт {t_export:.0f} с, сборка {t_build:.0f} с, "
-            f"батч до {self.max_batch})")
+        mode_tag = "INT8-QAT" if self.int8_qat else "FP16"
+        refit_tag = "+REFIT" if self.refit_enabled else ""
+        log(f"   TensorRT ({mode_tag}{refit_tag}): движок собран (экспорт {t_export:.0f} с, "
+            f"сборка {t_build:.0f} с, батч до {self.max_batch})")
 
     def _export(self, wrapper):
         """FP32 graph by torch means, then converted to FP16.
@@ -114,6 +124,13 @@ class TRTNet:
             raise RuntimeError(f"TensorRT не разобрал граф: {errs}")
         cfg = b.create_builder_config()
         cfg.set_memory_pool_limit(trt.MemoryPoolType.WORKSPACE, int(workspace_gb * (1 << 30)))
+        if self.refit_enabled:
+            cfg.set_flag(trt.BuilderFlag.REFIT)
+        if self.int8_qat:
+            if hasattr(trt.BuilderFlag, "INT8"):
+                cfg.set_flag(trt.BuilderFlag.INT8)
+            if hasattr(trt.BuilderFlag, "FP16"):
+                cfg.set_flag(trt.BuilderFlag.FP16)
         inp = net.get_input(0)
         c, h, w = inp.shape[1], inp.shape[2], inp.shape[3]
         prof = b.create_optimization_profile()
@@ -150,6 +167,32 @@ class TRTNet:
         self._ctx.execute_async_v3(self._stream.cuda_stream)
         torch.cuda.current_stream().wait_stream(self._stream)
         return tuple(outs)
+
+    def refit_from_net(self, net: nn.Module) -> float:
+        """Update TensorRT engine weights in place via official OnnxParserRefitter."""
+        if not self.refit_enabled:
+            raise RuntimeError("TRTNet was built without refit=True")
+        trt = self._trt
+        src = net._orig_mod if hasattr(net, "_orig_mod") else net
+        import copy as _copy
+        t0 = time.perf_counter()
+        wrapper = _RawOutputs(_copy.deepcopy(src).float().cpu()).eval()
+        onnx_path = self._export(wrapper)
+        try:
+            refitter = trt.Refitter(self._engine, self._logger)
+            parser_refitter = trt.OnnxParserRefitter(refitter, self._logger)
+            if not parser_refitter.refit_from_file(onnx_path):
+                errs = "; ".join(
+                    str(parser_refitter.get_error(i))
+                    for i in range(min(parser_refitter.num_errors, 3))
+                )
+                raise RuntimeError(f"OnnxParserRefitter failed: {errs}")
+            if not refitter.refit_cuda_engine():
+                raise RuntimeError("TensorRT refit_cuda_engine() failed")
+        finally:
+            if os.path.exists(onnx_path):
+                os.unlink(onnx_path)
+        return time.perf_counter() - t0
 
     def eval(self):
         return self

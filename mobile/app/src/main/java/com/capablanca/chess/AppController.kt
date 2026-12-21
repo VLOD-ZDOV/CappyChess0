@@ -4,9 +4,11 @@ import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.os.Build
+import android.os.SystemClock
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -34,6 +36,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.util.UUID
@@ -61,6 +65,28 @@ enum class PlayMode(val label: String) {
 enum class TransportKind(val label: String) {
     WIFI("Wi-Fi / Точка"),
     BLUETOOTH("Bluetooth")
+}
+
+enum class TimeControlPreset(val label: String, val baseSec: Int, val incSec: Int) {
+    UNLIMITED("Без времени", 0, 0),
+    BULLET_1_0("1", 60, 0),
+    BULLET_1_1("1+1", 60, 1),
+    BULLET_2_1("2+1", 120, 1),
+    BLITZ_3_0("3", 180, 0),
+    BLITZ_3_2("3+2", 180, 2),
+    BLITZ_5_0("5", 300, 0),
+    RAPID_10_0("10", 600, 0),
+    RAPID_10_5("10+5", 600, 5),
+    RAPID_15_10("15+10", 900, 10);
+
+    val isTimed: Boolean get() = baseSec > 0
+    val baseMs: Long get() = baseSec * 1000L
+    val incMs: Long get() = incSec * 1000L
+
+    companion object {
+        fun fromSeconds(baseSec: Int, incSec: Int): TimeControlPreset =
+            entries.firstOrNull { it.baseSec == baseSec && it.incSec == incSec } ?: UNLIMITED
+    }
 }
 
 class AppController(private val context: Context) {
@@ -132,7 +158,7 @@ class AppController(private val context: Context) {
     var playTemp by mutableFloatStateOf(0f)
     var analyzeMaxSims by mutableIntStateOf(2400)
     var reviewNodesPerPly by mutableIntStateOf(160)
-    var cpuct by mutableFloatStateOf(1.745f)
+    var cpuct by mutableFloatStateOf(1.0f)
     var contempt by mutableFloatStateOf(0f)
     var showHintsWhenPlaying by mutableStateOf(false)
     var autoSavePlayedGames by mutableStateOf(true)
@@ -141,8 +167,27 @@ class AppController(private val context: Context) {
         private set
     var engineThinking by mutableStateOf(false)
         private set
+    var aiThinkSims by mutableIntStateOf(0)
+        private set
+    var aiThinkNps by mutableIntStateOf(0)
+        private set
     var currentSnapshot by mutableStateOf(SearchSnapshot())
         private set
+
+    // Time control & chess clocks
+    var timeControl by mutableStateOf(TimeControlPreset.UNLIMITED)
+    var whiteClockMs by mutableLongStateOf(0L)
+        private set
+    var blackClockMs by mutableLongStateOf(0L)
+        private set
+    var clockRunning by mutableStateOf(false)
+        private set
+    var clockActiveSide by mutableIntStateOf(0)
+        private set
+    private var whiteRemainingBaseMs = 0L
+    private var blackRemainingBaseMs = 0L
+    private var clockTurnStartMs = 0L
+    private var clockJob: Job? = null
     val evalsByPly = mutableStateMapOf<Int, Float>()
     val reviewsByPly = mutableStateMapOf<Int, PlyReview>()
 
@@ -292,6 +337,7 @@ class AppController(private val context: Context) {
         playMode = mode
         if (mode == PlayMode.PLAY_BLACK) flipped = true
         else if (mode == PlayMode.PLAY_WHITE) flipped = false
+        resetClocks()
         mcts.clearTree()
         refreshPosition()
         pushHistory(currentSection)
@@ -345,6 +391,7 @@ class AppController(private val context: Context) {
 
     fun openPlaySetup() {
         stopAllSearch()
+        pauseClocks()
         playInSetup = true
         if (currentSection != AppSection.PLAY) pushHistory(currentSection)
         currentSection = AppSection.PLAY
@@ -357,11 +404,16 @@ class AppController(private val context: Context) {
         maybeTriggerTurnAction()
     }
 
-    fun startPlayVsAi(asWhite: Boolean, v: Variant = variant) {
+    fun startPlayVsAi(
+        asWhite: Boolean,
+        v: Variant = variant,
+        tc: TimeControlPreset = timeControl
+    ) {
         if (variant != v || customStartFen.isNotEmpty()) {
             variant = v
             customStartFen = ""
         }
+        timeControl = tc
         playMode = if (asWhite) PlayMode.PLAY_WHITE else PlayMode.PLAY_BLACK
         flipped = !asWhite
         playInSetup = false
@@ -373,6 +425,7 @@ class AppController(private val context: Context) {
     fun navigateTo(section: AppSection) {
         if (currentSection == section) return
         stopAllSearch()
+        pauseClocks()
         pushHistory(currentSection)
         if (section == AppSection.ANALYSIS) {
             playMode = PlayMode.ANALYZE
@@ -380,6 +433,7 @@ class AppController(private val context: Context) {
             playInSetup = true
         }
         currentSection = section
+        if (section == AppSection.PLAY && !playInSetup) maybeTriggerTurnAction()
     }
 
     fun navigateBack(): Boolean {
@@ -389,18 +443,21 @@ class AppController(private val context: Context) {
         }
         if (currentSection == AppSection.PLAY && !playInSetup) {
             stopAllSearch()
+            pauseClocks()
             playInSetup = true
             return true
         }
         if (backStack.isNotEmpty()) {
             val prev = backStack.removeLast()
             stopAllSearch()
+            pauseClocks()
             if (prev == AppSection.ANALYSIS) playMode = PlayMode.ANALYZE
             currentSection = prev
             return true
         }
         if (currentSection != AppSection.ANALYSIS) {
             stopAllSearch()
+            pauseClocks()
             playMode = PlayMode.ANALYZE
             currentSection = AppSection.ANALYSIS
             return true
@@ -410,6 +467,7 @@ class AppController(private val context: Context) {
 
     fun switchToAnalyzeMode() {
         stopAllSearch()
+        pauseClocks()
         playMode = PlayMode.ANALYZE
         currentSection = AppSection.ANALYSIS
     }
@@ -426,6 +484,7 @@ class AppController(private val context: Context) {
         currentGameSavedId = null
         pendingDrawOffer = false
         clearGameOutcome()
+        resetClocks()
         mcts.clearTree()
         if (!keepMode) playMode = PlayMode.ANALYZE
         refreshPosition()
@@ -519,11 +578,57 @@ class AppController(private val context: Context) {
         if (wasAnalyzing && currentSection == AppSection.ANALYSIS) startAnalysis()
     }
 
-    fun playMove(moveInt: Int, fromRemote: Boolean = false) {
+    fun playMove(
+        moveInt: Int,
+        fromRemote: Boolean = false,
+        remoteWhiteMs: Long = -1L,
+        remoteBlackMs: Long = -1L
+    ) {
         if (!legalMoves.contains(moveInt)) return
+        if (gameOutcomePgn != null) return
         if (!fromRemote && playMode == PlayMode.FRIEND && !isLocalHumanTurn()) return
         val wasAnalyzing = analyzing
         stopAllSearch()
+
+        val moverSide = posState.side
+        val inTimedGame = timeControl.isTimed && playMode != PlayMode.ANALYZE && cursorPly == movesInt.size
+        if (inTimedGame) {
+            if (fromRemote && remoteWhiteMs >= 0L && remoteBlackMs >= 0L) {
+                clockJob?.cancel()
+                clockJob = null
+                clockRunning = false
+                whiteRemainingBaseMs = remoteWhiteMs
+                blackRemainingBaseMs = remoteBlackMs
+                whiteClockMs = remoteWhiteMs
+                blackClockMs = remoteBlackMs
+            } else {
+                val elapsed = if (clockRunning && clockActiveSide == moverSide) {
+                    (SystemClock.elapsedRealtime() - clockTurnStartMs).coerceAtLeast(0L)
+                } else {
+                    0L
+                }
+                clockJob?.cancel()
+                clockJob = null
+                clockRunning = false
+                if (moverSide == 0) {
+                    whiteRemainingBaseMs -= elapsed
+                    if (whiteRemainingBaseMs <= 0L) {
+                        handleFlagTimeout(loserWhite = true, sendRemote = !fromRemote && playMode == PlayMode.FRIEND)
+                        return
+                    }
+                    if (movesInt.isNotEmpty() || elapsed > 0L) whiteRemainingBaseMs += timeControl.incMs
+                    whiteClockMs = whiteRemainingBaseMs
+                } else {
+                    blackRemainingBaseMs -= elapsed
+                    if (blackRemainingBaseMs <= 0L) {
+                        handleFlagTimeout(loserWhite = false, sendRemote = !fromRemote && playMode == PlayMode.FRIEND)
+                        return
+                    }
+                    if (movesInt.isNotEmpty() || elapsed > 0L) blackRemainingBaseMs += timeControl.incMs
+                    blackClockMs = blackRemainingBaseMs
+                }
+            }
+        }
 
         val truncatedInt = movesInt.take(cursorPly).toMutableList()
         val truncatedUci = movesUci.take(cursorPly).toMutableList()
@@ -552,10 +657,17 @@ class AppController(private val context: Context) {
         refreshPosition()
 
         if (!fromRemote && playMode == PlayMode.FRIEND && connState == ConnectionState.CONNECTED) {
-            currentTransport()?.send(NetMessage.Move(uci))
+            currentTransport()?.send(
+                NetMessage.Move(
+                    uci = uci,
+                    whiteMs = if (timeControl.isTimed) whiteRemainingBaseMs else -1L,
+                    blackMs = if (timeControl.isTimed) blackRemainingBaseMs else -1L
+                )
+            )
         }
 
         if (posState.isOver) {
+            stopClocks()
             val reason = drawOrMateReason()
             val resInt = posState.result.toInt()
             markGameFinished(resInt, reason)
@@ -577,6 +689,7 @@ class AppController(private val context: Context) {
     fun resignCurrentGame() {
         if (movesInt.isEmpty()) return
         stopAllSearch()
+        stopClocks()
         val loserSide = when (playMode) {
             PlayMode.PLAY_WHITE -> 0
             PlayMode.PLAY_BLACK -> 1
@@ -657,29 +770,158 @@ class AppController(private val context: Context) {
         mcts.stop()
         analyzing = false
         engineThinking = false
+        aiThinkSims = 0
+        aiThinkNps = 0
         reviewJob?.cancel()
         reviewJob = null
         reviewRunning = false
     }
 
+    private fun resetClocks() {
+        clockJob?.cancel()
+        clockJob = null
+        clockRunning = false
+        clockActiveSide = 0
+        whiteRemainingBaseMs = timeControl.baseMs
+        blackRemainingBaseMs = timeControl.baseMs
+        whiteClockMs = whiteRemainingBaseMs
+        blackClockMs = blackRemainingBaseMs
+    }
+
+    private fun pauseClocks() {
+        if (clockRunning) {
+            val elapsed = (SystemClock.elapsedRealtime() - clockTurnStartMs).coerceAtLeast(0L)
+            if (clockActiveSide == 0) {
+                whiteRemainingBaseMs = (whiteRemainingBaseMs - elapsed).coerceAtLeast(0L)
+                whiteClockMs = whiteRemainingBaseMs
+            } else {
+                blackRemainingBaseMs = (blackRemainingBaseMs - elapsed).coerceAtLeast(0L)
+                blackClockMs = blackRemainingBaseMs
+            }
+            clockRunning = false
+        }
+        clockJob?.cancel()
+        clockJob = null
+    }
+
+    private fun stopClocks() {
+        pauseClocks()
+    }
+
+    private fun startClockFor(side: Int) {
+        if (!timeControl.isTimed || posState.isOver || gameOutcomePgn != null) return
+        if (clockRunning && clockActiveSide == side) return
+        pauseClocks()
+        clockActiveSide = side
+        clockTurnStartMs = SystemClock.elapsedRealtime()
+        clockRunning = true
+        clockJob = scope.launch {
+            while (isActive && clockRunning) {
+                val elapsed = (SystemClock.elapsedRealtime() - clockTurnStartMs).coerceAtLeast(0L)
+                if (side == 0) {
+                    val rem = (whiteRemainingBaseMs - elapsed).coerceAtLeast(0L)
+                    whiteClockMs = rem
+                    if (rem <= 0L) {
+                        whiteRemainingBaseMs = 0L
+                        clockRunning = false
+                        handleFlagTimeout(
+                            loserWhite = true,
+                            sendRemote = (playMode == PlayMode.FRIEND && isLocalHumanTurn())
+                        )
+                        break
+                    }
+                } else {
+                    val rem = (blackRemainingBaseMs - elapsed).coerceAtLeast(0L)
+                    blackClockMs = rem
+                    if (rem <= 0L) {
+                        blackRemainingBaseMs = 0L
+                        clockRunning = false
+                        handleFlagTimeout(
+                            loserWhite = false,
+                            sendRemote = (playMode == PlayMode.FRIEND && isLocalHumanTurn())
+                        )
+                        break
+                    }
+                }
+                delay(100L)
+            }
+        }
+    }
+
+    private fun handleFlagTimeout(loserWhite: Boolean, sendRemote: Boolean) {
+        if (gameOutcomePgn != null) return
+        stopAllSearch()
+        clockJob?.cancel()
+        clockJob = null
+        clockRunning = false
+        if (loserWhite) {
+            whiteRemainingBaseMs = 0L
+            whiteClockMs = 0L
+        } else {
+            blackRemainingBaseMs = 0L
+            blackClockMs = 0L
+        }
+        if (sendRemote && connState == ConnectionState.CONNECTED) {
+            currentTransport()?.send(NetMessage.Timeout(loserWhite))
+        }
+        val res = if (loserWhite) -1 else 1
+        markGameFinished(res, "просрочено время")
+        if (autoSavePlayedGames && movesInt.isNotEmpty()) {
+            autoSaveFinishedGame(res, "просрочено время")
+        }
+        statusMessage = if (loserWhite) "Время вышло: 0-1" else "Время вышло: 1-0"
+    }
+
+    private fun engineTimeBudgetMs(remMs: Long, incMs: Long, plies: Int): Long {
+        val movesToGo = if (plies < 24) 38.0 else 28.0
+        val target = remMs / movesToGo + incMs * 0.75
+        val reserve = minOf(remMs * 0.25, 1500.0)
+        val cap = maxOf(40.0, minOf(remMs * 0.30, remMs - reserve))
+        return target.toLong().coerceIn(40L, cap.toLong())
+    }
+
     private fun maybeTriggerTurnAction() {
         if (currentSection != AppSection.PLAY || playInSetup) return
-        if (posState.isOver) return
+        if (posState.isOver || gameOutcomePgn != null) return
         when (playMode) {
             PlayMode.PLAY_WHITE, PlayMode.PLAY_BLACK -> {
                 val aiSide = if (playMode == PlayMode.PLAY_WHITE) 1 else 0
+                if (timeControl.isTimed && (movesInt.isNotEmpty() || posState.side == aiSide)) {
+                    startClockFor(posState.side)
+                }
                 if (cursorPly == movesInt.size && posState.side == aiSide && netReady) {
                     requestAiMove()
                 }
             }
-            PlayMode.ANALYZE, PlayMode.FRIEND -> Unit
+            PlayMode.FRIEND -> {
+                if (timeControl.isTimed && movesInt.isNotEmpty() && connState == ConnectionState.CONNECTED) {
+                    startClockFor(posState.side)
+                }
+            }
+            PlayMode.ANALYZE -> Unit
         }
     }
 
     private fun requestAiMove() {
         if (!netReady || engineThinking) return
         engineThinking = true
-        statusMessage = "Сеть думает ($playNodes узл.)…"
+        aiThinkSims = 0
+        aiThinkNps = 0
+        val timed = timeControl.isTimed
+        val aiRemMs = if (posState.side == 0) whiteRemainingBaseMs else blackRemainingBaseMs
+        val maxTimeMs = if (timed) engineTimeBudgetMs(aiRemMs, timeControl.incMs, movesInt.size) else 0L
+        val targetSims = if (timed) 0 else playNodes
+        val batchSize = when {
+            timed && maxTimeMs < 1200L -> 2
+            timed && maxTimeMs < 3000L -> 4
+            timed -> 8
+            else -> playNodes.coerceIn(1, 8)
+        }
+        statusMessage = when {
+            timed -> "Сеть думает: 0 узл.…"
+            playNodes > 1 -> "Сеть думает: 0 / $playNodes узл.…"
+            else -> "Сеть думает…"
+        }
         val prefix = movesInt.toIntArray()
         val fen = effectiveStartFen
         scope.launch {
@@ -687,22 +929,41 @@ class AppController(private val context: Context) {
                 val snap = mcts.searchOnce(
                     moves = prefix,
                     startFen = fen,
-                    sims = playNodes,
-                    batchSize = playNodes.coerceIn(1, 8),
+                    sims = targetSims,
+                    batchSize = batchSize,
                     cpuct = cpuct,
-                    contempt = contempt
+                    contempt = contempt,
+                    maxTimeMs = maxTimeMs,
+                    onProgress = { s ->
+                        scope.launch {
+                            if (engineThinking) {
+                                aiThinkSims = s.sims
+                                aiThinkNps = s.nps
+                                statusMessage = when {
+                                    timed -> "Сеть думает: ${s.sims} узл. · ${s.nps} узл/с"
+                                    playNodes > 1 -> "Сеть думает: ${s.sims} / $playNodes узл. · ${s.nps} узл/с"
+                                    else -> "Сеть думает…"
+                                }
+                            }
+                        }
+                    }
                 )
                 engineThinking = false
+                aiThinkSims = 0
+                aiThinkNps = 0
+                if (gameOutcomePgn != null) return@launch
                 if (playMode != PlayMode.PLAY_WHITE && playMode != PlayMode.PLAY_BLACK) return@launch
                 evalsByPly[prefix.size] = MctsController.snapshotWhitePct(snap)
                 if (showHintsWhenPlaying) currentSnapshot = snap
                 val best = pickPlayMove(snap) ?: legalMoves.firstOrNull()
                 if (best != null && cursorPly == prefix.size) {
                     playMove(best)
-                    statusMessage = "Ход сети: ${NativeEngine.moveUci(best)} (${snap.sims} узл., ${snap.nps} nps)"
+                    statusMessage = "Ход сети: ${NativeEngine.moveUci(best)} (${snap.sims} узл., ${snap.nps} узл/с)"
                 }
             } catch (t: Throwable) {
                 engineThinking = false
+                aiThinkSims = 0
+                aiThinkNps = 0
                 statusMessage = "Ошибка хода сети: ${t.message}"
             }
         }
@@ -887,8 +1148,9 @@ class AppController(private val context: Context) {
         TransportKind.BLUETOOTH -> btTransport
     }
 
-    fun hostGame(kind: TransportKind, hostAsWhite: Boolean) {
+    fun hostGame(kind: TransportKind, hostAsWhite: Boolean, tc: TimeControlPreset = timeControl) {
         disconnectFriend()
+        timeControl = tc
         activeTransport = kind
         activeNetTransport = kind
         friendIsHost = true
@@ -928,6 +1190,7 @@ class AppController(private val context: Context) {
         if (connState == ConnectionState.CONNECTED) {
             currentTransport()?.send(NetMessage.DrawAccept)
             pendingDrawOffer = false
+            stopClocks()
             markGameFinished(0, "согласие на ничью")
             autoSaveFinishedGame(0, "согласие на ничью", force = true)
             statusMessage = "Ничья по соглашению"
@@ -941,7 +1204,14 @@ class AppController(private val context: Context) {
         flipped = !localPlaysWhiteInMp
         customStartFen = ""
         newGame(keepMode = true)
-        currentTransport()?.send(NetMessage.NewGame(variant.id, hostPlaysWhite = localPlaysWhiteInMp))
+        currentTransport()?.send(
+            NetMessage.NewGame(
+                variant.id,
+                hostPlaysWhite = localPlaysWhiteInMp,
+                tcBaseSec = timeControl.baseSec,
+                tcIncSec = timeControl.incSec
+            )
+        )
     }
 
     private fun onTransportState(kind: TransportKind, state: ConnectionState, message: String) {
@@ -957,7 +1227,13 @@ class AppController(private val context: Context) {
                     flipped = !localPlaysWhiteInMp
                     newGame(keepMode = true)
                     currentTransport()?.send(
-                        NetMessage.Hello(Build.MODEL.take(18), variant.id, localPlaysWhiteInMp)
+                        NetMessage.Hello(
+                            Build.MODEL.take(18),
+                            variant.id,
+                            localPlaysWhiteInMp,
+                            timeControl.baseSec,
+                            timeControl.incSec
+                        )
                     )
                 } else {
                     currentTransport()?.send(
@@ -975,6 +1251,7 @@ class AppController(private val context: Context) {
                 remotePeerName = msg.peerName.ifBlank { "Друг" }
                 if (!friendIsHost) {
                     variant = if (msg.variantId == Variant.GOTHIC.id) Variant.GOTHIC else Variant.CAPABLANCA
+                    timeControl = TimeControlPreset.fromSeconds(msg.tcBaseSec, msg.tcIncSec)
                     customStartFen = ""
                     localPlaysWhiteInMp = !msg.hostPlaysWhite
                     flipped = !localPlaysWhiteInMp
@@ -986,9 +1263,10 @@ class AppController(private val context: Context) {
             }
             is NetMessage.Move -> {
                 val mv = NativeEngine.parseUci(movesInt.toIntArray(), effectiveStartFen, msg.uci)
-                if (mv != 0) playMove(mv, fromRemote = true)
+                if (mv != 0) playMove(mv, fromRemote = true, remoteWhiteMs = msg.whiteMs, remoteBlackMs = msg.blackMs)
             }
             NetMessage.Resign -> {
+                stopClocks()
                 val res = if (localPlaysWhiteInMp) 1 else -1
                 markGameFinished(res, "сдача соперника")
                 autoSaveFinishedGame(res, "сдача соперника", force = true)
@@ -999,6 +1277,7 @@ class AppController(private val context: Context) {
                 statusMessage = "$remotePeerName предлагает ничью"
             }
             NetMessage.DrawAccept -> {
+                stopClocks()
                 pendingDrawOffer = false
                 markGameFinished(0, "согласие на ничью")
                 autoSaveFinishedGame(0, "согласие на ничью", force = true)
@@ -1006,12 +1285,16 @@ class AppController(private val context: Context) {
             }
             is NetMessage.NewGame -> {
                 variant = if (msg.variantId == Variant.GOTHIC.id) Variant.GOTHIC else Variant.CAPABLANCA
+                timeControl = TimeControlPreset.fromSeconds(msg.tcBaseSec, msg.tcIncSec)
                 customStartFen = ""
                 localPlaysWhiteInMp = !msg.hostPlaysWhite
                 flipped = !localPlaysWhiteInMp
                 playMode = PlayMode.FRIEND
                 newGame(keepMode = true)
                 statusMessage = "Новая партия с $remotePeerName"
+            }
+            is NetMessage.Timeout -> {
+                handleFlagTimeout(loserWhite = msg.loserWhite, sendRemote = false)
             }
         }
     }
@@ -1082,6 +1365,7 @@ class AppController(private val context: Context) {
 
     fun release() {
         stopAllSearch()
+        stopClocks()
         disconnectFriend()
         mcts.release()
         bookManager.close()

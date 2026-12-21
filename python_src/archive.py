@@ -462,12 +462,19 @@ class Archive:
         arbitrarily larger than memory."""
         idx = np.flatnonzero(mask)
         out = np.empty((idx.size, self.board_len), dtype=np.float16)
-        for si in np.unique(self._shard[idx]):
-            sel = idx[self._shard[idx] == si]
-            path = self.shards[si][1]
+        if idx.size == 0:
+            return out
+        shards = self._shard[idx]
+        by_shard = np.argsort(shards, kind="stable")
+        sorted_shards = shards[by_shard]
+        uniq_shards, starts = np.unique(sorted_shards, return_index=True)
+        ends = np.append(starts[1:], idx.size)
+        for si, s0, s1 in zip(uniq_shards, starts, ends):
+            dest = by_shard[s0:s1]
+            sel = idx[dest]
+            path = self.shards[int(si)][1]
             local = self._row[sel]
             order = np.argsort(local)          # sequential reading from disk
-            dest = np.flatnonzero(np.isin(idx, sel))
             for a in range(0, order.size, batch):
                 sl = order[a:a + batch]
                 out[dest[sl]] = read_board_rows(path, local[sl], self.board_len)
@@ -477,9 +484,16 @@ class Archive:
         """Sparse policy of the selected positions: a list of pairs (indices, weights)."""
         idx = np.flatnonzero(mask)
         out = []
-        for si in np.unique(self._shard[idx]):
-            sel = idx[self._shard[idx] == si]
-            m = self.shards[si][2]
+        if idx.size == 0:
+            return out
+        shards = self._shard[idx]
+        by_shard = np.argsort(shards, kind="stable")
+        sorted_shards = shards[by_shard]
+        uniq_shards, starts = np.unique(sorted_shards, return_index=True)
+        ends = np.append(starts[1:], idx.size)
+        for si, s0, s1 in zip(uniq_shards, starts, ends):
+            sel = idx[by_shard[s0:s1]]
+            m = self.shards[int(si)][2]
             for r in self._row[sel]:
                 pi, pv = m["pol_idx"][r], m["pol_val"][r]
                 k = pi >= 0
@@ -493,9 +507,14 @@ class Archive:
         history and without counters. Two records with one key are the same position
         on the board reached from different games."""
         import hashlib
-        idx = np.flatnonzero(mask) if mask is not None else np.arange(
-            self.p["game"].shape[0])
-        b = self.boards(np.isin(np.arange(self.p["game"].shape[0]), idx))
+        n_total = self.p["game"].shape[0]
+        if mask is None:
+            mask_bool = np.ones(n_total, dtype=bool)
+            idx = np.arange(n_total)
+        else:
+            mask_bool = np.asarray(mask, dtype=bool)
+            idx = np.flatnonzero(mask_bool)
+        b = self.boards(mask_bool)
         piece_planes = 16 * 80          # 8 own + 8 opponent, current position
         return idx, np.array([hashlib.blake2b(row[:piece_planes].tobytes(),
                                               digest_size=8).digest()

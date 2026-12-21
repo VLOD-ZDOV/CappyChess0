@@ -337,34 +337,38 @@ fun CapablancaBoardView(
                 )
             }
 
+            val coordLightColor = Color(0xFFF6F6E4).toArgb()
+            val coordDarkColor = Color(0xFF42592C).toArgb()
             val coordPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                textSize = (cell * 0.23f).coerceAtLeast(10f)
+                textSize = (cell * 0.27f).coerceAtLeast(12f)
                 typeface = Typeface.DEFAULT_BOLD
             }
             drawIntoCanvas { c ->
+                coordPaint.textAlign = Paint.Align.RIGHT
                 for (col in 0..9) {
                     val f = if (flipped) 9 - col else col
-                    val r = if (flipped) 0 else 7
+                    val r = if (flipped) 7 else 0
                     val isLight = (f + r) % 2 == 1
-                    coordPaint.color = (if (isLight) CbColors.DarkSq else CbColors.LightSq).toArgb()
+                    coordPaint.color = if (isLight) coordDarkColor else coordLightColor
                     val label = ('a' + f).toString()
                     c.nativeCanvas.drawText(
                         label,
-                        (col + 1) * cell - cell * 0.24f,
+                        (col + 1) * cell - cell * 0.07f,
                         8 * cell - cell * 0.08f,
                         coordPaint
                     )
                 }
+                coordPaint.textAlign = Paint.Align.LEFT
                 for (row in 0..7) {
                     val f = if (flipped) 9 else 0
                     val r = if (flipped) row else 7 - row
                     val isLight = (f + r) % 2 == 1
-                    coordPaint.color = (if (isLight) CbColors.DarkSq else CbColors.LightSq).toArgb()
+                    coordPaint.color = if (isLight) coordDarkColor else coordLightColor
                     val label = ('1' + r).toString()
                     c.nativeCanvas.drawText(
                         label,
-                        cell * 0.08f,
-                        row * cell + cell * 0.27f,
+                        cell * 0.06f,
+                        row * cell + cell * 0.28f,
                         coordPaint
                     )
                 }

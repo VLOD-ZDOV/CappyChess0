@@ -215,7 +215,7 @@ def play_batch(
     c_puct_black: float = None,
     fpu_white: float = None,
     fpu_black: float = None,
-    ptemp_white: float = 1.0,
+    ptemp_white: float = 1.3,
     ptemp_black: float = None,
     policy_only_after_white: int = None,
     policy_only_after_black: int = None,
@@ -223,6 +223,10 @@ def play_batch(
     adjudicate_plies: int = 4,
     arch=None,
     openings: Optional[List[List[str]]] = None,
+    value_err_power_white: float = 0.0,
+    value_err_power_black: float = 0.0,
+    q_fpu_weight_white: float = 0.0,
+    q_fpu_weight_black: float = 0.0,
 ) -> Tuple[List[float], list]:
     """
     Plays num_games games: net_white as white, net_black as black.
@@ -236,7 +240,9 @@ def play_batch(
                             compile_mode=compile_mode, kld_threshold=kld_threshold,
                             parallel_sims=parallel_sims,
                             rust_c_puct=c_puct_white,
-                            rust_fpu=fpu_white, policy_temp=ptemp_white)
+                            rust_fpu=fpu_white, policy_temp=ptemp_white,
+                            value_err_weight_power=value_err_power_white,
+                            q_fpu_weight=q_fpu_weight_white)
     mcts_b = UltraFastMCTS(net_black, device, c_puct=1.25,
                             batch_size=mcts_batch, add_dirichlet=False,
                             compile_mode=compile_mode, kld_threshold=kld_threshold,
@@ -247,7 +253,9 @@ def play_batch(
                                          else c_puct_white),
                             rust_fpu=(fpu_black if fpu_black is not None else fpu_white),
                             policy_temp=(ptemp_black if ptemp_black is not None
-                                         else ptemp_white))
+                                         else ptemp_white),
+                            value_err_weight_power=value_err_power_black,
+                            q_fpu_weight=q_fpu_weight_black)
 
     engines = [CapablancaEngine() for _ in range(num_games)]
     active  = list(range(num_games))
@@ -465,7 +473,7 @@ def run_match(
     c_puct_b: float = None,
     fpu: float = None,
     fpu_b: float = None,
-    ptemp: float = 1.0,
+    ptemp: float = 1.3,
     ptemp_b: float = None,
     policy_only_after: int = None,
     policy_only_after_b: int = None,
@@ -475,6 +483,10 @@ def run_match(
     sprt: Tuple[float, float] = None,
     sprt_alpha: float = 0.05,
     openings: Optional[List[List[str]]] = None,
+    verr_a: float = 0.0,
+    verr_b: float = 0.0,
+    q_fpu_a: float = 0.0,
+    q_fpu_b: float = 0.0,
 ) -> Dict:
     """
     Plays `games` games between A and B (half with A as white, half with B as white).
@@ -507,7 +519,9 @@ def run_match(
                           policy_only_after_white=policy_only_after,
                           policy_only_after_black=policy_only_after_b,
                           adjudicate_q=adjudicate_q, adjudicate_plies=adjudicate_plies,
-                          arch=arch, openings=op_slice)
+                          arch=arch, openings=op_slice,
+                          value_err_power_white=verr_a, value_err_power_black=verr_b,
+                          q_fpu_weight_white=q_fpu_a, q_fpu_weight_black=q_fpu_b)
 
     def block_b_white(n, offset=0):
         op_slice = ([openings[(offset + i) % len(openings)] for i in range(n)]
@@ -523,12 +537,14 @@ def run_match(
                           parallel_sims_black=parallel_sims,
                           c_puct_white=c_puct_b, c_puct_black=c_puct,
                           fpu_white=fpu_b, fpu_black=fpu,
-                          ptemp_white=(ptemp_b if ptemp_b is not None else 1.0),
+                          ptemp_white=(ptemp_b if ptemp_b is not None else ptemp),
                           ptemp_black=ptemp,
                           policy_only_after_white=policy_only_after_b,
                           policy_only_after_black=policy_only_after,
                           adjudicate_q=adjudicate_q, adjudicate_plies=adjudicate_plies,
-                          arch=arch, openings=op_slice)
+                          arch=arch, openings=op_slice,
+                          value_err_power_white=verr_b, value_err_power_black=verr_a,
+                          q_fpu_weight_white=q_fpu_b, q_fpu_weight_black=q_fpu_a)
 
     # Without SPRT — one round for all games, as before. With SPRT — rounds of
     # mcts_batch games per colour (full batches), a check after each round.
@@ -778,9 +794,9 @@ def main():
                              "последовательных раундов PUCT; ниже ~12 раундов "
                              "поиск вырождается в равномерный "
                              "(см. docs/experiments/policy_target_collapse.md)")
-    parser.add_argument("--c-puct", type=float, default=None,
-                        help="База CPuct для поиска в Rust (по умолчанию 1.745 — "
-                             "значение lc0 для доски 8x8). Задаёт первую сеть")
+    parser.add_argument("--c-puct", type=float, default=1.0,
+                        help="База CPuct для поиска в Rust (default: 1.0; "
+                             "устаревшее значение lc0 для 8x8 — 1.745). Задаёт первую сеть")
     parser.add_argument("--c-puct-b", type=float, default=None,
                         help="То же для второй сети — так меряется A/B по c_puct")
     parser.add_argument("--policy-only-after", type=int, default=None,
@@ -796,8 +812,16 @@ def main():
                              "больше — поиск сильнее доверяет политике")
     parser.add_argument("--fpu-b", type=float, default=None,
                         help="То же для второй сети — так меряется A/B по FPU")
-    parser.add_argument("--policy-temp", type=float, default=1.0,
-                        help="Температура приоритета перед подачей в дерево. "
+    parser.add_argument("--value-err-power", type=float, default=0.0,
+                        help="Weight backup by value_error uncertainty: 1/(0.05+err)^power for model A")
+    parser.add_argument("--value-err-power-b", type=float, default=0.0,
+                        help="Same for model B")
+    parser.add_argument("--q-fpu-weight", type=float, default=0.0,
+                        help="Blend weight [0,1] for per-move Q(s,a) prior into FPU for model A")
+    parser.add_argument("--q-fpu-weight-b", type=float, default=0.0,
+                        help="Same for model B")
+    parser.add_argument("--policy-temp", type=float, default=1.3,
+                        help="Температура приоритета перед подачей в дерево (default: 1.3). "
                              "Меньше 1 — заострить политику, больше — размыть")
     parser.add_argument("--policy-temp-b", type=float, default=None,
                         help="То же для второй сети")
@@ -908,6 +932,10 @@ def main():
             adjudicate_q=args.adjudicate_q,
             adjudicate_plies=args.adjudicate_plies,
             arch=archive_writer,
+            verr_a=args.value_err_power,
+            verr_b=args.value_err_power_b,
+            q_fpu_a=args.q_fpu_weight,
+            q_fpu_b=args.q_fpu_weight_b,
             sprt=(tuple(float(x) for x in args.sprt.split(",")) if args.sprt else None),
             sprt_alpha=args.sprt_alpha,
             openings=openings,

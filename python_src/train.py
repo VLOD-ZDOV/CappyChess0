@@ -17,6 +17,7 @@ import time
 import pickle
 import random
 import subprocess
+from collections import deque
 import numpy as np
 
 _THIS_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -39,7 +40,7 @@ import torch.nn.functional as F
 if "OMP_NUM_THREADS" not in os.environ:
     torch.set_num_threads(2)
 from dataclasses import dataclass
-from typing import List, Optional, Tuple
+from typing import Dict, List, Optional, Tuple
 
 
 class ModelEMA:
@@ -685,11 +686,12 @@ def generate_lagged_games(net, lagged_sd: dict, cfg, device: "torch.device",
     return all_samples, cur_wins, cur_draws, cur_losses
 
 from model import (CapablancaNet, architecture_dict, architecture_hash,
-                   architecture_mismatch)
+                   architecture_mismatch, build_net_from_state_dict,
+                   compute_attack_maps_gpu, hl_gauss_targets)
 from mcts import UltraFastMCTS
 
 try:
-    from capablanca_engine import CapablancaEngine
+    from capablanca_engine import CapablancaEngine, RustMCTS
 except ImportError:
     raise ImportError("capablanca_engine not found. Build with: maturin develop --release")
 
@@ -746,6 +748,27 @@ class Config:
     res_block_type: str = "default"  # "default" or nested "bottleneck"
     global_pool_interval: int = 0     # add pooled channel mixing every N ResBlocks
     res_branch_zero_init: bool = False  # zero the last norm of each ResBlock branch
+    smolgen_mode: str = "dense"
+    ray_scan: bool = False
+    attn_value_head: bool = False
+    kv_heads: int = 0
+    ffn_mult_schedule: str = ""
+    interleave_conv: bool = False
+    loop_blocks: int = 0
+    early_exit_layer: int = 0
+    enable_attack_head: bool = False
+    enable_hl_gauss_value: bool = False
+    enable_q_head: bool = False
+    canon_layers: bool = False
+    enable_optimistic_policy: bool = False
+    enable_value_error_head: bool = False
+    enable_mtp: bool = False
+    policy_optimism: float = 0.0
+    spectral_clip_every: int = 0
+    spectral_max_ratio: float = 2.5
+    blunder_replay_alpha: float = 0.0
+    qat: bool = False
+    qat_calib_batches: int = 16
     # "adamw" or "muon" (Muon on 2D weights, AdamW on everything else).
     optimizer: str = "adamw"
     # Muon's update is unit-scale, so its LR (~1e-2) is on a different scale
@@ -765,6 +788,12 @@ class Config:
     opening_plies: int = 0            # force the first N plies by enumeration
     random_plies: int = 0             # random plies on top of the enumerated ones
     random_plies_fraction: float = 0.5
+    # RGSC: start a share of games from archive positions with high |root_q - z|.
+    archive_restart_fraction: float = 0.0
+    archive_restart_pool: str = ""
+    # Ply-cap value target: replace material_result() at max_game_length with search root Q.
+    timeout_search_target: bool = False
+    timeout_search_sims: int = 200
     temperature_moves: int = 50       # more exploration early in the game
     temperature: float = 1.0          # tau for first temperature_moves moves (1.0 = proportional to visit counts)
     temperature_late: float = 0.0     # tau after a 20-ply linear ramp past temperature_moves; 0.0 = hard argmax
@@ -859,6 +888,8 @@ class Config:
     mlh_loss_weight: float = 0.1
     # Future move loss weight. Auxiliary — keep small.
     future_loss_weight: float = 0.15
+    # 3-ply sequential MTP loss weight (train-only; 0% inference overhead).
+    mtp_loss_weight: float = 0.20
 
     # Distillation: N epochs of supervised training on the loaded buffer BEFORE
     # self-play; a buffer from a strong old network is the teacher data. 0 = off.
@@ -876,6 +907,10 @@ class Config:
     # the visit distribution itself, and sharpening it moves the target towards what
     # the network already thinks. Change only after a separate measurement.
     fpu: float = None
+    # Uncertainty-weighted backup: weight = 1/(0.05 + value_err)^power (0=off).
+    value_err_weight_power: float = 0.0
+    # Per-move Q(s,a) FPU blend weight in [0, 1] (0=off).
+    q_fpu_weight: float = 0.0
     policy_temp: float = 1.0
     buffer_max: int = 1_000_000
     buffer_min_to_train: int = 10_000
@@ -1024,6 +1059,21 @@ class Config:
             "res_block_type": self.res_block_type,
             "global_pool_interval": self.global_pool_interval,
             "res_branch_zero_init": self.res_branch_zero_init,
+            "smolgen_mode": self.smolgen_mode,
+            "ray_scan": self.ray_scan,
+            "attn_value_head": self.attn_value_head,
+            "kv_heads": self.kv_heads,
+            "ffn_mult_schedule": self.ffn_mult_schedule,
+            "interleave_conv": self.interleave_conv,
+            "loop_blocks": self.loop_blocks,
+            "early_exit_layer": self.early_exit_layer,
+            "enable_attack_head": self.enable_attack_head,
+            "enable_hl_gauss_value": self.enable_hl_gauss_value,
+            "enable_q_head": self.enable_q_head,
+            "canon_layers": self.canon_layers,
+            "enable_optimistic_policy": self.enable_optimistic_policy,
+            "enable_value_error_head": self.enable_value_error_head,
+            "enable_mtp": self.enable_mtp,
         }
 
     def __post_init__(self):
@@ -1085,6 +1135,8 @@ def _make_mcts(net, cfg: Config, device: torch.device, batch_size: int,
         disable_early_stop=(cfg.policy_target_mode == "gumbel"),
         forced_playouts_k=cfg.forced_playouts_k,
         rust_eval_cache_size=cfg.rust_eval_cache,
+        value_err_weight_power=cfg.value_err_weight_power,
+        q_fpu_weight=cfg.q_fpu_weight,
     )
 
 
@@ -1131,14 +1183,15 @@ def pack_sample(board: np.ndarray, policy: np.ndarray, value: float,
 def pack_sample_sparse(board: np.ndarray, pol_sparse: Tuple[np.ndarray, np.ndarray],
                        value: float, mlh_norm: float = 0.0,
                        future_idx: int = -1, draw: float = -1.0,
-                       legal_idx=None) -> CompactSample:
+                       legal_idx=None, pol_q=None) -> CompactSample:
     """Pack a sample when MCTS already returned sparse visit probabilities.
-    draw: explicit WDL draw target ∈[0,1] (full-WDL Q-blend); -1 = none."""
+    draw: explicit WDL draw target ∈[0,1] (full-WDL Q-blend); -1 = none.
+    pol_q: optional per-move Q(s,a) array aligned with pol_sparse[0] (NaN = missing)."""
     board_f16 = board.astype(np.float16)
     pol_idx, pol_val = pol_sparse
     if legal_idx is None:
         legal_idx = np.empty(0, dtype=np.int16)
-    return (
+    sample = (
         board_f16,
         (pol_idx.astype(np.int16, copy=False),
          pol_val.astype(np.float16, copy=False)),
@@ -1148,6 +1201,9 @@ def pack_sample_sparse(board: np.ndarray, pol_sparse: Tuple[np.ndarray, np.ndarr
         np.float32(draw),
         np.asarray(legal_idx, dtype=np.int16),
     )
+    if pol_q is not None:
+        sample = sample + (np.asarray(pol_q, dtype=np.float16),)
+    return sample
 
 
 def unpack_policy(pol_sparse: Tuple[np.ndarray, np.ndarray],
@@ -1366,6 +1422,21 @@ class _RowsView:
         return (list, (list(self),))
 
 
+def build_flip_policy_idx() -> np.ndarray:
+    """Maps canonical opponent-frame policy indices to our board orientation."""
+    out = np.arange(7000, dtype=np.int64)
+    idx = np.arange(6400, dtype=np.int64)
+    f = idx // 80
+    t = idx % 80
+    flip_f = (7 - f // 10) * 10 + (f % 10)
+    flip_t = (7 - t // 10) * 10 + (t % 10)
+    out[:6400] = flip_f * 80 + flip_t
+    return out
+
+
+_FLIP_POLICY_IDX = build_flip_policy_idx()
+
+
 class ReplayBuffer:
     """A ring of positions in preallocated arrays instead of a list of tuples.
 
@@ -1392,6 +1463,7 @@ class ReplayBuffer:
         self._pol_k = 0
         self._pol_idx = np.zeros((max_size, 0), dtype=np.int16)
         self._pol_val = np.zeros((max_size, 0), dtype=np.float16)
+        self._pol_q = None  # lazily allocated float16 (max_size, _pol_k) when q_head data arrives
         self._pol_n = np.zeros(max_size, dtype=np.int32)
         self._legal_k = 0
         self._legal_idx = np.zeros((max_size, 0), dtype=np.int16)
@@ -1412,6 +1484,8 @@ class ReplayBuffer:
         self._draws = np.zeros(max_size, dtype=np.uint32)
         self._ptr = 0
         self._full = False
+        self._val_bins_cache = None
+        self._blunder_probs_cache = None
 
     # ── storage ──────────────────────────────────────────────────────────────
 
@@ -1424,6 +1498,11 @@ class ReplayBuffer:
         if self._pol_k:
             idx[:self._n, :self._pol_k] = self._pol_idx[:self._n]
             val[:self._n, :self._pol_k] = self._pol_val[:self._n]
+        if self._pol_q is not None:
+            q_arr = np.full((self.max_size, k), np.nan, dtype=np.float16)
+            if self._pol_k:
+                q_arr[:self._n, :self._pol_k] = self._pol_q[:self._n]
+            self._pol_q = q_arr
         self._pol_idx, self._pol_val, self._pol_k = idx, val, k
 
     def _grow_legal(self, k: int):
@@ -1436,7 +1515,7 @@ class ReplayBuffer:
         self._legal_idx, self._legal_k = idx, k
 
     def _store(self, rows, boards, pol_idx, pol_val, pol_n, value, mlh, future, draw,
-               legal_idx, legal_n):
+               legal_idx, legal_n, pol_q=None):
         """Write rows into physical positions `rows` (no duplicates).
         boards: (m, BOARD_LEN) float16; pol_*: (m, k) with padding, pol_n — the lengths."""
         b = np.ascontiguousarray(boards, dtype=np.float16).reshape(len(rows), -1)
@@ -1458,6 +1537,13 @@ class ReplayBuffer:
         self._pol_val[rows] = 0
         self._pol_idx[rows, :k] = pol_idx
         self._pol_val[rows, :k] = pol_val
+        if pol_q is not None:
+            if self._pol_q is None:
+                self._pol_q = np.full((self.max_size, self._pol_k), np.nan, dtype=np.float16)
+            self._pol_q[rows] = np.nan
+            self._pol_q[rows, :pol_q.shape[1]] = pol_q
+        elif self._pol_q is not None:
+            self._pol_q[rows] = np.nan
         self._pol_n[rows] = pol_n
         self._grow_legal(legal_idx.shape[1])
         lk = legal_idx.shape[1]
@@ -1470,6 +1556,8 @@ class ReplayBuffer:
         self._draw[rows] = draw
         self._val_arr[rows] = value
         self._draws[rows] = 0
+        self._val_bins_cache = None
+        self._blunder_probs_cache = None
 
     def _next_rows(self, m: int) -> np.ndarray:
         """The same physical positions the old buffer's per-item push would give."""
@@ -1487,7 +1575,7 @@ class ReplayBuffer:
         return rows
 
     def _push_block(self, boards, pol_idx, pol_val, pol_n, value, mlh, future, draw,
-                    legal_idx, legal_n):
+                    legal_idx, legal_n, pol_q=None):
         m = len(value)
         if m == 0:
             return
@@ -1501,8 +1589,10 @@ class ReplayBuffer:
             pol_n, value, mlh = pol_n[keep], value[keep], mlh[keep]
             future, draw = future[keep], draw[keep]
             legal_idx, legal_n = legal_idx[keep], legal_n[keep]
+            if pol_q is not None:
+                pol_q = pol_q[keep]
         self._store(rows, boards, pol_idx, pol_val, pol_n, value, mlh, future, draw,
-                    legal_idx, legal_n)
+                    legal_idx, legal_n, pol_q=pol_q)
 
     @staticmethod
     def _samples_to_arrays(samples):
@@ -1534,8 +1624,17 @@ class ReplayBuffer:
             legal_n[j] = len(legal)
             if len(legal):
                 legal_idx[j, :len(legal)] = legal
+        has_q = any(len(s) > 7 and s[7] is not None for s in samples)
+        pol_q = np.full((m, k), np.nan, dtype=np.float16) if has_q else None
+        if pol_q is not None:
+            for j, s in enumerate(samples):
+                if len(s) > 7 and s[7] is not None:
+                    qv = np.asarray(s[7], dtype=np.float16)
+                    kk = min(len(qv), k)
+                    if kk:
+                        pol_q[j, :kk] = qv[:kk]
         return (boards, pol_idx, pol_val, pol_n, value, mlh, future, draw,
-                legal_idx, legal_n)
+                legal_idx, legal_n, pol_q)
 
     def push(self, samples: List[Sample]):
         if samples and self._board_shape == (self.BOARD_LEN,):
@@ -1552,9 +1651,12 @@ class ReplayBuffer:
         self._board_shape = tuple(boards.shape[1:])
         draws = a.get("draws")
         legal_all = a.get("legal_idx")
+        pol_q_all = a.get("pol_q")
         for s in range(0, n, 4096):
             e = min(n, s + 4096)
             pi = a["pol_idx"][s:e]
+            pq_slice = (np.where(pi >= 0, pol_q_all[s:e], np.nan).astype(np.float16)
+                        if pol_q_all is not None else None)
             self._push_block(
                 boards[s:e].reshape(e - s, -1),
                 np.where(pi >= 0, pi, 0).astype(np.int16),
@@ -1568,7 +1670,8 @@ class ReplayBuffer:
                 (np.where(legal_all[s:e] >= 0, legal_all[s:e], 0).astype(np.int16)
                  if legal_all is not None else np.full((e - s, 0), -1, dtype=np.int16)),
                 ((legal_all[s:e] >= 0).sum(axis=1).astype(np.int32)
-                 if legal_all is not None else np.zeros(e - s, dtype=np.int32)))
+                 if legal_all is not None else np.zeros(e - s, dtype=np.int32)),
+                pol_q=pq_slice)
 
     def _board_rows(self, rows) -> np.ndarray:
         rows = np.asarray(rows, dtype=np.int64)
@@ -1609,6 +1712,8 @@ class ReplayBuffer:
         self._raw_boards = {}
         self._full = False
         self._ptr = 0
+        self._val_bins_cache = None
+        self._blunder_probs_cache = None
         self.push(samples)
 
     def rebuild_val_arr(self):
@@ -1618,6 +1723,8 @@ class ReplayBuffer:
             self._ptr = 0
             self._full = True
             self._trimmed = False
+        self._val_bins_cache = None
+        self._blunder_probs_cache = None
 
     def save_npz(self, path: str):
         """Whole buffer as one archive, ring in physical order with meta
@@ -1641,6 +1748,8 @@ class ReplayBuffer:
         if n > self.max_size:
             order = order[-self.max_size:]
         self._n, self._ptr, self._full, self._raw_boards = 0, 0, False, {}
+        self._val_bins_cache = None
+        self._blunder_probs_cache = None
         rows = {f: a[f][order] for f in buffer_io._ROWS if f in a}
         self.push_arrays(rows)
         self._full = self._n >= self.max_size
@@ -1650,6 +1759,7 @@ class ReplayBuffer:
         """Push every chunk oldest first; the ring keeps the newest max_size."""
         for _, path in buffer_io.list_chunks(d):
             self.push_arrays(buffer_io.read_archive(path))
+        self._blunder_probs_cache = None
 
     # ── sampling ─────────────────────────────────────────────────────────────
 
@@ -1658,6 +1768,31 @@ class ReplayBuffer:
         if n == 0:
             return np.zeros(0, dtype=np.int64)
         indices = np.random.choice(n, batch_size, replace=True)
+        np.add.at(self._draws, indices, 1)
+        return indices
+
+    def sample_blunder_indices(self, batch_size: int, alpha: float = 0.5) -> np.ndarray:
+        """Mix uniform sampling with weights proportional to consecutive-ply value jumps."""
+        n = self._n
+        if n == 0:
+            return np.zeros(0, dtype=np.int64)
+        if alpha <= 0.0 or n < 2:
+            return self.sample_indices(batch_size)
+        if self._blunder_probs_cache is None or self._blunder_probs_cache[0] != alpha:
+            mlh = self._mlh[:n]
+            val = self._value[:n]
+            same = mlh[:-1] > mlh[1:]
+            if self._full and 0 < self._ptr < n:
+                same[self._ptr - 1] = False
+            jump = np.zeros(n, dtype=np.float64)
+            jump[:-1] = np.where(same, np.abs(val[:-1] + val[1:]), 0.0)
+            w = jump + 0.05
+            w_sum = float(w.sum())
+            p_sharp = w / w_sum if w_sum > 0.0 else np.full(n, 1.0 / n)
+            probs = (1.0 - alpha) / n + alpha * p_sharp
+            probs /= probs.sum()
+            self._blunder_probs_cache = (alpha, probs)
+        indices = np.random.choice(n, batch_size, replace=True, p=self._blunder_probs_cache[1])
         np.add.at(self._draws, indices, 1)
         return indices
 
@@ -1689,10 +1824,14 @@ class ReplayBuffer:
         n = self._n
         if n == 0:
             return np.zeros(0, dtype=np.int64)
-        vals = self._val_arr[:n]
-        win_idx  = np.where(vals > 0.15)[0]
-        draw_idx = np.where((vals >= -0.15) & (vals <= 0.15))[0]
-        loss_idx = np.where(vals < -0.15)[0]
+        if self._val_bins_cache is None:
+            vals = self._val_arr[:n]
+            self._val_bins_cache = (
+                np.where(vals > 0.15)[0],
+                np.where((vals >= -0.15) & (vals <= 0.15))[0],
+                np.where(vals < -0.15)[0],
+            )
+        win_idx, draw_idx, loss_idx = self._val_bins_cache
 
         bins = [b for b in [win_idx, draw_idx, loss_idx] if len(b) > 0]
         if len(bins) < 2:
@@ -1791,6 +1930,92 @@ class ReplayBuffer:
             legal_mask,
         )
 
+    def collate_q_targets(self, indices, device):
+        """Returns dense (q_tgt, q_mask) of shape (B, 7000) for visited moves with Q(s,a)."""
+        if self._pol_q is None:
+            return None, None
+        idx = np.asarray(indices, dtype=np.int64)
+        B = len(idx)
+        k = int(self._pol_n[idx].max()) if B else 0
+        if B == 0 or k == 0:
+            return None, None
+        dev = torch.device(device)
+        p_idx = torch.from_numpy(self._pol_idx[idx, :k]).to(dev, non_blocking=True).long()
+        p_q = torch.from_numpy(self._pol_q[idx, :k]).to(dev, non_blocking=True).float()
+        finite = torch.isfinite(p_q)
+        if not finite.any():
+            return None, None
+        q_tgt = torch.zeros(B, 7000, dtype=torch.float32, device=dev)
+        q_mask = torch.zeros(B, 7000, dtype=torch.bool, device=dev)
+        row_ids = torch.arange(B, device=dev).unsqueeze(1).expand_as(p_idx)
+        r_f = row_ids[finite]
+        c_f = p_idx[finite]
+        q_tgt[r_f, c_f] = p_q[finite].clamp(-1.0, 1.0)
+        q_mask[r_f, c_f] = True
+        return q_tgt, q_mask
+
+    def collate_mtp_targets(self, indices, device):
+        """Returns 3-ply sequential targets: (reply_pol, reply_mask, follow_pol, follow_mask)."""
+        idx = np.asarray(indices, dtype=np.int64)
+        B = len(idx)
+        n = self._n
+        dev = torch.device(device)
+        reply_pol = torch.zeros(B, 7000, dtype=torch.float32, device=dev)
+        follow_pol = torch.zeros(B, 7000, dtype=torch.float32, device=dev)
+        reply_mask = torch.zeros(B, dtype=torch.bool, device=dev)
+        follow_mask = torch.zeros(B, dtype=torch.bool, device=dev)
+        if B == 0 or n < 2:
+            return reply_pol, reply_mask, follow_pol, follow_mask
+
+        wrap_i = (self._ptr - 1) if (self._full and 0 < self._ptr < n) else -1
+        j_arr = idx + 1
+        j_in = j_arr < n
+        j_safe = np.where(j_in, j_arr, 0)
+        valid_1 = j_in & (idx != wrap_i) & (self._mlh[idx] > self._mlh[j_safe])
+
+        k_arr = idx + 2
+        k_in = k_arr < n
+        k_safe = np.where(k_in, k_arr, 0)
+        valid_2 = valid_1 & k_in & (j_arr != wrap_i) & (self._mlh[j_safe] > self._mlh[k_safe])
+
+        r1 = np.flatnonzero(valid_1)
+        if len(r1):
+            j_rows = j_arr[r1]
+            k1 = int(self._pol_n[j_rows].max())
+            if k1 > 0:
+                p_idx = torch.from_numpy(_FLIP_POLICY_IDX[self._pol_idx[j_rows, :k1]]).to(
+                    dev, non_blocking=True).long()
+                p_val = torch.from_numpy(self._pol_val[j_rows, :k1]).to(
+                    dev, non_blocking=True).float()
+                sub = torch.zeros(len(r1), 7000, dtype=torch.float32, device=dev)
+                sub.scatter_add_(1, p_idx, p_val)
+                r1_t = torch.from_numpy(r1).to(dev)
+                reply_pol[r1_t] = sub
+                s1 = reply_pol.sum(dim=1)
+                reply_mask = s1 > 1e-6
+                if reply_mask.any():
+                    reply_pol[reply_mask] = reply_pol[reply_mask] / s1[reply_mask].unsqueeze(1)
+
+        r2 = np.flatnonzero(valid_2)
+        if len(r2):
+            k_rows = k_arr[r2]
+            k2 = int(self._pol_n[k_rows].max())
+            if k2 > 0:
+                p_idx = torch.from_numpy(self._pol_idx[k_rows, :k2]).to(
+                    dev, non_blocking=True).long()
+                p_val = torch.from_numpy(self._pol_val[k_rows, :k2]).to(
+                    dev, non_blocking=True).float()
+                sub = torch.zeros(len(r2), 7000, dtype=torch.float32, device=dev)
+                sub.scatter_add_(1, p_idx, p_val)
+                r2_t = torch.from_numpy(r2).to(dev)
+                follow_pol[r2_t] = sub
+                s2 = follow_pol.sum(dim=1)
+                follow_mask = (s2 > 1e-6) & reply_mask
+                if follow_mask.any():
+                    follow_pol[follow_mask] = follow_pol[follow_mask] / s2[follow_mask].unsqueeze(1)
+
+        return reply_pol, reply_mask, follow_pol, follow_mask
+
     def __len__(self):
         return self._n
 
@@ -1849,7 +2074,42 @@ def print_diversity(stats: dict, prefix: str = "  Diversity"):
 # Games taken off a batch at the length threshold and waiting to be finished. They
 # live between iterations: the slot is freed at once, and the game is finished
 # where room is found. The content is the slot state, see _park below.
-_PARKED_GAMES: List[dict] = []
+_PARKED_GAMES: deque = deque()
+_OPENING_LINES_CACHE: Dict[int, list] = {}
+
+
+def _get_opening_lines(plies: int) -> list:
+    """Enumerate unique positions at `plies` half-moves, cached across iterations."""
+    if plies <= 0:
+        return []
+    cached = _OPENING_LINES_CACHE.get(plies)
+    if cached is not None:
+        return cached
+    lvl = [(CapablancaEngine(), [])]
+    for _ in range(plies):
+        nxt = []
+        seen = set()
+        for eng, seq in lvl:
+            for m in eng.get_legal_moves_int():
+                child = eng.copy()
+                child.make_move_int(m)
+                h = child.position_hash()
+                if h not in seen:
+                    seen.add(h)
+                    nxt.append((child, seq + [m]))
+        lvl = nxt
+    lines = [seq for _, seq in lvl]
+    _OPENING_LINES_CACHE[plies] = lines
+    return lines
+
+def _search_final_q(mcts, eng, sims: int) -> float:
+    """Root Q of a fresh search from the final position, White POV."""
+    tree = RustMCTS([eng.copy()], mcts._parallel_sims)
+    tree.set_add_dirichlet(False)
+    mcts.run_search(tree, int(sims))
+    q = float(tree.get_values()[0])
+    return q if eng.side_to_move() == 0 else -q
+
 
 # Result of the last resign-threshold calibration — so a test can compare the
 # self-play counter with what the archive answers on the same games.
@@ -1916,18 +2176,17 @@ def generate_games(net: nn.Module, cfg: Config, device: torch.device, iteration:
 
     # Opening book: full enumeration of the first N plies (--opening-plies).
     # New game k plays line k cyclically.
-    openings: list = []
-    if cfg.opening_plies > 0:
-        lvl = [[]]
-        for _ in range(cfg.opening_plies):
-            nxt = []
-            for seq in lvl:
-                e = CapablancaEngine()
-                for m in seq:
-                    e.make_move_int(m)
-                nxt.extend(seq + [m] for m in e.get_legal_moves_int())
-            lvl = nxt
-        openings = lvl
+    openings: list = _get_opening_lines(cfg.opening_plies)
+    restart_pool: list = []
+    if getattr(cfg, "archive_restart_fraction", 0.0) > 0.0 and getattr(cfg, "archive_restart_pool", ""):
+        try:
+            import json as _json
+            with open(cfg.archive_restart_pool, "r", encoding="utf-8") as _f:
+                _rp = _json.load(_f)
+            restart_pool = _rp.get("pool", _rp) if isinstance(_rp, dict) else _rp
+            print(f"  RGSC: пул рестартов {len(restart_pool)} поз. (доля {cfg.archive_restart_fraction:.2f})", flush=True)
+        except Exception as _e:
+            print(f"  ⚠️ RGSC: не удалось загрузить пул {cfg.archive_restart_pool}: {_e}", flush=True)
 
     placed = 0               # games seated into slots per iteration (budget)
     started = 0              # of them started from scratch
@@ -1954,7 +2213,7 @@ def generate_games(net: nn.Module, cfg: Config, device: torch.device, iteration:
             live[i] = False
             return False
         if _PARKED_GAMES:
-            g = _PARKED_GAMES.pop(0)
+            g = _PARKED_GAMES.popleft()
             engines[i] = g["engine"]
             histories[i] = g["history"]
             resign_counts[i] = g["resign_counts"]
@@ -1965,7 +2224,7 @@ def generate_games(net: nn.Module, cfg: Config, device: torch.device, iteration:
             rand_until[i] = g.get("rand_until", 0)
             resumed_n += 1
         else:
-            engines[i] = CapablancaEngine()
+            eng = CapablancaEngine()
             histories[i] = []
             resign_counts[i] = [0, 0]
             # LC0 resign playthrough: share of games without the right to resign — to calibrate the threshold.
@@ -1977,6 +2236,22 @@ def generate_games(net: nn.Module, cfg: Config, device: torch.device, iteration:
             rand_until[i] = (_ob + cfg.random_plies
                              if cfg.random_plies > 0
                              and np.random.random() < cfg.random_plies_fraction else 0)
+            if (restart_pool and getattr(cfg, "archive_restart_fraction", 0.0) > 0.0
+                    and np.random.random() < cfg.archive_restart_fraction):
+                entry = restart_pool[int(np.random.randint(len(restart_pool)))]
+                ok = True
+                for _m in entry.get("moves", []):
+                    _legal = eng.get_legal_moves_int()
+                    if int(_m) not in _legal:
+                        ok = False; break
+                    eng.make_move_int(int(_m))
+                if ok:
+                    ply[i] = len(entry.get("moves", []))
+                    opening_line[i] = None
+                    rand_until[i] = 0
+                else:
+                    eng = CapablancaEngine()
+            engines[i] = eng
             started += 1
         placed += 1
         resigned[i] = False
@@ -2027,7 +2302,10 @@ def generate_games(net: nn.Module, cfg: Config, device: torch.device, iteration:
                 # Stalemate (a missed win) and the 50-move rule (failure to convert) are different diagnoses.
                 draw_kind[eng.draw_reason()] = draw_kind.get(eng.draw_reason(), 0) + 1
         else:
-            result = 0.0 if cfg.timeout_as_draw else eng.material_result()
+            if cfg.timeout_search_target:
+                result = _search_final_q(mcts, eng, cfg.timeout_search_sims)
+            else:
+                result = 0.0 if cfg.timeout_as_draw else eng.material_result()
             if result > 0.5:    timeout_w += 1
             elif result < -0.5: timeout_b += 1
             else:               timeout_d += 1
@@ -2112,7 +2390,8 @@ def generate_games(net: nn.Module, cfg: Config, device: torch.device, iteration:
                 pack_sample_sparse(board_np, pol_sparse, float(v),
                                    float(mlh_norm), int(future_idx),
                                    float(draw_target),
-                                   entry[8] if len(entry) > 8 else None))
+                                   entry[8] if len(entry) > 8 else None,
+                                   entry[9] if len(entry) > 9 else None))
             pos_count += 1
         done += 1
 
@@ -2166,7 +2445,8 @@ def generate_games(net: nn.Module, cfg: Config, device: torch.device, iteration:
         raw_vals  = tree.get_values()
         raw_draws = tree.get_draws()
         gumbel = cfg.policy_target_mode == "gumbel"
-        child_stats = tree.get_root_children_stats() if gumbel else None
+        need_child_stats = gumbel or cfg.enable_q_head
+        child_stats = tree.get_root_children_stats() if need_child_stats else None
         values_np = np.array(raw_vals,  dtype=np.float32)
         draws_np  = np.array(raw_draws, dtype=np.float32)
 
@@ -2200,6 +2480,7 @@ def generate_games(net: nn.Module, cfg: Config, device: torch.device, iteration:
             ], dtype=np.int16) if keep_position else None)
             # The archive needs the fast positions too (they are useless for training but
             # they are a full record of the game). Board encoding: 22 us, ~0.1% of an iteration.
+            pol_q_arr = None
             if keep_position or arch is not None:
                 board_np = np.asarray(eng.get_board_tensor(), dtype=np.float32)
                 if gumbel and game_idx - lo < len(child_stats):
@@ -2223,15 +2504,23 @@ def generate_games(net: nn.Module, cfg: Config, device: torch.device, iteration:
                         np.asarray(pol_idx_raw, dtype=np.int16),
                         np.asarray(pol_val_raw, dtype=np.float16),
                     )
+                if cfg.enable_q_head and child_stats is not None and game_idx - lo < len(child_stats):
+                    c_idx, _, c_vis, c_q = child_stats[game_idx - lo]
+                    q_map = {int(mi): float(mq) for mi, mv, mq in zip(c_idx, c_vis, c_q) if int(mv) >= 2}
+                    pol_q_arr = np.array(
+                        [q_map.get(int(mi), np.nan) for mi in pol_sparse[0]],
+                        dtype=np.float16,
+                    )
             else:
                 board_np = None
                 pol_sparse = None
             # [3]=root_Q, [4]=whether the search was full, [5]=canonical index of the chosen
             # move and [7]=the same move in board coordinates (both are filled in below
-            # after the choice, hence the list), [6]=root_D for the full WDL.
+            # after the choice, hence the list), [6]=root_D for the full WDL,
+            # [8]=legal_idx, [9]=optional per-move Q(s,a) targets.
             histories[game_idx].append(
                 [board_np, pol_sparse, side, root_v_raw, use_full_search, -1,
-                 root_d_raw, -1, legal_idx])
+                 root_d_raw, -1, legal_idx, pol_q_arr])
 
             # Temperature by THIS game's counter, not the pool's. After
             # temperature_moves it decays linearly to temperature_late over 20 plies.
@@ -2555,6 +2844,40 @@ def effective_kl_anchor_weight(cfg: Config, iteration: int) -> float:
     return cfg.kl_anchor_weight + t * (cfg.kl_anchor_min_weight - cfg.kl_anchor_weight)
 
 
+@torch.no_grad()
+def apply_spectral_clip(net: nn.Module, max_ratio: float = 2.5,
+                        strength: float = 0.5, power_iters: int = 3) -> float:
+    """Caps dominant singular values relative to Frobenius-RMS scale (SingularClip)."""
+    ratios = []
+    target = net._orig_mod if hasattr(net, "_orig_mod") else net
+    for p in target.parameters():
+        if p.ndim != 2 or min(p.shape) < 32 or not p.requires_grad:
+            continue
+        w = p.float()
+        m, n = w.shape
+        row_idx = int(w.square().sum(dim=1).argmax())
+        v = w[row_idx].clone()
+        v_norm = float(v.norm())
+        if v_norm <= 1e-8:
+            continue
+        v /= v_norm
+        for _ in range(power_iters):
+            u = w @ v
+            u = u / u.norm().clamp_min(1e-8)
+            v = w.t() @ u
+            v = v / v.norm().clamp_min(1e-8)
+        s1 = float((u @ (w @ v)).abs())
+        s_rms = float(w.norm()) / (min(m, n) ** 0.5)
+        if s_rms <= 1e-8:
+            continue
+        ratios.append(s1 / s_rms)
+        cap = max_ratio * s_rms
+        if s1 > cap:
+            delta = strength * (s1 - cap) * torch.outer(u, v)
+            p.sub_(delta.to(p.dtype))
+    return float(sum(ratios) / len(ratios)) if ratios else 1.0
+
+
 def train_epoch(net: nn.Module, optimizer: torch.optim.Optimizer,
                 buffer: ReplayBuffer, cfg: Config, device: torch.device,
                 iteration: int, ema=None, kl_anchor_net: Optional[nn.Module] = None):
@@ -2583,8 +2906,12 @@ def train_epoch(net: nn.Module, optimizer: torch.optim.Optimizer,
     steps = 0
 
     for step_idx in range(effective_steps):
-        idx = (buffer.sample_balanced_indices(cfg.batch_size) if cfg.value_balance
-               else buffer.sample_indices(cfg.batch_size))
+        if cfg.value_balance:
+            idx = buffer.sample_balanced_indices(cfg.batch_size)
+        elif cfg.blunder_replay_alpha > 0.0:
+            idx = buffer.sample_blunder_indices(cfg.batch_size, cfg.blunder_replay_alpha)
+        else:
+            idx = buffer.sample_indices(cfg.batch_size)
         # NCHW input (channels_last is slower here, see where the model is built).
         boards, policies, values, mlh_targets, future_targets, legal_masks = \
             buffer.collate_indices(idx, device)
@@ -2592,7 +2919,19 @@ def train_epoch(net: nn.Module, optimizer: torch.optim.Optimizer,
         optimizer.zero_grad(set_to_none=True)
 
         with torch.amp.autocast(device_type='cuda', dtype=torch.bfloat16):
-            logits, wdl_logits, mlh_raw, future_logits = net(boards)
+            use_aux = (
+                getattr(net, "enable_attack_head", False)
+                or getattr(net, "enable_hl_gauss_value", False)
+                or getattr(net, "early_exit_layer", 0) > 0
+                or getattr(net, "enable_optimistic_policy", False)
+                or getattr(net, "enable_value_error_head", False)
+                or getattr(net, "enable_mtp", False)
+            )
+            if use_aux:
+                logits, wdl_logits, mlh_raw, future_logits, aux = net(boards, return_aux=True)
+            else:
+                logits, wdl_logits, mlh_raw, future_logits = net(boards)
+                aux = None
             logits     = logits.float()
             wdl_logits = wdl_logits.float()
 
@@ -2638,6 +2977,78 @@ def train_epoch(net: nn.Module, optimizer: torch.optim.Optimizer,
                     + cfg.mlh_loss_weight * mlh_loss
                     + cfg.future_loss_weight * future_loss)
 
+            if aux:
+                if "attack" in aux:
+                    att_tgt = compute_attack_maps_gpu(boards)
+                    att_loss = F.binary_cross_entropy_with_logits(aux["attack"].float(), att_tgt)
+                    loss = loss + 0.15 * att_loss
+                if "hl_gauss" in aux:
+                    q_tgt = values[:, 0] - values[:, 2]
+                    hl_tgt = hl_gauss_targets(q_tgt, n_bins=aux["hl_gauss"].shape[-1])
+                    hl_loss = -(hl_tgt * F.log_softmax(aux["hl_gauss"].float(), dim=1)).sum(dim=1).mean()
+                    loss = loss + 0.25 * hl_loss
+                if "early_policy" in aux and "early_wdl" in aux:
+                    ep_logits = (aux["early_policy"].float().masked_fill(~legal_masks, -1e4)
+                                 if cfg.legal_policy_mask else aux["early_policy"].float())
+                    ep_loss = -(policies * F.log_softmax(ep_logits, dim=1)).sum(dim=1).mean()
+                    ev_loss = -(values * F.log_softmax(aux["early_wdl"].float(), dim=1)).sum(dim=1).mean()
+                    loss = loss + 0.3 * (ep_loss + cfg.value_loss_weight * ev_loss)
+                if "value_err" in aux or "opt_policy" in aux:
+                    q_tgt = values[:, 0] - values[:, 2]
+                    v_pred_p = F.softmax(wdl_logits.detach(), dim=1)
+                    v_pred = v_pred_p[:, 0] - v_pred_p[:, 2]
+                    if "value_err" in aux:
+                        err_tgt = ((q_tgt - v_pred).square() / 4.0).clamp(0.0, 1.0)
+                        loss = loss + 0.15 * F.binary_cross_entropy_with_logits(
+                            aux["value_err"].float().squeeze(-1), err_tgt)
+                    if "opt_policy" in aux:
+                        if "value_err" in aux:
+                            sigma = (4.0 * torch.sigmoid(
+                                aux["value_err"].float().squeeze(-1).detach()
+                            )).clamp_min(0.04).sqrt()
+                        else:
+                            sigma = 0.5
+                        z_score = ((q_tgt - v_pred) / sigma).clamp(-3.0, 3.0)
+                        w_opt = torch.sigmoid(2.0 * (z_score - 0.5))
+                        w_opt = w_opt / w_opt.mean().clamp_min(1e-4)
+                        op_logits = (aux["opt_policy"].float().masked_fill(~legal_masks, -1e4)
+                                     if cfg.legal_policy_mask else aux["opt_policy"].float())
+                        op_ce = -(policies * F.log_softmax(op_logits, dim=1)).sum(dim=1)
+                        loss = loss + 0.5 * (w_opt * op_ce).mean()
+                if "q_move" in aux:
+                    q_pred = torch.tanh(aux["q_move"].float())
+                    q_tgt_mat, q_mask = buffer.collate_q_targets(idx, device)
+                    q_row_n = float(q_pred.shape[0])
+                    if q_mask is not None and q_mask.any():
+                        has_q_rows = q_mask.any(dim=1)
+                        n_has = float(has_q_rows.sum().item())
+                        q_loss = F.smooth_l1_loss(q_pred[q_mask], q_tgt_mat[q_mask]) * (n_has / q_row_n)
+                        no_q_rows = ~has_q_rows
+                    else:
+                        q_loss = torch.zeros((), device=device)
+                        no_q_rows = torch.ones(q_pred.shape[0], dtype=torch.bool, device=device)
+                    if no_q_rows.any():
+                        n_no = float(no_q_rows.sum().item())
+                        q_tgt_root = values[no_q_rows, 0] - values[no_q_rows, 2]
+                        top_m = policies[no_q_rows].argmax(dim=1)
+                        q_top = q_pred[no_q_rows].gather(1, top_m.unsqueeze(1)).squeeze(1)
+                        q_loss = q_loss + F.smooth_l1_loss(q_top, q_tgt_root) * (n_no / q_row_n)
+                    loss = loss + 0.25 * q_loss
+                if "mtp_tokens" in aux and cfg.enable_mtp:
+                    reply_pol, reply_mask, follow_pol, follow_mask = buffer.collate_mtp_targets(idx, device)
+                    if reply_mask.any():
+                        raw_net = getattr(net, "_orig_mod", net)
+                        reply_logits, follow_logits = raw_net.mtp_head(
+                            aux["mtp_tokens"], policies, reply_pol)
+                        r_ce = -(reply_pol[reply_mask] * F.log_softmax(
+                            reply_logits.float()[reply_mask], dim=1)).sum(dim=1).mean()
+                        mtp_loss = r_ce
+                        if follow_mask.any():
+                            f_ce = -(follow_pol[follow_mask] * F.log_softmax(
+                                follow_logits.float()[follow_mask], dim=1)).sum(dim=1).mean()
+                            mtp_loss = mtp_loss + 0.5 * f_ce
+                        loss = loss + cfg.mtp_loss_weight * mtp_loss
+
             if kl_anchor_net is not None and kl_weight > 0.0:
                 with torch.no_grad():
                     a_logits, a_wdl, _, _ = kl_anchor_net(boards)
@@ -2665,6 +3076,8 @@ def train_epoch(net: nn.Module, optimizer: torch.optim.Optimizer,
             optimizer.zero_grad(set_to_none=True)
             continue
         optimizer.step()
+        if cfg.spectral_clip_every > 0 and (step_idx + 1) % cfg.spectral_clip_every == 0:
+            apply_spectral_clip(net, max_ratio=cfg.spectral_max_ratio)
         if ema is not None:
             ema.update(net)
 
@@ -2787,6 +3200,12 @@ def train(cfg: Config = None):
     print(f"   Precision:     BF16 + TF32\n")
 
     net = CapablancaNet(**cfg.model_kwargs()).to(device)
+    if getattr(net, "enable_optimistic_policy", False):
+        net.policy_optimism = cfg.policy_optimism
+    if cfg.qat:
+        import qat as qat_mod
+        n_qat = qat_mod.prepare_qat(net)
+        print(f"🧮 INT8 QAT включён: обёрнуто {n_qat} слоёв trunk (res_blocks + transformer_blocks)")
     # NCHW, NOT channels_last: the net is GroupNorm-heavy, and channels_last forces
     # NHWC<->NCHW transposes around every norm. Measured SLOWER by ~10-14%:
     # training 0.88-0.91x, inference 0.86-0.91x (see experiments/perf/).
@@ -3129,6 +3548,15 @@ def train(cfg: Config = None):
                 print("   ⚠️  Рассмотри перезапуск с --reset-buffer\n")
             else:
                 print()
+            if cfg.qat and len(buffer) >= cfg.batch_size:
+                import qat as qat_mod
+                n_cb = min(cfg.qat_calib_batches, max(1, len(buffer) // cfg.batch_size))
+                calib_batches = [buffer.collate_indices(
+                    np.random.randint(0, len(buffer), size=cfg.batch_size), device
+                )[0] for _ in range(n_cb)]
+                raw_net = net._orig_mod if hasattr(net, "_orig_mod") else net
+                qat_mod.calibrate_qat(raw_net, calib_batches)
+                print(f"   QAT: откалибровано по {n_cb} батчам из буфера")
 
     # ── Distillation / pretrain on teacher buffer ─────────────────────────────
     # The buffer holds teacher data (policy = search target, value = outcome);
@@ -3179,10 +3607,9 @@ def train(cfg: Config = None):
     kl_anchor_net = None
     if cfg.kl_anchor and cfg.kl_anchor_weight > 0.0:
         anchor_ckpt = torch.load(cfg.kl_anchor, map_location=device, weights_only=False)
-        kl_anchor_net = CapablancaNet(**cfg.model_kwargs()).to(device)
         anchor_sd = anchor_ckpt.get("model", anchor_ckpt)
-        anchor_sd = {k.replace("_orig_mod.", "").replace("module.", ""): v
-                     for k, v in anchor_sd.items()}
+        kl_anchor_net, anchor_sd = build_net_from_state_dict(anchor_sd)
+        kl_anchor_net = kl_anchor_net.to(device)
         kl_anchor_net.load_state_dict(anchor_sd, strict=True)
         kl_anchor_net.eval()
         for p in kl_anchor_net.parameters():
@@ -3198,8 +3625,6 @@ def train(cfg: Config = None):
 
     def _get_selfplay_mcts():
         nonlocal selfplay_mcts
-        if cfg.trt_inference:
-            return None
         if selfplay_mcts is None:
             selfplay_mcts = _make_mcts(net, cfg, device, cfg.mcts_batch, add_dirichlet=True)
         else:
@@ -3587,6 +4012,27 @@ if __name__ == "__main__":
                         help="Добавлять pooled channel-mixing каждый N ResBlock (0=выключено)")
     parser.add_argument("--res-branch-zero-init", action="store_true",
                         help="Обнулять последнюю GN в residual-ветке при инициализации")
+    parser.add_argument("--smolgen-mode", choices=["dense", "reachable", "lowrank"],
+                        default="dense")
+    parser.add_argument("--ray-scan", action="store_true")
+    parser.add_argument("--attn-value-head", action="store_true")
+    parser.add_argument("--kv-heads", type=int, default=0)
+    parser.add_argument("--ffn-mult-schedule", choices=["", "pyramid"], default="")
+    parser.add_argument("--interleave-conv", action="store_true")
+    parser.add_argument("--loop-blocks", type=int, default=0)
+    parser.add_argument("--early-exit-layer", type=int, default=0)
+    parser.add_argument("--attack-head", action="store_true")
+    parser.add_argument("--hl-gauss-value", action="store_true")
+    parser.add_argument("--q-head", action="store_true")
+    parser.add_argument("--canon-layers", action="store_true")
+    parser.add_argument("--optimistic-policy", action="store_true")
+    parser.add_argument("--value-error-head", action="store_true")
+    parser.add_argument("--mtp-head", action="store_true")
+    parser.add_argument("--mtp-loss-weight", type=float, default=0.20)
+    parser.add_argument("--policy-optimism", type=float, default=0.0)
+    parser.add_argument("--spectral-clip-every", type=int, default=0)
+    parser.add_argument("--spectral-max-ratio", type=float, default=2.5)
+    parser.add_argument("--blunder-replay-alpha", type=float, default=0.0)
     parser.add_argument("--optimizer", choices=["adamw", "muon"], default="adamw",
                         help="muon: ортогонализация моментума для 2D-весов, AdamW для "
                              "остального. Меньше состояния оптимизатора и обычно быстрее "
@@ -3619,6 +4065,14 @@ if __name__ == "__main__":
                         help="Случайных полуходов сразу после переборных")
     parser.add_argument("--random-plies-fraction", type=float, default=0.5,
                         help="Доля партий, получающих случайные полуходы")
+    parser.add_argument("--archive-restart-fraction", type=float, default=0.0,
+                        help="RGSC: доля новых партий со стартом из архива (0=выкл).")
+    parser.add_argument("--archive-restart-pool", type=str, default="",
+                        help="JSON-пул стартовых позиций для RGSC (см. build_restart_pool.py).")
+    parser.add_argument("--timeout-search-target", action="store_true",
+                        help="Ply-cap value target: при лимите ходов оценивать конечную позицию поиском.")
+    parser.add_argument("--timeout-search-sims", type=int, default=200,
+                        help="Симуляций на оценку конечной позиции при --timeout-search-target.")
     parser.add_argument("--search-seed",          type=int,   default=-1,
                         help="Зерно Rust-поиска. Без него самоигра невоспроизводима "
                              "и A/B невозможен. -1 = как раньше, от часов")
@@ -3831,12 +4285,19 @@ if __name__ == "__main__":
     parser.add_argument("--fpu", type=float, default=None,
                         help="Пессимизм поиска к непосещённым ходам (умолчание "
                              "движка 0.33). Выше — поиск сильнее доверяет политике")
+    parser.add_argument("--value-err-weight-power", type=float, default=0.0,
+                        help="Взвешивать backup по value_error: 1/(0.05+err)^power (0=выкл)")
+    parser.add_argument("--q-fpu-weight", type=float, default=0.0,
+                        help="Доля смешивания Q(s,a)-головы с FPU на непосещённых узлах [0,1] (0=выкл)")
     parser.add_argument("--policy-temp", type=float, default=1.0,
                         help="Температура приоритета в поиске: <1 заостряет, >1 размывает")
     parser.add_argument("--trt-inference", action="store_true",
-                        help="инференс self-play через TensorRT (FP16) вместо "
-                             "torch.compile: 1.4x по замеру, движок пересобирается "
-                             "каждую итерацию под свежие веса")
+                        help="инференс self-play через TensorRT FP16 + OnnxParserRefitter "
+                             "(движок собирается один раз, веса обновляются за ~6 с)")
+    parser.add_argument("--qat", action="store_true",
+                        help="Включить INT8 QAT (fake-quant trunk) с экспортом в Q/DQ ONNX")
+    parser.add_argument("--qat-calib-batches", type=int, default=16,
+                        help="Число батчей калибровки QAT из буфера при старте (default: 16)")
     parser.add_argument("--buffer-max",       type=int,   default=1_000_000,
                         help="Максимальный размер replay буфера (default: 1000000, рек. 300000 при большом потоке данных)")
     parser.add_argument("--max-game-length",  type=int,   default=300,
@@ -3896,6 +4357,10 @@ if __name__ == "__main__":
         opening_plies=args.opening_plies,
         random_plies=args.random_plies,
         random_plies_fraction=args.random_plies_fraction,
+        archive_restart_fraction=args.archive_restart_fraction,
+        archive_restart_pool=args.archive_restart_pool,
+        timeout_search_target=args.timeout_search_target,
+        timeout_search_sims=args.timeout_search_sims,
         search_seed=(None if args.search_seed < 0 else args.search_seed),
         temperature_moves=args.temperature_moves,
         mcts_parallel_sims=args.mcts_parallel_sims,
@@ -3956,6 +4421,28 @@ if __name__ == "__main__":
         res_block_type=args.res_block_type,
         global_pool_interval=args.global_pool_interval,
         res_branch_zero_init=args.res_branch_zero_init,
+        smolgen_mode=args.smolgen_mode,
+        ray_scan=args.ray_scan,
+        attn_value_head=args.attn_value_head,
+        kv_heads=args.kv_heads,
+        ffn_mult_schedule=args.ffn_mult_schedule,
+        interleave_conv=args.interleave_conv,
+        loop_blocks=args.loop_blocks,
+        early_exit_layer=args.early_exit_layer,
+        enable_attack_head=args.attack_head,
+        enable_hl_gauss_value=args.hl_gauss_value,
+        enable_q_head=args.q_head,
+        canon_layers=args.canon_layers,
+        enable_optimistic_policy=args.optimistic_policy,
+        enable_value_error_head=args.value_error_head,
+        enable_mtp=args.mtp_head,
+        mtp_loss_weight=args.mtp_loss_weight,
+        policy_optimism=args.policy_optimism,
+        spectral_clip_every=args.spectral_clip_every,
+        spectral_max_ratio=args.spectral_max_ratio,
+        blunder_replay_alpha=args.blunder_replay_alpha,
+        qat=args.qat,
+        qat_calib_batches=args.qat_calib_batches,
         optimizer=args.optimizer,
         muon_lr=args.muon_lr,
         pretrain_epochs=args.pretrain_epochs,
@@ -4004,6 +4491,8 @@ if __name__ == "__main__":
         buffer_max=args.buffer_max,
         trt_inference=args.trt_inference,
         fpu=args.fpu,
+        value_err_weight_power=args.value_err_weight_power,
+        q_fpu_weight=args.q_fpu_weight,
         policy_temp=args.policy_temp,
         max_game_length=args.max_game_length,
         park_after_plies=args.park_after_plies,

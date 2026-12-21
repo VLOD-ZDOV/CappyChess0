@@ -158,8 +158,19 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--max-moves", type=int, default=150)
     ap.add_argument("--timeout-as-draw", action="store_true", default=False)
     ap.add_argument("--fpu", type=float, default=None)
-    ap.add_argument("--c-puct", type=float, default=1.745)
+    ap.add_argument("--c-puct", type=float, default=1.0)
+    ap.add_argument("--c-puct-b", type=float, default=None)
+    ap.add_argument("--policy-temp", type=float, default=1.3)
+    ap.add_argument("--policy-temp-b", type=float, default=None)
     ap.add_argument("--eval-cache", type=int, default=65536)
+    ap.add_argument("--value-err-power", type=float, default=0.0,
+                    help="Weight backup by value_error uncertainty: 1/(0.05+err)^power for model A")
+    ap.add_argument("--value-err-power-b", type=float, default=0.0,
+                    help="Same for model B")
+    ap.add_argument("--q-fpu-weight", type=float, default=0.0,
+                    help="Blend weight [0,1] for per-move Q(s,a) prior into FPU for model A")
+    ap.add_argument("--q-fpu-weight-b", type=float, default=0.0,
+                    help="Same for model B")
     return ap
 
 
@@ -179,9 +190,10 @@ def main(argv=None):
     if openings:
         print(f"Дебютная книга: {len(openings)} позиций ({args.openings})")
 
-    mcts_kwargs = dict(
-        c_puct=args.c_puct,
-        rust_c_puct=args.c_puct,
+    c_puct_b = args.c_puct if args.c_puct_b is None else args.c_puct_b
+    ptemp_b = args.policy_temp if args.policy_temp_b is None else args.policy_temp_b
+
+    base_kwargs = dict(
         batch_size=1,
         parallel_sims=args.parallel_sims,
         add_dirichlet=False,
@@ -192,8 +204,22 @@ def main(argv=None):
         rust_fpu=args.fpu,
         rust_eval_cache_size=args.eval_cache,
     )
-    mcts_a = UltraFastMCTS(net_a, device, **mcts_kwargs)
-    mcts_b = UltraFastMCTS(net_b, device, **mcts_kwargs)
+    mcts_a = UltraFastMCTS(
+        net_a, device,
+        c_puct=args.c_puct, rust_c_puct=args.c_puct,
+        policy_temp=args.policy_temp,
+        value_err_weight_power=args.value_err_power,
+        q_fpu_weight=args.q_fpu_weight,
+        **base_kwargs,
+    )
+    mcts_b = UltraFastMCTS(
+        net_b, device,
+        c_puct=c_puct_b, rust_c_puct=c_puct_b,
+        policy_temp=ptemp_b,
+        value_err_weight_power=args.value_err_power_b,
+        q_fpu_weight=args.q_fpu_weight_b,
+        **base_kwargs,
+    )
 
     print("Прогрев моделей перед матчем...")
     _warmup_mcts(mcts_a)

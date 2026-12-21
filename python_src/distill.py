@@ -33,7 +33,8 @@ import torch
 import torch.nn.functional as F
 
 from model import (CapablancaNet, architecture_dict, architecture_hash,
-                   build_net_from_state_dict, describe_arch, reachable_policy_indices)
+                   build_net_from_state_dict, compute_attack_maps_gpu,
+                   describe_arch, hl_gauss_targets, reachable_policy_indices)
 
 PLANES, H, W = 139, 8, 10
 
@@ -102,6 +103,18 @@ def main():
                     default="default")
     ap.add_argument("--global-pool-interval", type=int, default=0)
     ap.add_argument("--res-branch-zero-init", action="store_true")
+    ap.add_argument("--smolgen-mode", choices=["dense", "reachable", "lowrank"],
+                    default="dense")
+    ap.add_argument("--ray-scan", action="store_true")
+    ap.add_argument("--attn-value-head", action="store_true")
+    ap.add_argument("--kv-heads", type=int, default=0)
+    ap.add_argument("--ffn-mult-schedule", choices=["", "pyramid"], default="")
+    ap.add_argument("--interleave-conv", action="store_true")
+    ap.add_argument("--loop-blocks", type=int, default=0)
+    ap.add_argument("--early-exit-layer", type=int, default=0)
+    ap.add_argument("--attack-head", action="store_true")
+    ap.add_argument("--hl-gauss-value", action="store_true")
+    ap.add_argument("--q-head", action="store_true")
     ap.add_argument("--epochs", type=int, default=8)
     ap.add_argument("--steps-per-epoch", type=int, default=900)
     ap.add_argument("--batch", type=int, default=512)
@@ -133,7 +146,18 @@ def main():
         dca_k=a.dca_k,
         res_block_type=a.res_block_type,
         global_pool_interval=a.global_pool_interval,
-        res_branch_zero_init=a.res_branch_zero_init).to(dev)
+        res_branch_zero_init=a.res_branch_zero_init,
+        smolgen_mode=a.smolgen_mode,
+        ray_scan=a.ray_scan,
+        attn_value_head=a.attn_value_head,
+        kv_heads=a.kv_heads,
+        ffn_mult_schedule=a.ffn_mult_schedule,
+        interleave_conv=a.interleave_conv,
+        loop_blocks=a.loop_blocks,
+        early_exit_layer=a.early_exit_layer,
+        enable_attack_head=a.attack_head,
+        enable_hl_gauss_value=a.hl_gauss_value,
+        enable_q_head=a.q_head).to(dev)
     print(f"студент:  {describe_arch(student)}")
     with torch.no_grad():
         c, s = warm_start(student, tsd)
@@ -203,14 +227,32 @@ def main():
             tp = t_pol[sel].to(dev).float()
             tw = t_wdl[sel].to(dev).float()
             tm = t_mlh[sel].to(dev).float() if use_mlh else None
+            use_aux = (a.attack_head or a.hl_gauss_value or a.early_exit_layer > 0)
             with amp:
-                pl, wl, ml_s, _ = student(xb)
+                if use_aux:
+                    pl, wl, ml_s, _, aux = student(xb, return_aux=True)
+                else:
+                    pl, wl, ml_s, _ = student(xb)
+                    aux = None
             # Losses in fp32: log_softmax over 2672 classes in bf16 loses precision
             # exactly where it matters, in the tail of the distribution.
             logp = F.log_softmax(pl.float().index_select(1, idx), dim=1)
             p_loss = -(tp * logp).sum(dim=1).mean()
             v_loss = -(tw * F.log_softmax(wl.float(), dim=1)).sum(dim=1).mean()
             loss = p_loss + a.value_weight * v_loss
+            if aux:
+                if "attack" in aux:
+                    att_tgt = compute_attack_maps_gpu(xb)
+                    loss = loss + 0.15 * F.binary_cross_entropy_with_logits(aux["attack"].float(), att_tgt)
+                if "hl_gauss" in aux:
+                    q_tgt = tw[:, 0] - tw[:, 2]
+                    hl_tgt = hl_gauss_targets(q_tgt, n_bins=aux["hl_gauss"].shape[-1])
+                    loss = loss + 0.25 * (-(hl_tgt * F.log_softmax(aux["hl_gauss"].float(), dim=1)).sum(dim=1).mean())
+                if "early_policy" in aux and "early_wdl" in aux:
+                    e_logp = F.log_softmax(aux["early_policy"].float().index_select(1, idx), dim=1)
+                    ep_loss = -(tp * e_logp).sum(dim=1).mean()
+                    ev_loss = -(tw * F.log_softmax(aux["early_wdl"].float(), dim=1)).sum(dim=1).mean()
+                    loss = loss + 0.3 * (ep_loss + a.value_weight * ev_loss)
             if use_mlh and ml_s is not None:
                 m_loss = F.mse_loss(torch.sigmoid(ml_s.float()).reshape(-1), tm)
                 loss = loss + a.mlh_weight * m_loss

@@ -6,6 +6,7 @@
 #include <QMap>
 
 #include <chrono>
+#include <cstdint>
 #include <vector>
 
 #include "engine.h"
@@ -25,12 +26,14 @@ class NetSync;
 class TrainerTab;
 class QCheckBox;
 class QComboBox;
+class QFrame;
 class QLabel;
 class QLineEdit;
 class QPushButton;
 class QSpinBox;
 class QTabWidget;
 class QTableWidget;
+class QTimer;
 
 class MainWindow : public QMainWindow {
     Q_OBJECT
@@ -73,12 +76,24 @@ private:
     bool in_game() const { return mode_index_ != 0; }
     bool hints_hidden() const;
 
-    void start_search(Purpose purpose, int max_sims);
+    void start_search(Purpose purpose, int max_sims, int max_time_ms = 0);
     void stop_search();
     void join_retired();
     void on_snapshot(const SearchResult& r);
     void apply_payload(const SearchResult& r, bool live);
     void resign_game();
+
+    bool is_timed() const;
+    int64_t tc_base_ms() const;
+    int64_t tc_inc_ms() const;
+    int64_t displayed_ms(int side) const;
+    void reset_clocks();
+    void start_clock_for(int side);
+    void stop_clock();
+    void update_clock_ui();
+    void on_clock_tick();
+    void trigger_flag_timeout(int loser_side);
+    static int engine_time_budget_ms(int64_t rem_ms, int64_t inc_ms, int plies);
 
     QMap<int, double> graph_evals() const;
     void update_eval_graph();
@@ -118,6 +133,7 @@ private:
 
     QComboBox* variant_ = nullptr;
     QComboBox* mode_ = nullptr;
+    QComboBox* time_control_ = nullptr;
     QComboBox* device_ = nullptr;
     QComboBox* device_big_ = nullptr;
     QCheckBox* chk_hints_ = nullptr;
@@ -136,6 +152,14 @@ private:
     QLabel* status_ = nullptr;
     QLabel* hint_label_ = nullptr;
     QLineEdit* net_path_ = nullptr;
+
+    QFrame* clock_top_frame_ = nullptr;
+    QFrame* clock_bot_frame_ = nullptr;
+    QLabel* clock_top_side_ = nullptr;
+    QLabel* clock_top_time_ = nullptr;
+    QLabel* clock_bot_side_ = nullptr;
+    QLabel* clock_bot_time_ = nullptr;
+    QTimer* clock_timer_ = nullptr;
 
     Net net_;
     Tree tree_;
@@ -166,5 +190,13 @@ private:
     double hint_eval_ = 0.5;
 
     int mode_index_ = 0;  // 0 analysis, 1 play white, 2 play black, 3 selfplay
+    int tc_index_ = 0;
+    int64_t white_ms_ = 0;
+    int64_t black_ms_ = 0;
+    bool clock_running_ = false;
+    int clock_active_side_ = 0;
+    int clock_ply_ = -1;
+    std::chrono::steady_clock::time_point clock_turn_start_;
+    int flag_loser_ = -1;
     quint64 token_ = 0;
 };

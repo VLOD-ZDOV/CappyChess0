@@ -29,9 +29,10 @@ class _InferWrap(nn.Module):
     """Wraps CapablancaNet so the ONNX graph emits inference-ready tensors:
     softmaxed policy, scalar Q = P(win) - P(loss), draw prob D, moves-left M."""
 
-    def __init__(self, net):
+    def __init__(self, net, policy_temp: float = 1.0):
         super().__init__()
         self.net = net
+        self.policy_temp = float(policy_temp)
 
     def forward(self, x):
         policy, wdl, mlh, _ = self.net(x)        # future head is training-only
@@ -40,10 +41,13 @@ class _InferWrap(nn.Module):
         d = wdl[:, 1]
         m = torch.sigmoid(mlh).reshape(-1) if mlh is not None \
             else torch.zeros_like(q)
+        if self.policy_temp != 1.0:
+            policy = policy / self.policy_temp
         return F.softmax(policy, dim=1), q, d, m
 
 
-def export(src, dst, log=print, static_batch: int = 0, fp16: bool = False):
+def export(src, dst, log=print, static_batch: int = 0, fp16: bool = False,
+           policy_temp: float = 1.0):
     """Convert one .pth checkpoint into a self-contained .onnx graph.
 
     Split out of main() so the GUI can accept a .pth directly instead of
@@ -68,7 +72,9 @@ def export(src, dst, log=print, static_batch: int = 0, fp16: bool = False):
             f"(напр. {result.missing_keys[0]})")
     net.eval()
 
-    wrap = _InferWrap(net).eval()
+    wrap = _InferWrap(net, policy_temp=policy_temp).eval()
+    if policy_temp != 1.0:
+        log(f"Температура политики (встроена в граф): {policy_temp}")
     batch = static_batch if static_batch > 0 else 2
     dummy = torch.zeros(batch, CapablancaNet.INPUT_PLANES,
                         CapablancaNet.BOARD_H, CapablancaNet.BOARD_W)
@@ -140,12 +146,15 @@ def build_arg_parser():
                     help="Fixed batch size (e.g. 16 for NPU); 0 = dynamic batch")
     ap.add_argument("--fp16", action="store_true",
                     help="Convert ONNX weights to FP16 (~2x smaller; I/O stays FP32)")
+    ap.add_argument("--policy-temp", type=float, default=1.0,
+                    help="Bake policy temperature into softmax (default: 1.0)")
     return ap
 
 
 def main(argv=None):
     args = build_arg_parser().parse_args(argv)
-    export(args.checkpoint, args.output, static_batch=args.static_batch, fp16=args.fp16)
+    export(args.checkpoint, args.output, static_batch=args.static_batch,
+           fp16=args.fp16, policy_temp=args.policy_temp)
 
 
 if __name__ == "__main__":

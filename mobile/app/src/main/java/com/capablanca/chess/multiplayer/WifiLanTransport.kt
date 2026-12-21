@@ -1,8 +1,10 @@
 package com.capablanca.chess.multiplayer
 
 import android.content.Context
+import android.net.ConnectivityManager
 import android.net.nsd.NsdManager
 import android.net.nsd.NsdServiceInfo
+import android.net.wifi.WifiManager
 import android.os.Build
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -32,6 +34,10 @@ class WifiLanTransport(
     }
 
     private val nsd: NsdManager? = context.getSystemService(Context.NSD_SERVICE) as? NsdManager
+    private val wifiMgr: WifiManager? =
+        context.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+    private val prefs = context.getSharedPreferences("capablanca_mp", Context.MODE_PRIVATE)
+    private var multicastLock: WifiManager.MulticastLock? = null
     private var serverSocket: ServerSocket? = null
     private var clientSocket: Socket? = null
     private var writer: BufferedWriter? = null
@@ -75,6 +81,15 @@ class WifiLanTransport(
             return
         }
         onState(ConnectionState.DISCOVERING, "Поиск комнат в Wi-Fi…")
+        try {
+            if (multicastLock == null) {
+                multicastLock = wifiMgr?.createMulticastLock("capablanca_nsd")?.apply {
+                    setReferenceCounted(false)
+                }
+            }
+            multicastLock?.acquire()
+        } catch (_: Throwable) {
+        }
         val dl = object : NsdManager.DiscoveryListener {
             override fun onDiscoveryStarted(serviceType: String) {}
             override fun onDiscoveryStopped(serviceType: String) {}
@@ -124,6 +139,7 @@ class WifiLanTransport(
             try {
                 val sock = Socket()
                 sock.connect(InetSocketAddress(host, port), 6000)
+                prefs.edit().putString("last_wifi_addr", "$host:$port").apply()
                 attachSocket(sock, "Подключено к $host:$port")
             } catch (t: Throwable) {
                 onState(ConnectionState.IDLE, "Не удалось подключиться: ${t.message}")
@@ -192,11 +208,20 @@ class WifiLanTransport(
             nsd?.stopServiceDiscovery(dl)
         } catch (_: Throwable) {
         }
+        releaseMulticastLock()
+    }
+
+    private fun releaseMulticastLock() {
+        try {
+            if (multicastLock?.isHeld == true) multicastLock?.release()
+        } catch (_: Throwable) {
+        }
     }
 
     override fun disconnect() {
         unregisterNsd()
         stopDiscovery()
+        releaseMulticastLock()
         try { writer?.close() } catch (_: Throwable) {}
         writer = null
         try { clientSocket?.close() } catch (_: Throwable) {}
@@ -225,5 +250,62 @@ class WifiLanTransport(
         } catch (_: Throwable) {
         }
         return out
+    }
+
+    fun detectGatewayIpv4(): String? {
+        try {
+            val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+            val active = cm?.activeNetwork
+            val lp = active?.let { cm.getLinkProperties(it) }
+            if (lp != null) {
+                for (route in lp.routes) {
+                    val gw = route.gateway
+                    if (route.isDefaultRoute && gw is Inet4Address && !gw.isLoopbackAddress) {
+                        gw.hostAddress?.let { return it }
+                    }
+                }
+            }
+        } catch (_: Throwable) {
+        }
+        try {
+            @Suppress("DEPRECATION")
+            val gwInt = wifiMgr?.dhcpInfo?.gateway ?: 0
+            if (gwInt != 0) {
+                val b0 = gwInt and 0xff
+                val b1 = (gwInt ushr 8) and 0xff
+                val b2 = (gwInt ushr 16) and 0xff
+                val b3 = (gwInt ushr 24) and 0xff
+                val ip = "$b0.$b1.$b2.$b3"
+                if (ip != "0.0.0.0") return ip
+            }
+        } catch (_: Throwable) {
+        }
+        return null
+    }
+
+    fun suggestedConnectAddresses(discoveredPeers: List<PeerEndpoint>): List<String> {
+        val out = linkedSetOf<String>()
+        for (p in discoveredPeers) {
+            if (p.id.isNotBlank()) out.add(p.id)
+        }
+        prefs.getString("last_wifi_addr", null)?.takeIf { it.isNotBlank() }?.let { out.add(it) }
+        detectGatewayIpv4()?.let { out.add("$it:$DEFAULT_PORT") }
+        for (local in localIpv4Addresses()) {
+            val prefix = local.substringBeforeLast('.', "")
+            if (prefix.isNotBlank()) out.add("$prefix.")
+        }
+        return out.toList()
+    }
+
+    fun defaultManualAddress(discoveredPeers: List<PeerEndpoint>): String {
+        val firstPeer = discoveredPeers.firstOrNull()?.id
+        if (!firstPeer.isNullOrBlank()) return firstPeer
+        val lastSaved = prefs.getString("last_wifi_addr", null)
+        if (!lastSaved.isNullOrBlank()) return lastSaved
+        val gw = detectGatewayIpv4()
+        if (!gw.isNullOrBlank()) return "$gw:$DEFAULT_PORT"
+        val prefix = localIpv4Addresses().firstOrNull()?.substringBeforeLast('.', "")
+        if (!prefix.isNullOrBlank()) return "$prefix."
+        return ""
     }
 }

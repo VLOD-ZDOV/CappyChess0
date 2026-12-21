@@ -94,7 +94,7 @@ class Search : public QThread {
 public:
     Search(Tree* tree, Net* net, std::vector<uint32_t> history, std::string start_fen,
            int max_sims, double cpuct, double contempt, quint64 token,
-           QThread* prev = nullptr, QObject* parent = nullptr);
+           QThread* prev = nullptr, QObject* parent = nullptr, int max_time_ms = 0);
 
     void stop();  // asks the worker to return after the current batch
     quint64 token() const { return token_; }
@@ -114,6 +114,7 @@ private:
     std::vector<uint32_t> history_;
     std::string start_fen_;
     int max_sims_;
+    int max_time_ms_;
     double cpuct_;
     double contempt_;
     quint64 token_;

@@ -57,6 +57,10 @@ def main():
     ap.add_argument("--device", default="cuda")
     ap.add_argument("--archive-dir", default="",
                     help="писать партии против движка в архив")
+    ap.add_argument("--c-puct", type=float, default=1.0,
+                    help="base c_puct override for search (default: 1.0)")
+    ap.add_argument("--policy-temp", type=float, default=1.3,
+                    help="policy prior temperature before MCTS (default: 1.3)")
     a = ap.parse_args()
 
     if a.tau <= 0.0:
@@ -89,6 +93,11 @@ def main():
     cfg.mcts_parallel_sims = a.parallel
     cfg.contempt = 0.0
     cfg.archive_dir = a.archive_dir
+    if a.c_puct is not None:
+        cfg.c_puct = a.c_puct
+    cfg.policy_temp = a.policy_temp
+    if a.c_puct is not None or a.policy_temp != 1.0:
+        print(f"Search overrides: c_puct={cfg.c_puct}, policy_temp={cfg.policy_temp}\n", flush=True)
 
     levels = ([("skill", v) for v in a.skill] if a.skill else
               [("elo", v) for v in a.elo] if a.elo else

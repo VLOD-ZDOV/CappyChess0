@@ -41,6 +41,8 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
 import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -57,6 +59,7 @@ private data class PaletteTool(val label: String, val color: Int, val ptype: Int
 @Composable
 fun BoardEditorScreen(controller: AppController) {
     val context = LocalContext.current
+    val focusManager = LocalFocusManager.current
     val renderer = remember(context) { PieceRenderer(context) }
 
     val boardMap = remember {
@@ -122,7 +125,9 @@ fun BoardEditorScreen(controller: AppController) {
         fenInput = fen
     }
 
-    val fenValid = NativeEngine.validateFen(fenInput)
+    val fenValid = remember(fenInput) {
+        fenInput.isNotBlank() && NativeEngine.validateFen(fenInput)
+    }
     val tools = remember {
         buildList {
             add(PaletteTool("Ластик", -1, -1))
@@ -232,6 +237,46 @@ fun BoardEditorScreen(controller: AppController) {
             }
         }
 
+        // Launch actions (placed above the fold right below the piece palette)
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            Button(
+                onClick = {
+                    focusManager.clearFocus()
+                    controller.startFromCustomFen(fenInput, PlayMode.ANALYZE, AppSection.ANALYSIS)
+                },
+                enabled = fenValid,
+                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 6.dp),
+                modifier = Modifier.weight(1.1f)
+            ) {
+                Text("Анализировать", fontSize = 11.sp, maxLines = 1)
+            }
+            OutlinedButton(
+                onClick = {
+                    focusManager.clearFocus()
+                    controller.startFromCustomFen(fenInput, PlayMode.PLAY_WHITE, AppSection.PLAY)
+                },
+                enabled = fenValid,
+                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 6.dp),
+                modifier = Modifier.weight(1f)
+            ) {
+                Text("Играть (Б)", fontSize = 11.sp, maxLines = 1)
+            }
+            OutlinedButton(
+                onClick = {
+                    focusManager.clearFocus()
+                    controller.startFromCustomFen(fenInput, PlayMode.PLAY_BLACK, AppSection.PLAY)
+                },
+                enabled = fenValid,
+                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 6.dp),
+                modifier = Modifier.weight(1f)
+            ) {
+                Text("Играть (Ч)", fontSize = 11.sp, maxLines = 1)
+            }
+        }
+
         // Side to move + castling rights
         Column(
             modifier = Modifier
@@ -317,45 +362,28 @@ fun BoardEditorScreen(controller: AppController) {
                 value = fenInput,
                 onValueChange = { fenInput = it },
                 singleLine = true,
+                textStyle = TextStyle(
+                    color = CbColors.TextPrimary,
+                    fontSize = 13.sp,
+                    fontFamily = FontFamily.Monospace
+                ),
                 label = {
                     Text(
                         if (fenValid) "FEN корректен" else "Невалидный FEN (нужны оба короля)",
                         color = if (fenValid) CbColors.Good else CbColors.Danger,
-                        fontSize = 10.sp
+                        fontSize = 12.sp
                     )
                 },
                 modifier = Modifier.weight(1f)
             )
-            OutlinedButton(onClick = { applyPreset(fenInput) }, enabled = fenValid) {
+            OutlinedButton(
+                onClick = {
+                    focusManager.clearFocus()
+                    applyPreset(fenInput)
+                },
+                enabled = fenValid
+            ) {
                 Text("На доску", fontSize = 11.sp)
-            }
-        }
-
-        // Launch actions
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(6.dp)
-        ) {
-            Button(
-                onClick = { controller.startFromCustomFen(fenInput, PlayMode.ANALYZE, AppSection.ANALYSIS) },
-                enabled = fenValid,
-                modifier = Modifier.weight(1f)
-            ) {
-                Text("Анализировать", fontSize = 12.sp)
-            }
-            OutlinedButton(
-                onClick = { controller.startFromCustomFen(fenInput, PlayMode.PLAY_WHITE, AppSection.PLAY) },
-                enabled = fenValid,
-                modifier = Modifier.weight(1f)
-            ) {
-                Text("Играть (Б)", fontSize = 12.sp)
-            }
-            OutlinedButton(
-                onClick = { controller.startFromCustomFen(fenInput, PlayMode.PLAY_BLACK, AppSection.PLAY) },
-                enabled = fenValid,
-                modifier = Modifier.weight(1f)
-            ) {
-                Text("Играть (Ч)", fontSize = 12.sp)
             }
         }
     }

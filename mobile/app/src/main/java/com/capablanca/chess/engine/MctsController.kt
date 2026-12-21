@@ -65,7 +65,7 @@ class MctsController(
         startFen: String,
         maxSims: Int,
         batchSize: Int = 8,
-        cpuct: Float = 1.745f,
+        cpuct: Float = 1.0f,
         contempt: Float = 0f,
         onSnapshot: (SearchSnapshot) -> Unit,
         onError: (String) -> Unit = {}
@@ -94,8 +94,10 @@ class MctsController(
         startFen: String,
         sims: Int,
         batchSize: Int = 8,
-        cpuct: Float = 1.745f,
-        contempt: Float = 0f
+        cpuct: Float = 1.0f,
+        contempt: Float = 0f,
+        maxTimeMs: Long = 0L,
+        onProgress: (SearchSnapshot) -> Unit = {}
     ): SearchSnapshot = withContext(Dispatchers.Default) {
         var last = SearchSnapshot()
         runSearchBlocking(
@@ -105,7 +107,11 @@ class MctsController(
             batchSize = batchSize,
             cpuct = cpuct,
             contempt = contempt,
-            onSnapshot = { last = it }
+            maxTimeMs = maxTimeMs,
+            onSnapshot = {
+                last = it
+                onProgress(it)
+            }
         )
         last
     }
@@ -189,15 +195,28 @@ class MctsController(
         batchSize: Int,
         cpuct: Float,
         contempt: Float,
+        maxTimeMs: Long = 0L,
         onSnapshot: (SearchSnapshot) -> Unit
     ) {
         synchronized(searchLock) {
             NativeEngine.nativeResetStopFlag(stopHandle)
             val startMs = SystemClock.elapsedRealtime()
             var baseSims = -1
+            var inferCalls = 0
 
             val cb = object : SearchCallback {
-                override fun inferBatch(count: Int): Boolean = evaluator.inferBatch(count)
+                override fun inferBatch(count: Int): Boolean {
+                    val ok = evaluator.inferBatch(count)
+                    if (ok) {
+                        inferCalls++
+                        if (maxTimeMs > 0L && (inferCalls >= 2 || (inferCalls >= 1 && baseSims > 0))) {
+                            if (SystemClock.elapsedRealtime() - startMs >= maxTimeMs) {
+                                NativeEngine.nativeTriggerStopFlag(stopHandle)
+                            }
+                        }
+                    }
+                    return ok
+                }
 
                 override fun onSnapshot(
                     gameOver: Boolean,

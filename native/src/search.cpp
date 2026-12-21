@@ -86,13 +86,14 @@ void Tree::prune(uint64_t root_hash) {
 
 Search::Search(Tree* tree, Net* net, std::vector<uint32_t> history, std::string start_fen,
                int max_sims, double cpuct, double contempt, quint64 token,
-               QThread* prev, QObject* parent)
+               QThread* prev, QObject* parent, int max_time_ms)
     : QThread(parent),
       tree_(tree),
       net_(net),
       history_(std::move(history)),
       start_fen_(std::move(start_fen)),
       max_sims_(max_sims > 0 ? max_sims : 50'000'000),
+      max_time_ms_(max_time_ms),
       cpuct_(cpuct),
       contempt_(contempt),
       token_(token),
@@ -106,6 +107,8 @@ void Search::run() {
         prev_ = nullptr;
     }
     if (!running_) return;
+
+    const auto search_start = std::chrono::steady_clock::now();
 
     // Root position: replay the game, not a copy of the previous search root.
     Engine root_engine = Engine::from_moves(history_, start_fen_);
@@ -158,6 +161,13 @@ void Search::run() {
     auto last_emit = std::chrono::steady_clock::now();
 
     while (running_ && total < max_sims_) {
+        if (max_time_ms_ > 0 && total > 0 && root->visits > 0) {
+            const auto elapsed_ms =
+                std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::steady_clock::now() - search_start)
+                    .count();
+            if (elapsed_ms >= max_time_ms_) break;
+        }
         std::vector<std::vector<float>> tensors;
         struct Pending {
             Node* leaf;
@@ -230,7 +240,7 @@ void Search::run() {
                 continue;
             }
             if (node->terminal) {
-                Engine sim = Engine::from_moves(history_, start_fen_);
+                Engine sim = root_engine;
                 for (uint32_t mv : path_moves) sim.move(mv);
                 double tv = terminal_value(sim);
                 bool sign = true;
@@ -245,7 +255,7 @@ void Search::run() {
             }
             if (in_flight.count(node)) continue;
 
-            Engine sim = Engine::from_moves(history_, start_fen_);
+            Engine sim = root_engine;
             for (uint32_t mv : path_moves) sim.move(mv);
             if (sim.is_over()) {
                 node->terminal = true;

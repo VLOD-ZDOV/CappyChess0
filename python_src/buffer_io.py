@@ -32,7 +32,7 @@ import numpy as np
 CHUNK_DIR = "buffer_chunks"
 _CHUNK_RE = re.compile(r"^iter_(\d+)(_base)?\.npz$")
 _ROWS = ("boards", "pol_idx", "pol_val", "values", "mlhs", "futures", "draws",
-         "legal_idx")
+         "legal_idx", "pol_q")
 
 
 # ── one archive ───────────────────────────────────────────────────────────────
@@ -72,6 +72,16 @@ def write_samples(path, samples, meta):
         if len(legal):
             legal_idx[i, :len(legal)] = legal
 
+    has_pol_q = any(len(s) > 7 and s[7] is not None for s in samples)
+    pol_q = np.full((n, max_k), np.nan, dtype=np.float16) if has_pol_q else None
+    if pol_q is not None:
+        for i, s in enumerate(samples):
+            if len(s) > 7 and s[7] is not None:
+                qv = np.asarray(s[7], dtype=np.float16)
+                k = min(len(qv), max_k)
+                if k:
+                    pol_q[i, :k] = qv[:k]
+
     def member(zf, name, arr):
         with zf.open(name + ".npy", "w", force_zip64=True) as f:
             np.lib.format.write_array(f, np.asanyarray(arr), allow_pickle=False)
@@ -98,6 +108,8 @@ def write_samples(path, samples, meta):
                                   for s in samples[a:a + 4096]]).tobytes())
         member(zf, "pol_idx", pol_idx)
         member(zf, "pol_val", pol_val)
+        if pol_q is not None:
+            member(zf, "pol_q", pol_q)
         member(zf, "values", values)
         member(zf, "mlhs", mlhs)
         member(zf, "futures", futures)
@@ -124,12 +136,13 @@ def arrays_to_samples(a):
     values, mlhs, futures = a["values"], a["mlhs"], a["futures"]
     draws = a.get("draws")      # older archives predate the Q-blend draw axis
     legal_idx = a.get("legal_idx")
+    pol_q = a.get("pol_q")
     out = []
     for i in range(boards.shape[0]):
         mask = pol_idx[i] >= 0
         legal = (legal_idx[i][legal_idx[i] >= 0].astype(np.int16, copy=False)
                  if legal_idx is not None else np.empty(0, dtype=np.int16))
-        out.append((
+        row = (
             boards[i],
             (pol_idx[i][mask].astype(np.int16, copy=False),
              pol_val[i][mask].astype(np.float16, copy=False)),
@@ -138,7 +151,10 @@ def arrays_to_samples(a):
             int(futures[i]),
             float(draws[i]) if draws is not None else -1.0,
             legal,
-        ))
+        )
+        if pol_q is not None:
+            row = row + (pol_q[i][mask].astype(np.float16, copy=False),)
+        out.append(row)
     return out
 
 
@@ -225,8 +241,11 @@ def load_arrays(path):
     if not chunks:
         raise FileNotFoundError(f"в {src} нет кусков буфера")
     heads = []
+    has_pol_q = False
     for p in chunks:
         with np.load(p) as z:
+            if "pol_q" in z.files:
+                has_pol_q = True
             legal_width = int(z["legal_idx"].shape[1]) if "legal_idx" in z.files else 0
             heads.append((int(z["values"].shape[0]),
                           int(z["pol_idx"].shape[1]), legal_width))
@@ -239,6 +258,10 @@ def load_arrays(path):
         a = read_archive(p)
         if not out:
             for f in _ROWS:
+                if f == "pol_q":
+                    if has_pol_q:
+                        out[f] = np.full((n, k), np.nan, dtype=np.float16)
+                    continue
                 if f == "pol_idx":
                     out[f] = np.full((n, k), -1, dtype=np.int16)
                 elif f == "pol_val":
@@ -250,7 +273,7 @@ def load_arrays(path):
         for f in _ROWS:
             if f not in a:
                 continue
-            if f in ("pol_idx", "pol_val"):
+            if f in ("pol_idx", "pol_val", "pol_q"):
                 out[f][at:at + rows, :kk] = a[f]
             elif f == "legal_idx":
                 out[f][at:at + rows, :ll] = a[f]

@@ -6,10 +6,29 @@
 
 import hashlib
 import json
+import os
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+
+try:
+    from .ray_scan_triton import (
+        TRITON_AVAILABLE,
+        build_ray_and_knight_tables,
+        ray_scan_mix_op,
+    )
+except ImportError:
+    from ray_scan_triton import (
+        TRITON_AVAILABLE,
+        build_ray_and_knight_tables,
+        ray_scan_mix_op,
+    )
+
+try:
+    from .smolgen_attn_triton import TRITON_ATTN_AVAILABLE, smolgen_rpb_attn_op
+except ImportError:
+    from smolgen_attn_triton import TRITON_ATTN_AVAILABLE, smolgen_rpb_attn_op
 
 # Policy vector layout (must match Rust engine):
 #   0..6400        : from_sq * 80 + to_sq  (normal moves)
@@ -28,6 +47,11 @@ ARCH_FIELDS = (
     "restricted_policy", "abs_pos_embed", "wide_value", "num_registers",
     "value_residual", "hyper_streams", "dca_k", "res_block_type",
     "global_pool_interval",
+    "smolgen_mode", "ray_scan", "attn_value_head", "kv_heads",
+    "ffn_mult_schedule", "interleave_conv", "loop_blocks",
+    "early_exit_layer", "enable_attack_head", "enable_hl_gauss_value",
+    "enable_q_head", "canon_layers", "enable_optimistic_policy",
+    "enable_value_error_head", "enable_mtp",
 )
 
 
@@ -119,15 +143,24 @@ class Smolgen(nn.Module):
     """
 
     def __init__(self, d_model: int, heads: int, n_sq: int, shared: nn.Module,
-                 gen: int = 128, compress: int = 16, use_rmsnorm: bool = False):
+                 gen: int = 128, compress: int = 16, use_rmsnorm: bool = False,
+                 mode: str = "dense", rank: int = 16,
+                 board_h: int = 8, board_w: int = 10):
         super().__init__()
+        if mode not in ("dense", "reachable", "lowrank"):
+            raise ValueError(f"smolgen_mode must be dense|reachable|lowrank, got {mode!r}")
         self.heads, self.n_sq, self.gen = heads, n_sq, gen
+        self.mode, self.rank = mode, rank
         self.compress = nn.Linear(d_model, compress, bias=False)
         self.dense1 = nn.Linear(n_sq * compress, gen * 2, bias=False)
         self.ln1 = _make_norm(gen * 2, use_rmsnorm)
         self.dense2 = nn.Linear(gen * 2, heads * gen, bias=False)
         self.ln2 = _make_norm(heads * gen, use_rmsnorm)
-        self.shared = shared          # nn.Linear(gen, n_sq*n_sq), shared by all blocks
+        self.shared = shared          # shared by all blocks
+        if mode == "reachable":
+            pairs = reachable_normal_pairs(board_h, board_w)
+            self.register_buffer("pair_idx", torch.tensor(pairs, dtype=torch.long),
+                                 persistent=False)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         # x: (B, S, D) — board squares only (registers do not go here).
@@ -135,7 +168,13 @@ class Smolgen(nn.Module):
         y = self.compress(x[:, -self.n_sq:]).flatten(1)     # (B, n_sq*compress)
         y = F.silu(self.ln1(self.dense1(y)))
         y = F.silu(self.ln2(self.dense2(y)))                # (B, heads*gen)
-        y = self.shared(y.view(B * self.heads, self.gen))   # (B*h, n_sq²)
+        y = self.shared(y.view(B * self.heads, self.gen))
+        if self.mode == "reachable":
+            full = y.new_zeros((B * self.heads, self.n_sq * self.n_sq))
+            y = full.index_copy(1, self.pair_idx, y)
+        elif self.mode == "lowrank":
+            u, v = y.view(B * self.heads, 2, self.n_sq, self.rank).unbind(dim=1)
+            y = torch.matmul(u, v.transpose(1, 2)) * (self.rank ** -0.5)
         return y.view(B, self.heads, self.n_sq, self.n_sq)
 
 
@@ -152,15 +191,19 @@ class MultiHeadAttentionRPB(nn.Module):
                  board_h: int = 8, board_w: int = 10,
                  qkv_bias: bool = True, qk_norm: bool = False,
                  value_residual: bool = False, smolgen: nn.Module = None,
-                 gated_attention: bool = False):
+                 gated_attention: bool = False, kv_heads: int = 0):
         super().__init__()
         assert d_model % heads == 0, f"d_model={d_model} must be divisible by heads={heads}"
+        eff_kv = heads if kv_heads == 0 else kv_heads
+        if not (1 <= eff_kv <= heads and heads % eff_kv == 0):
+            raise ValueError(f"kv_heads={kv_heads} must divide heads={heads}")
         self.heads = heads
+        self.eff_kv = eff_kv
         self.head_dim = d_model // heads
         self.qk_norm = qk_norm
         # No explicit scale stored: F.scaled_dot_product_attention applies its own
         # 1/sqrt(head_dim) internally, so a self.scale here would be dead/misleading.
-        self.qkv = nn.Linear(d_model, 3 * d_model, bias=qkv_bias)
+        self.qkv = nn.Linear(d_model, d_model + 2 * eff_kv * self.head_dim, bias=qkv_bias)
         self.out_proj = nn.Linear(d_model, d_model)
         self.rpb = RelativePositionBias(heads, board_h, board_w)
         self.smolgen = smolgen
@@ -183,7 +226,11 @@ class MultiHeadAttentionRPB(nn.Module):
         # x: (B, S, D)
         B, S, D = x.shape
         qkv = self.qkv(x)
-        q, k, v = qkv.chunk(3, dim=-1)
+        if self.eff_kv == self.heads:
+            q, k, v = qkv.chunk(3, dim=-1)
+        else:
+            kv_dim = self.eff_kv * self.head_dim
+            q, k, v = qkv.split((D, kv_dim, kv_dim), dim=-1)
         if self.value_residual and v_first is not None:
             # Value residual learning (ResFormer, arXiv:2410.17897): mix in the
             # first layer's values against "value-state drain" in deep layers.
@@ -191,7 +238,7 @@ class MultiHeadAttentionRPB(nn.Module):
             # block does NOT start identical to a plain one.
             lam = torch.sigmoid(self.value_res_lambda)
             v = (1.0 - lam) * v + lam * v_first
-        # Hand upward the mixed values in (B, S, D) form, before the head split.
+        # Hand upward the mixed values in (B, S, kv_dim) form, before the head split.
         v_out = v
         return self._attend_heads(q, k, v, x), v_out
 
@@ -203,10 +250,13 @@ class MultiHeadAttentionRPB(nn.Module):
         shared QKV projection to a single residual stream.
         """
         dim = q_input.shape[-1]
+        kv_dim = self.eff_kv * self.head_dim
         bias = self.qkv.bias
         q = F.linear(q_input, self.qkv.weight[:dim], None if bias is None else bias[:dim])
-        k = F.linear(k_input, self.qkv.weight[dim:2 * dim], None if bias is None else bias[dim:2 * dim])
-        v = F.linear(v_input, self.qkv.weight[2 * dim:], None if bias is None else bias[2 * dim:])
+        k = F.linear(k_input, self.qkv.weight[dim:dim + kv_dim],
+                     None if bias is None else bias[dim:dim + kv_dim])
+        v = F.linear(v_input, self.qkv.weight[dim + kv_dim:],
+                     None if bias is None else bias[dim + kv_dim:])
         return self._attend_heads(q, k, v, q_input)
 
     def _attend_heads(self, q: torch.Tensor, k: torch.Tensor,
@@ -214,29 +264,52 @@ class MultiHeadAttentionRPB(nn.Module):
         B, S, D = q.shape
         # (B, S, h, hd) → (B, h, S, hd)
         q = q.view(B, S, self.heads, self.head_dim).transpose(1, 2)
-        k = k.view(B, S, self.heads, self.head_dim).transpose(1, 2)
-        v = v.view(B, S, self.heads, self.head_dim).transpose(1, 2)
+        k = k.view(B, S, self.eff_kv, self.head_dim).transpose(1, 2)
+        v = v.view(B, S, self.eff_kv, self.head_dim).transpose(1, 2)
         if self.qk_norm:
             q = self.q_norm(q)
             k = self.k_norm(k)
+        if self.eff_kv != self.heads:
+            rep = self.heads // self.eff_kv
+            k = k.repeat_interleave(rep, dim=1)
+            v = v.repeat_interleave(rep, dim=1)
         # attn_mask is added to the scores before softmax, so RPB rides in as
         # an additive bias.
-        bias = self.rpb().unsqueeze(0)                              # (1, h, 80, 80)
-        if bias.shape[-1] != S:
-            # Register tokens are prepended and have no board geometry, so they
-            # get a zero relative-position bias; the 80×80 board block stays in
-            # the bottom-right corner.
-            pad = S - bias.shape[-1]
-            bias = F.pad(bias, (pad, 0, pad, 0))
-        if self.smolgen is not None:
-            # (B, h, 80, 80) on top of the geometric (1, h, 80, 80): the same
-            # bias for all positions in the batch plus its own for each.
-            sm = self.smolgen(x)
-            if sm.shape[-1] != S:
-                pad = S - sm.shape[-1]
-                sm = F.pad(sm, (pad, 0, pad, 0))
-            bias = bias + sm
-        out = F.scaled_dot_product_attention(q, k, v, attn_mask=bias)
+        rpb_h = self.rpb()                                          # (h, 80, 80)
+        can_triton = (
+            TRITON_ATTN_AVAILABLE
+            and smolgen_rpb_attn_op is not None
+            and q.is_cuda
+            and rpb_h.shape[-1] == S
+            and self.head_dim <= 128
+            and q.dtype == k.dtype == v.dtype
+            and q.dtype in (torch.float16, torch.bfloat16, torch.float32)
+            and not torch.onnx.is_in_onnx_export()
+            and os.environ.get("CAPABLANCA_TRITON_ATTN", "0") == "1"
+        )
+        if can_triton:
+            if self.smolgen is not None:
+                sm = self.smolgen(x)
+                out = smolgen_rpb_attn_op(q, k, v, rpb_h, sm, True)
+            else:
+                out = smolgen_rpb_attn_op(q, k, v, rpb_h, q.new_empty((1, 1, 1, 1)), False)
+        else:
+            bias = rpb_h.unsqueeze(0)                               # (1, h, 80, 80)
+            if bias.shape[-1] != S:
+                # Register tokens are prepended and have no board geometry, so they
+                # get a zero relative-position bias; the 80×80 board block stays in
+                # the bottom-right corner.
+                pad = S - bias.shape[-1]
+                bias = F.pad(bias, (pad, 0, pad, 0))
+            if self.smolgen is not None:
+                # (B, h, 80, 80) on top of the geometric (1, h, 80, 80): the same
+                # bias for all positions in the batch plus its own for each.
+                sm = self.smolgen(x)
+                if sm.shape[-1] != S:
+                    pad = S - sm.shape[-1]
+                    sm = F.pad(sm, (pad, 0, pad, 0))
+                bias = bias + sm
+            out = F.scaled_dot_product_attention(q, k, v, attn_mask=bias)
         if self.gated_attention:
             gate = torch.sigmoid(self.attn_output_gate(x))       # (B, S, heads)
             out = out * gate.transpose(1, 2).unsqueeze(-1)
@@ -359,6 +432,100 @@ class GRNv3(nn.Module):
         return static + torch.matmul(dynamic, values).squeeze(-2)
 
 
+class Canon2D(nn.Module):
+    """Lightweight 2D depthwise local token mixer before Attention/FFN (zero-init)."""
+
+    def __init__(self, d_model: int, board_h: int = 8, board_w: int = 10):
+        super().__init__()
+        self.board_h = board_h
+        self.board_w = board_w
+        self.n_sq = board_h * board_w
+        self.conv = nn.Conv2d(d_model, d_model, kernel_size=3, padding=1, groups=d_model, bias=True)
+        nn.init.zeros_(self.conv.weight)
+        nn.init.zeros_(self.conv.bias)
+
+    def forward(self, tokens: torch.Tensor) -> torch.Tensor:
+        B, S, D = tokens.shape
+        n_reg = S - self.n_sq
+        board = tokens[:, n_reg:] if n_reg > 0 else tokens
+        x = board.transpose(1, 2).contiguous().view(B, D, self.board_h, self.board_w)
+        delta = self.conv(x).flatten(2).transpose(1, 2)
+        if n_reg > 0:
+            delta = F.pad(delta, (0, 0, n_reg, 0))
+        return tokens + delta
+
+
+def policy_to_spatial_map(policy: torch.Tensor, board_h: int = 8, board_w: int = 10,
+                          is_opponent: bool = False) -> torch.Tensor:
+    """Projects a (B, 7000) policy distribution into (B, 80, 2) [from_prob, to_prob]."""
+    B = policy.shape[0]
+    n_sq = board_h * board_w
+    normal = policy[:, :n_sq * n_sq].view(B, n_sq, n_sq)
+    from_p = normal.sum(dim=2)
+    to_p = normal.sum(dim=1)
+    promo = policy[:, n_sq * n_sq:].view(B, board_w, board_w, AttentionPolicyHead.N_PROMO).sum(dim=-1)
+    promo_from = promo.sum(dim=2)
+    promo_to = promo.sum(dim=1)
+    from_rank, to_rank = (1, 0) if is_opponent else (board_h - 2, board_h - 1)
+    from_p = from_p + F.pad(promo_from, (from_rank * board_w, (board_h - 1 - from_rank) * board_w))
+    to_p = to_p + F.pad(promo_to, (to_rank * board_w, (board_h - 1 - to_rank) * board_w))
+    return torch.stack([from_p, to_p], dim=-1)
+
+
+class MTPStepBlock(nn.Module):
+    """One sequential latent ply-transition block conditioned on a spatial move map."""
+
+    def __init__(self, d_model: int, board_h: int = 8, board_w: int = 10,
+                 use_rmsnorm: bool = True):
+        super().__init__()
+        self.board_h = board_h
+        self.board_w = board_w
+        self.in_proj = nn.Linear(d_model + 2, d_model, bias=False)
+        self.norm1 = _make_norm(d_model, use_rmsnorm)
+        self.dw_conv = nn.Conv2d(d_model, d_model, kernel_size=3, padding=1,
+                                 groups=d_model, bias=True)
+        self.norm2 = _make_norm(d_model, use_rmsnorm)
+        self.ffn = SwiGLU(d_model, ffn_mult=1)
+
+    def forward(self, tokens: torch.Tensor, spatial_move: torch.Tensor) -> torch.Tensor:
+        B, S, D = tokens.shape
+        h = self.in_proj(torch.cat([tokens, spatial_move], dim=-1))
+        x_2d = self.norm1(h).transpose(1, 2).contiguous().view(B, D, self.board_h, self.board_w)
+        h = h + self.dw_conv(x_2d).flatten(2).transpose(1, 2)
+        h = h + self.ffn(self.norm2(h))
+        return h
+
+
+class MultiPlyHead(nn.Module):
+    """3-ply sequential MTP head (train-only): predicts move t+1 (reply) and t+2 (follow-up)."""
+
+    def __init__(self, d_model: int, board_h: int = 8, board_w: int = 10,
+                 use_rmsnorm: bool = True):
+        super().__init__()
+        self.board_h = board_h
+        self.board_w = board_w
+        self.step1 = MTPStepBlock(d_model, board_h=board_h, board_w=board_w, use_rmsnorm=use_rmsnorm)
+        self.head1 = AttentionPolicyHead(
+            d_model, d_head=64, d_promo=32, board_h=board_h, board_w=board_w,
+            promo_from_rank=1, promo_to_rank=0,
+        )
+        self.step2 = MTPStepBlock(d_model, board_h=board_h, board_w=board_w, use_rmsnorm=use_rmsnorm)
+        self.head2 = AttentionPolicyHead(
+            d_model, d_head=64, d_promo=32, board_h=board_h, board_w=board_w,
+        )
+
+    def forward(self, tokens: torch.Tensor, move_t_probs: torch.Tensor,
+                move_t1_probs: torch.Tensor = None):
+        h1 = self.step1(tokens, policy_to_spatial_map(
+            move_t_probs, self.board_h, self.board_w, is_opponent=False))
+        reply_logits = self.head1(h1)
+        t1_p = move_t1_probs if move_t1_probs is not None else F.softmax(reply_logits.detach(), dim=-1)
+        h2 = self.step2(h1, policy_to_spatial_map(
+            t1_p, self.board_h, self.board_w, is_opponent=True))
+        followup_logits = self.head2(h2)
+        return reply_logits, followup_logits
+
+
 class TransformerBlock(nn.Module):
     """Pre-LN transformer encoder block: norm → MHA(RPB) → residual → norm → FFN → residual.
     Pre-LN is more stable than post-LN without a warmup schedule.
@@ -375,10 +542,15 @@ class TransformerBlock(nn.Module):
                  qk_norm: bool = False, swiglu: bool = False,
                  value_residual: bool = False, hyper_streams: int = 0,
                  smolgen: nn.Module = None, gated_attention: bool = False,
-                 dca_num_layers: int = 0):
+                 dca_num_layers: int = 0, kv_heads: int = 0,
+                 canon_layers: bool = False):
         super().__init__()
         # 0 = a plain residual; >0 = mHC with that many parallel streams.
         self.hyper_streams = hyper_streams
+        self.canon_layers = canon_layers
+        if canon_layers:
+            self.canon_attn = Canon2D(d_model, board_h, board_w)
+            self.canon_ffn = Canon2D(d_model, board_h, board_w)
         if dca_num_layers > 0:
             self.dca_grn = GRNv3(d_model, dca_num_layers, outputs=3)
         if hyper_streams > 0:
@@ -389,7 +561,8 @@ class TransformerBlock(nn.Module):
                                           qkv_bias=qkv_bias, qk_norm=qk_norm,
                                           value_residual=value_residual,
                                           smolgen=smolgen,
-                                          gated_attention=gated_attention)
+                                          gated_attention=gated_attention,
+                                          kv_heads=kv_heads)
         self.ln2 = _make_norm(d_model, use_rmsnorm)
         self.ffn = SwiGLU(d_model, ffn_mult) if swiglu else nn.Sequential(
             nn.Linear(d_model, d_model * ffn_mult),
@@ -399,15 +572,21 @@ class TransformerBlock(nn.Module):
 
     def forward(self, x: torch.Tensor, v_first: torch.Tensor = None):
         if self.hyper_streams == 0:
-            attn_out, v = self.attn(self.ln1(x), v_first)
+            h_attn = self.canon_attn(x) if self.canon_layers else x
+            attn_out, v = self.attn(self.ln1(h_attn), v_first)
             x = x + attn_out
-            x = x + self.ffn(self.ln2(x))
+            h_ffn = self.canon_ffn(x) if self.canon_layers else x
+            x = x + self.ffn(self.ln2(h_ffn))
             return x, v
         # x is the widened residual: (B, S, n, D)
         h = self.hc_attn.aggregate(x)
+        if self.canon_layers:
+            h = self.canon_attn(h)
         attn_out, v = self.attn(self.ln1(h), v_first)
         x = self.hc_attn.scatter(x, attn_out)
         h = self.hc_ffn.aggregate(x)
+        if self.canon_layers:
+            h = self.canon_ffn(h)
         x = self.hc_ffn.scatter(x, self.ffn(self.ln2(h)))
         return x, v
 
@@ -442,10 +621,13 @@ class AttentionPolicyHead(nn.Module):
     N_PROMO = 6          # Q R B N A C — order fixed by Board::move_to_idx
 
     def __init__(self, channels: int, d_head: int = 128, d_promo: int = 64,
-                 board_h: int = 8, board_w: int = 10):
+                 board_h: int = 8, board_w: int = 10,
+                 promo_from_rank: int = None, promo_to_rank: int = None):
         super().__init__()
         self.board_h, self.board_w = board_h, board_w
         self.d_head, self.d_promo = d_head, d_promo
+        self.promo_from_rank = (board_h - 2) if promo_from_rank is None else promo_from_rank
+        self.promo_to_rank = (board_h - 1) if promo_to_rank is None else promo_to_rank
         self.q_proj = nn.Linear(channels, d_head)
         self.k_proj = nn.Linear(channels, d_head)
         # Promotions: from-file token → one query per promotion piece.
@@ -463,9 +645,10 @@ class AttentionPolicyHead(nn.Module):
         normal = torch.matmul(q, k.transpose(1, 2)) * (self.d_head ** -0.5)
         normal = normal.flatten(1)                                # (B, 6400)
 
-        # Canonical promotions: rank 6 → rank 7 (our pawns, after the flip).
-        from_tok = tokens[:, (self.board_h - 2) * W: (self.board_h - 1) * W]   # (B, 10, C)
-        to_tok   = tokens[:, (self.board_h - 1) * W: self.board_h * W]         # (B, 10, C)
+        # Canonical promotions: rank 6 → rank 7 for side-to-move (or 1 → 0 for opponent).
+        fr, tr = self.promo_from_rank, self.promo_to_rank
+        from_tok = tokens[:, fr * W: (fr + 1) * W]                # (B, 10, C)
+        to_tok   = tokens[:, tr * W: (tr + 1) * W]                # (B, 10, C)
         pq = self.promo_q(from_tok).view(B, W, self.N_PROMO, self.d_promo)
         pk = self.promo_k(to_tok)                                              # (B, 10, d)
         # → (B, from_file, to_file, promo); flattening gives
@@ -473,6 +656,150 @@ class AttentionPolicyHead(nn.Module):
         promo = torch.einsum('bfpd,btd->bftp', pq, pk) * (self.d_promo ** -0.5)
         promo = promo.flatten(1)                                  # (B, 600)
         return torch.cat([normal, promo], dim=1)                  # (B, 7000)
+
+
+class ChessRayMix(nn.Module):
+    """Differentiable 8-ray occlusion-aware line-of-sight scan + 1-hop knight graph."""
+
+    def __init__(self, d_model: int, board_h: int = 8, board_w: int = 10,
+                 use_rmsnorm: bool = True):
+        super().__init__()
+        self.board_h = board_h
+        self.board_w = board_w
+        n_sq = board_h * board_w
+        self.n_sq = n_sq
+        self.c_dir = max(16, d_model // 16)
+        self.c_kn = max(32, d_model // 4)
+        self.ray_max_len = max(board_h, board_w)
+        self.use_triton = True
+        self.norm = _make_norm(d_model, use_rmsnorm)
+        self.val_proj = nn.Linear(d_model, 8 * self.c_dir, bias=False)
+        self.gate_proj = nn.Linear(d_model, 8, bias=True)
+        self.kn_proj = nn.Linear(d_model, self.c_kn, bias=False)
+        self.out_proj = nn.Linear(8 * self.c_dir + self.c_kn, d_model, bias=True)
+
+        dirs = ((0, 1), (0, -1), (1, 0), (-1, 0), (1, 1), (1, -1), (-1, 1), (-1, -1))
+        stride = n_sq + 1
+        flat_next = torch.empty(8 * stride, dtype=torch.long)
+        for d, (dr, df) in enumerate(dirs):
+            base = d * stride
+            for sq in range(n_sq):
+                r, f = divmod(sq, board_w)
+                nr, nc = r + dr, f + df
+                if 0 <= nr < board_h and 0 <= nc < board_w:
+                    flat_next[base + sq] = base + nr * board_w + nc
+                else:
+                    flat_next[base + sq] = base + n_sq
+            flat_next[base + n_sq] = base + n_sq
+        self.register_buffer("flat_next", flat_next, persistent=False)
+
+        kn_adj = torch.zeros(n_sq, n_sq, dtype=torch.float32)
+        kn_deltas = ((1, 2), (1, -2), (-1, 2), (-1, -2), (2, 1), (2, -1), (-2, 1), (-2, -1))
+        for sq in range(n_sq):
+            r, f = divmod(sq, board_w)
+            nbrs = []
+            for dr, df in kn_deltas:
+                nr, nc = r + dr, f + df
+                if 0 <= nr < board_h and 0 <= nc < board_w:
+                    nbrs.append(nr * board_w + nc)
+            if nbrs:
+                w = 1.0 / len(nbrs)
+                for nsq in nbrs:
+                    kn_adj[sq, nsq] = w
+        self.register_buffer("knight_adj", kn_adj, persistent=False)
+
+        for name, tbl in build_ray_and_knight_tables(board_h, board_w).items():
+            self.register_buffer(name, tbl, persistent=False)
+
+    def _forward_reference(self, tokens: torch.Tensor) -> torch.Tensor:
+        B = tokens.shape[0]
+        h = self.norm(tokens)
+        v = self.val_proj(h).view(B, self.n_sq, 8, self.c_dir).permute(0, 2, 1, 3)
+        v = F.pad(v, (0, 0, 0, 1)).reshape(B, 8 * (self.n_sq + 1), self.c_dir)
+        g = torch.sigmoid(self.gate_proj(h)).permute(0, 2, 1).unsqueeze(-1)
+        g = F.pad(g, (0, 0, 0, 1)).reshape(B, 8 * (self.n_sq + 1), 1)
+        v_next = v[:, self.flat_next]
+        g_next = g[:, self.flat_next]
+        state = v_next
+        steps = max(self.board_h, self.board_w) - 2
+        for _ in range(steps):
+            state = v_next + g_next * state[:, self.flat_next]
+        ray_feat = (
+            state.view(B, 8, self.n_sq + 1, self.c_dir)[:, :, :self.n_sq, :]
+            .permute(0, 2, 1, 3)
+            .reshape(B, self.n_sq, 8 * self.c_dir)
+        )
+        kn = torch.matmul(self.knight_adj.to(h.dtype), self.kn_proj(h))
+        return tokens + self.out_proj(torch.cat([ray_feat, kn], dim=-1))
+
+    def forward(self, tokens: torch.Tensor) -> torch.Tensor:
+        if (
+            self.use_triton
+            and TRITON_AVAILABLE
+            and tokens.is_cuda
+            and not torch.onnx.is_in_onnx_export()
+        ):
+            h = self.norm(tokens)
+            # Single fused GEMM feeds the ray scan and knight gather kernels.
+            w_cat = torch.cat((self.val_proj.weight, self.gate_proj.weight, self.kn_proj.weight), dim=0)
+            proj = F.linear(h, w_cat)
+            v_dim = 8 * self.c_dir
+            v_in = proj[..., :v_dim]
+            g_in = proj[..., v_dim:v_dim + 8] + self.gate_proj.bias
+            kn_in = proj[..., v_dim + 8:]
+            mix = ray_scan_mix_op(
+                v_in, g_in, kn_in,
+                self.ray_dir, self.ray_sq_rev, self.ray_sq_fwd, self.ray_block_lens,
+                self.kn_nbrs, self.kn_inv_deg, self.kn_bwd_w,
+                self.c_dir, self.c_kn, self.ray_max_len,
+            )
+            return tokens + self.out_proj(mix)
+        return self._forward_reference(tokens)
+
+
+class AttentionValueHead(nn.Module):
+    """Cross-attention pooling value head over board square tokens."""
+
+    def __init__(self, channels: int, v_hid: int = 512, num_queries: int = 4,
+                 use_rmsnorm: bool = True):
+        super().__init__()
+        self.num_queries = num_queries
+        self.heads = 4 if channels % 4 == 0 else 1
+        self.head_dim = channels // self.heads
+        self.queries = nn.Parameter(torch.randn(1, num_queries, channels) * 0.02)
+        self.q_proj = nn.Linear(channels, channels, bias=False)
+        self.k_proj = nn.Linear(channels, channels, bias=False)
+        self.v_proj = nn.Linear(channels, channels, bias=False)
+        self.norm = _make_norm(num_queries * channels, use_rmsnorm)
+        self.fc1 = nn.Linear(num_queries * channels, v_hid)
+        self.fc2 = nn.Linear(v_hid, 3)
+
+    def forward(self, tokens: torch.Tensor) -> torch.Tensor:
+        B, S, C = tokens.shape
+        q = self.q_proj(self.queries.expand(B, -1, -1)).view(
+            B, self.num_queries, self.heads, self.head_dim).transpose(1, 2)
+        k = self.k_proj(tokens).view(B, S, self.heads, self.head_dim).transpose(1, 2)
+        v = self.v_proj(tokens).view(B, S, self.heads, self.head_dim).transpose(1, 2)
+        pooled = F.scaled_dot_product_attention(q, k, v).transpose(1, 2).flatten(1)
+        return self.fc2(F.mish(self.fc1(self.norm(pooled))))
+
+
+def reachable_normal_pairs(board_h: int = 8, board_w: int = 10):
+    """Normal move indices `from_sq * n_sq + to_sq` reachable by queen or knight."""
+    n_sq = board_h * board_w
+    out = []
+    for f in range(n_sq):
+        fr, fc = divmod(f, board_w)
+        for t in range(n_sq):
+            if f == t:
+                continue
+            tr, tc = divmod(t, board_w)
+            dr, dc = tr - fr, tc - fc
+            straight = dr == 0 or dc == 0 or abs(dr) == abs(dc)
+            knight = (abs(dr), abs(dc)) in ((1, 2), (2, 1))
+            if straight or knight:
+                out.append(f * n_sq + t)
+    return out
 
 
 def reachable_policy_indices(board_h: int = 8, board_w: int = 10):
@@ -488,17 +815,7 @@ def reachable_policy_indices(board_h: int = 8, board_w: int = 10):
     on the head, so they never fully learn it.
     """
     n_sq = board_h * board_w
-    out = []
-    for f in range(n_sq):
-        fr, fc = divmod(f, board_w)
-        for t in range(n_sq):
-            if f == t:
-                continue
-            dr, dc = divmod(t, board_w)[0] - fr, divmod(t, board_w)[1] - fc
-            straight = dr == 0 or dc == 0 or abs(dr) == abs(dc)
-            knight = (abs(dr), abs(dc)) in ((1, 2), (2, 1))
-            if straight or knight:
-                out.append(f * n_sq + t)
+    out = reachable_normal_pairs(board_h, board_w)
     for ff in range(board_w):
         for tf in range(board_w):
             if abs(ff - tf) <= 1:
@@ -506,6 +823,62 @@ def reachable_policy_indices(board_h: int = 8, board_w: int = 10):
                     out.append(n_sq * n_sq + (ff * board_w + tf)
                                * AttentionPolicyHead.N_PROMO + pc)
     return out
+
+
+def _shift_mask(mask: torch.Tensor, dr: int, df: int) -> torch.Tensor:
+    out = torch.zeros_like(mask)
+    B, H, W = mask.shape
+    sr0, sr1 = max(0, -dr), H - max(0, dr)
+    dr0, dr1 = max(0, dr), H - max(0, -dr)
+    sf0, sf1 = max(0, -df), W - max(0, df)
+    df0, df1 = max(0, df), W - max(0, -df)
+    if sr1 > sr0 and sf1 > sf0:
+        out[:, dr0:dr1, df0:df1] = mask[:, sr0:sr1, sf0:sf1]
+    return out
+
+
+def compute_attack_maps_gpu(boards: torch.Tensor) -> torch.Tensor:
+    """Exact canonical attack map (B, 2, 8, 10) matching Rust Board::attacks_by."""
+    occ = (boards[:, :16] > 0.5).any(dim=1)
+    empty = ~occ
+    out = []
+    for base, pawn_dr in ((0, 1), (8, -1)):
+        pawns = boards[:, base] > 0.5
+        att = _shift_mask(pawns, pawn_dr, 1) | _shift_mask(pawns, pawn_dr, -1)
+        kn = (boards[:, base + 1] > 0.5) | (boards[:, base + 5] > 0.5) | (boards[:, base + 6] > 0.5)
+        for dr, df in ((1, 2), (1, -2), (-1, 2), (-1, -2), (2, 1), (2, -1), (-2, 1), (-2, -1)):
+            att |= _shift_mask(kn, dr, df)
+        kg = boards[:, base + 7] > 0.5
+        for dr in (-1, 0, 1):
+            for df in (-1, 0, 1):
+                if dr != 0 or df != 0:
+                    att |= _shift_mask(kg, dr, df)
+        b_like = (boards[:, base + 2] > 0.5) | (boards[:, base + 5] > 0.5) | (boards[:, base + 4] > 0.5)
+        for dr, df in ((1, 1), (1, -1), (-1, 1), (-1, -1)):
+            cur = b_like
+            for _ in range(7):
+                nxt = _shift_mask(cur, dr, df)
+                att |= nxt
+                cur = nxt & empty
+        r_like = (boards[:, base + 3] > 0.5) | (boards[:, base + 6] > 0.5) | (boards[:, base + 4] > 0.5)
+        for dr, df in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+            cur = r_like
+            for _ in range(9):
+                nxt = _shift_mask(cur, dr, df)
+                att |= nxt
+                cur = nxt & empty
+        out.append(att)
+    return torch.stack(out, dim=1).to(torch.float32)
+
+
+def hl_gauss_targets(q: torch.Tensor, n_bins: int = 21, sigma: float = 0.12) -> torch.Tensor:
+    """HL-Gauss smoothed categorical value target over [-1, 1] (Farebrother 2024)."""
+    edges = torch.linspace(-1.0, 1.0, n_bins + 1, device=q.device, dtype=torch.float32)
+    q_c = q.float().clamp(-1.0, 1.0).unsqueeze(-1)
+    sqrt2_sig = sigma * (2.0 ** 0.5)
+    cdf = 0.5 * (1.0 + torch.erf((edges.unsqueeze(0) - q_c) / sqrt2_sig))
+    probs = (cdf[:, 1:] - cdf[:, :-1]).clamp_min(0.0)
+    return probs / probs.sum(dim=-1, keepdim=True).clamp_min(1e-8)
 
 
 class RestrictedPolicyHead(nn.Module):
@@ -678,7 +1051,22 @@ class CapablancaNet(nn.Module):
                  dca_k: int = 0,
                  res_block_type: str = "default",
                  global_pool_interval: int = 0,
-                 res_branch_zero_init: bool = False):
+                 res_branch_zero_init: bool = False,
+                 smolgen_mode: str = "dense",
+                 ray_scan: bool = False,
+                 attn_value_head: bool = False,
+                 kv_heads: int = 0,
+                 ffn_mult_schedule: str = "",
+                 interleave_conv: bool = False,
+                 loop_blocks: int = 0,
+                 early_exit_layer: int = 0,
+                 enable_attack_head: bool = False,
+                 enable_hl_gauss_value: bool = False,
+                 enable_q_head: bool = False,
+                 canon_layers: bool = False,
+                 enable_optimistic_policy: bool = False,
+                 enable_value_error_head: bool = False,
+                 enable_mtp: bool = False):
         super().__init__()
         if res_block_type not in ("default", "bottleneck"):
             raise ValueError("res_block_type must be 'default' or 'bottleneck'")
@@ -692,6 +1080,18 @@ class CapablancaNet(nn.Module):
             raise ValueError("dca_k requires at least one transformer block")
         if dca_k > 0 and (hyper_streams > 0 or value_residual):
             raise ValueError("dca_k is mutually exclusive with hyper_streams and value_residual")
+        if smolgen_mode not in ("dense", "reachable", "lowrank"):
+            raise ValueError("smolgen_mode must be 'dense', 'reachable', or 'lowrank'")
+        if ffn_mult_schedule not in ("", "pyramid"):
+            raise ValueError("ffn_mult_schedule must be '' or 'pyramid'")
+        if kv_heads < 0 or (kv_heads > 0 and num_transformer_blocks > 0 and transformer_heads % kv_heads != 0):
+            raise ValueError("kv_heads must be 0 or divide transformer_heads")
+        if loop_blocks < 0 or (loop_blocks > 0 and (num_transformer_blocks <= 0 or loop_blocks >= num_transformer_blocks or num_transformer_blocks % loop_blocks != 0 or dca_k > 0 or hyper_streams > 0 or ffn_mult_schedule != "")):
+            raise ValueError("loop_blocks must divide num_transformer_blocks and be incompatible with dca/hyper/pyramid")
+        if interleave_conv and (num_res_blocks <= 0 or num_transformer_blocks <= 0 or dca_k > 0 or hyper_streams > 0 or loop_blocks > 0):
+            raise ValueError("interleave_conv requires Res+TB blocks without dca/hyper/loop_blocks")
+        if early_exit_layer < 0 or (early_exit_layer > 0 and (early_exit_layer >= num_transformer_blocks or dca_k > 0 or hyper_streams > 0 or interleave_conv)):
+            raise ValueError("early_exit_layer must be in [1, num_transformer_blocks-1] without dca/hyper/interleave")
         self.num_channels = num_channels
         self.num_res_blocks = num_res_blocks
         self.transformer_heads = transformer_heads
@@ -717,6 +1117,22 @@ class CapablancaNet(nn.Module):
         self.res_block_type = res_block_type
         self.global_pool_interval = global_pool_interval
         self.res_branch_zero_init = res_branch_zero_init
+        self.smolgen_mode = smolgen_mode
+        self.ray_scan = ray_scan
+        self.attn_value_head = attn_value_head
+        self.kv_heads = kv_heads
+        self.ffn_mult_schedule = ffn_mult_schedule
+        self.interleave_conv = interleave_conv
+        self.loop_blocks = loop_blocks
+        self.early_exit_layer = early_exit_layer
+        self.enable_attack_head = enable_attack_head
+        self.enable_hl_gauss_value = enable_hl_gauss_value
+        self.enable_q_head = enable_q_head
+        self.canon_layers = canon_layers
+        self.enable_optimistic_policy = enable_optimistic_policy
+        self.enable_value_error_head = enable_value_error_head
+        self.enable_mtp = enable_mtp
+        self.policy_optimism = 0.0
 
         # ── Piece embedding (BT3 trick) ─────────────────────────────────────────
         # Per-square linear projection of the newest 16 piece planes (8 our +
@@ -745,6 +1161,12 @@ class CapablancaNet(nn.Module):
                 blocks.append(ResBlock(num_channels, global_mix=global_mix))
         self.res_blocks = nn.ModuleList(blocks)
 
+        if ray_scan:
+            self.ray_blocks = nn.ModuleList([
+                ChessRayMix(num_channels, self.BOARD_H, self.BOARD_W, use_rmsnorm=True),
+                ChessRayMix(num_channels, self.BOARD_H, self.BOARD_W, use_rmsnorm=True),
+            ])
+
         # ── Transformer head with RPB (LC0 BT3+ inspired) ───────────────────────
         # Global attention: any two squares connect in one step (useful for
         # the Archbishop and Chancellor hybrid geometry). Per-block RPB is
@@ -752,14 +1174,25 @@ class CapablancaNet(nn.Module):
         if num_transformer_blocks > 0:
             assert num_channels % transformer_heads == 0, \
                 f"num_channels={num_channels} must be divisible by transformer_heads={transformer_heads}"
-            # Smolgen projection (gen → 80×80) — the expensive part, one instance for
-            # all blocks. Zero init: starts as if there were no smolgen.
+            # Smolgen projection (gen → 80×80 / reachable / lowrank) — shared by all blocks.
             if smolgen_dim > 0:
                 n_sq = self.BOARD_H * self.BOARD_W
-                self.smolgen_shared = nn.Linear(smolgen_dim, n_sq * n_sq, bias=False)
+                if smolgen_mode == "reachable":
+                    sg_out = len(reachable_normal_pairs(self.BOARD_H, self.BOARD_W))
+                elif smolgen_mode == "lowrank":
+                    sg_out = 2 * n_sq * 16
+                else:
+                    sg_out = n_sq * n_sq
+                self.smolgen_shared = nn.Linear(smolgen_dim, sg_out, bias=False)
                 nn.init.zeros_(self.smolgen_shared.weight)
+            n_unique_tb = loop_blocks if loop_blocks > 0 else num_transformer_blocks
+            def _tb_ffn_mult(idx: int) -> int:
+                if ffn_mult_schedule == "pyramid" and idx < num_transformer_blocks // 2:
+                    return max(2, ffn_mult // 2)
+                return ffn_mult
             self.transformer_blocks = nn.ModuleList([
-                TransformerBlock(num_channels, heads=transformer_heads, ffn_mult=ffn_mult,
+                TransformerBlock(num_channels, heads=transformer_heads,
+                                 ffn_mult=_tb_ffn_mult(i),
                                  board_h=self.BOARD_H, board_w=self.BOARD_W,
                                  qkv_bias=qkv_bias, use_rmsnorm=use_rmsnorm,
                                  qk_norm=qk_norm, swiglu=swiglu,
@@ -767,14 +1200,32 @@ class CapablancaNet(nn.Module):
                                  hyper_streams=hyper_streams,
                                  gated_attention=gated_attention,
                                  dca_num_layers=(min(dca_k + 2, i + 1) if dca_k > 0 else 0),
+                                 kv_heads=kv_heads,
+                                 canon_layers=canon_layers,
                                  smolgen=(Smolgen(num_channels, transformer_heads,
                                                   self.BOARD_H * self.BOARD_W,
                                                   self.smolgen_shared,
                                                   gen=smolgen_dim,
-                                                  use_rmsnorm=use_rmsnorm)
+                                                  use_rmsnorm=use_rmsnorm,
+                                                  mode=smolgen_mode,
+                                                  board_h=self.BOARD_H,
+                                                  board_w=self.BOARD_W)
                                           if smolgen_dim > 0 else None))
-                for i in range(num_transformer_blocks)
+                for i in range(n_unique_tb)
             ])
+            if loop_blocks > 0:
+                n_loops = num_transformer_blocks // loop_blocks
+                self.register_buffer("loop_total_steps", torch.tensor(num_transformer_blocks, dtype=torch.long))
+                self.loop_step_embed = nn.Parameter(torch.zeros(n_loops, 1, 1, num_channels))
+                self.loop_in_gate = nn.Parameter(torch.zeros(n_loops, 1, 1, num_channels))
+            if interleave_conv:
+                self.register_buffer("interleave_conv_flag", torch.tensor(1, dtype=torch.int8))
+            if early_exit_layer > 0:
+                self.register_buffer("early_exit_idx", torch.tensor(early_exit_layer, dtype=torch.long))
+                self.early_policy_head = AttentionPolicyHead(
+                    num_channels, board_h=self.BOARD_H, board_w=self.BOARD_W)
+                self.early_value_head = AttentionValueHead(
+                    num_channels, v_hid=256, use_rmsnorm=use_rmsnorm)
             if dca_k > 0:
                 self.register_buffer("dca_arch_k", torch.tensor(dca_k, dtype=torch.long))
                 self.dca_final_grn = GRNv3(
@@ -818,15 +1269,19 @@ class CapablancaNet(nn.Module):
         # separates "sharp" from "dead draw" and trains more stably than a
         # scalar tanh with MSE.
         v_ch, v_hid = (32, 512) if wide_value else (8, 256)
-        self.value_head = nn.Sequential(
-            nn.Conv2d(num_channels, v_ch, kernel_size=1, bias=False),
-            nn.GroupNorm(_gn_groups(v_ch), v_ch),
-            nn.Mish(inplace=True),
-            nn.Flatten(),
-            nn.Linear(v_ch * self.BOARD_H * self.BOARD_W, v_hid),
-            nn.Mish(inplace=True),
-            nn.Linear(v_hid, 3),   # [Win, Draw, Loss] logits
-        )
+        if attn_value_head:
+            self.value_head = AttentionValueHead(
+                num_channels, v_hid=v_hid, use_rmsnorm=use_rmsnorm)
+        else:
+            self.value_head = nn.Sequential(
+                nn.Conv2d(num_channels, v_ch, kernel_size=1, bias=False),
+                nn.GroupNorm(_gn_groups(v_ch), v_ch),
+                nn.Mish(inplace=True),
+                nn.Flatten(),
+                nn.Linear(v_ch * self.BOARD_H * self.BOARD_W, v_hid),
+                nn.Mish(inplace=True),
+                nn.Linear(v_hid, 3),   # [Win, Draw, Loss] logits
+            )
 
         # ── Moves-Left Head (LC0 MLH) ─────────────────────────────────────────────
         # Remaining half-moves / MLH_PLY_NORM; MCTS uses it to prefer shorter
@@ -870,6 +1325,33 @@ class CapablancaNet(nn.Module):
                 torch.zeros(1, self.BOARD_H * self.BOARD_W, num_channels))
             nn.init.normal_(self.pos_embed, std=0.02)
 
+        if enable_attack_head:
+            self.attack_head = nn.Conv2d(num_channels, 2, kernel_size=1)
+        if enable_hl_gauss_value:
+            self.hl_gauss_head = nn.Sequential(
+                nn.Linear(num_channels, max(16, num_channels // 2)),
+                nn.Mish(inplace=True),
+                nn.Linear(max(16, num_channels // 2), 21),
+            )
+        if enable_q_head:
+            self.q_head = AttentionPolicyHead(
+                num_channels, d_head=64, d_promo=32,
+                board_h=self.BOARD_H, board_w=self.BOARD_W)
+        if enable_optimistic_policy:
+            self.opt_policy_head = AttentionPolicyHead(
+                num_channels, board_h=self.BOARD_H, board_w=self.BOARD_W)
+        if enable_value_error_head:
+            self.value_error_head = nn.Sequential(
+                nn.Linear(num_channels, 64),
+                nn.Mish(inplace=True),
+                nn.Linear(64, 1),
+            )
+        if enable_mtp:
+            self.mtp_head = MultiPlyHead(
+                num_channels, board_h=self.BOARD_H, board_w=self.BOARD_W,
+                use_rmsnorm=use_rmsnorm,
+            )
+
         self._init_weights()
 
     def _init_weights(self):
@@ -889,7 +1371,7 @@ class CapablancaNet(nn.Module):
         self._init_policy_like(self.policy_head)
 
         # Value head final Linear: gain=0.01 → logits ≈ 0 → WDL starts at 1/3 each.
-        value_linear = list(self.value_head.children())[-1]
+        value_linear = self.value_head.fc2 if isinstance(self.value_head, AttentionValueHead) else list(self.value_head.children())[-1]
         if isinstance(value_linear, nn.Linear):
             nn.init.xavier_uniform_(value_linear.weight, gain=0.01)
             nn.init.zeros_(value_linear.bias)
@@ -932,6 +1414,57 @@ class CapablancaNet(nn.Module):
                 nn.init.zeros_(norm.weight)
                 nn.init.zeros_(norm.bias)
 
+        if self.ray_scan:
+            for rb in self.ray_blocks:
+                nn.init.constant_(rb.gate_proj.bias, 1.0)
+                nn.init.zeros_(rb.out_proj.weight)
+                nn.init.zeros_(rb.out_proj.bias)
+
+        if self.early_exit_layer > 0:
+            self._init_policy_like(self.early_policy_head)
+            nn.init.xavier_uniform_(self.early_value_head.fc2.weight, gain=0.01)
+            nn.init.zeros_(self.early_value_head.fc2.bias)
+
+        if self.enable_q_head:
+            self._init_policy_like(self.q_head)
+
+        if self.enable_hl_gauss_value:
+            last_hl = self.hl_gauss_head[-1]
+            nn.init.xavier_uniform_(last_hl.weight, gain=0.01)
+            nn.init.zeros_(last_hl.bias)
+
+        if self.canon_layers and self.num_transformer_blocks > 0:
+            for block in self.transformer_blocks:
+                nn.init.zeros_(block.canon_attn.conv.weight)
+                nn.init.zeros_(block.canon_attn.conv.bias)
+                nn.init.zeros_(block.canon_ffn.conv.weight)
+                nn.init.zeros_(block.canon_ffn.conv.bias)
+
+        if self.enable_optimistic_policy:
+            for lin in (self.opt_policy_head.q_proj, self.opt_policy_head.promo_q):
+                nn.init.xavier_uniform_(lin.weight, gain=0.1)
+                nn.init.zeros_(lin.bias)
+            for lin in (self.opt_policy_head.k_proj, self.opt_policy_head.promo_k):
+                nn.init.zeros_(lin.weight)
+                nn.init.zeros_(lin.bias)
+
+        if self.enable_value_error_head:
+            nn.init.zeros_(self.value_error_head[-1].weight)
+            nn.init.constant_(self.value_error_head[-1].bias, -2.0)
+
+        if self.enable_mtp:
+            self._init_policy_like(self.mtp_head.head1)
+            self._init_policy_like(self.mtp_head.head2)
+            for step in (self.mtp_head.step1, self.mtp_head.step2):
+                nn.init.zeros_(step.in_proj.weight)
+                with torch.no_grad():
+                    step.in_proj.weight[:, :self.num_channels].copy_(
+                        torch.eye(self.num_channels))
+                nn.init.zeros_(step.dw_conv.weight)
+                nn.init.zeros_(step.dw_conv.bias)
+                nn.init.zeros_(step.ffn.w_out.weight)
+                nn.init.zeros_(step.ffn.w_out.bias)
+
     @staticmethod
     def _init_policy_like(head):
         if isinstance(head, AttentionPolicyHead):
@@ -966,7 +1499,194 @@ class CapablancaNet(nn.Module):
         parts.extend(recent)
         return self.dca_final_grn(torch.stack(parts))[0]
 
-    def forward(self, x: torch.Tensor):
+    def _apply_ray_block(self, rb: nn.Module, x: torch.Tensor) -> torch.Tensor:
+        B, C, H, W = x.shape
+        tok = rb(x.flatten(2).transpose(1, 2).contiguous())
+        return tok.transpose(1, 2).contiguous().view(B, C, H, W)
+
+    def _forward_interleaved(self, x: torch.Tensor):
+        B, C, H, W = x.shape
+        R = len(self.res_blocks)
+        T = len(self.transformer_blocks)
+        schedule = []
+        ri = ti = 0
+        for _ in range(R + T):
+            if ri < R and (ti == T or (ri + 1) * T <= (ti + 1) * R):
+                schedule.append(("res", ri))
+                ri += 1
+            else:
+                schedule.append(("tb", ti))
+                ti += 1
+        tokens = None
+        in_tokens = False
+        added_pos = False
+        v_first = None
+        n_reg = self.num_registers
+        mid_res = R // 2 - 1
+        for kind, idx in schedule:
+            if kind == "res":
+                if in_tokens:
+                    tok_board = tokens[:, n_reg:] if n_reg > 0 else tokens
+                    x = tok_board.contiguous().transpose(1, 2).contiguous().view(B, C, H, W)
+                    in_tokens = False
+                x = self.res_blocks[idx](x)
+                if self.ray_scan:
+                    if R >= 2 and idx == mid_res:
+                        x = self._apply_ray_block(self.ray_blocks[0], x)
+                    elif idx == R - 1:
+                        x = self._apply_ray_block(self.ray_blocks[1], x)
+            else:
+                if not in_tokens:
+                    board_tok = x.flatten(2).transpose(1, 2).contiguous()
+                    if not added_pos and self.abs_pos_embed:
+                        board_tok = board_tok + self.pos_embed
+                        added_pos = True
+                    if n_reg > 0:
+                        reg_tok = self.registers.expand(B, -1, -1) if tokens is None else tokens[:, :n_reg]
+                        tokens = torch.cat([reg_tok, board_tok], dim=1)
+                    else:
+                        tokens = board_tok
+                    in_tokens = True
+                tokens, v = self.transformer_blocks[idx](tokens, v_first)
+                if v_first is None:
+                    v_first = v
+        if in_tokens:
+            if n_reg > 0:
+                tokens = tokens[:, n_reg:]
+            tokens = tokens.contiguous()
+            x = tokens.transpose(1, 2).contiguous().view(B, C, H, W)
+        return x, tokens
+
+    def _forward_impl(self, x: torch.Tensor, exit_early: bool = False,
+                      return_aux: bool = False, return_value_err: bool = False,
+                      return_q_move: bool = False):
+        # Optional piece embedding: project the 16 current-position piece planes
+        # per-square to piece_embed_dim and concatenate with the raw input.
+        if self.piece_embed_dim > 0:
+            pieces = x[:, :16].permute(0, 2, 3, 1).contiguous()
+            emb = self.piece_embed(pieces)
+            emb = emb.permute(0, 3, 1, 2).contiguous()
+            x = torch.cat([x, emb], dim=1)
+
+        x = self.input_conv(x)
+        aux = {} if return_aux else None
+
+        if self.interleave_conv:
+            x, tokens = self._forward_interleaved(x)
+        else:
+            n_res = len(self.res_blocks)
+            if self.ray_scan and n_res < 2:
+                x = self._apply_ray_block(self.ray_blocks[0], x)
+            for idx_r, block in enumerate(self.res_blocks):
+                x = block(x)
+                if self.ray_scan and n_res >= 2 and idx_r == (n_res // 2 - 1):
+                    x = self._apply_ray_block(self.ray_blocks[0], x)
+
+            B, C, H, W = x.shape
+            tokens = None
+            if len(self.transformer_blocks) > 0:
+                tokens = x.flatten(2).transpose(1, 2).contiguous()
+                if self.ray_scan:
+                    tokens = self.ray_blocks[1](tokens)
+                if self.abs_pos_embed:
+                    tokens = tokens + self.pos_embed
+                n_reg = self.num_registers
+                if n_reg > 0:
+                    tokens = torch.cat([self.registers.expand(B, -1, -1), tokens], dim=1)
+                if self.dca_k > 0:
+                    tokens = self._forward_dca(tokens)
+                else:
+                    if self.hyper_streams > 0:
+                        tokens = tokens.unsqueeze(2).expand(
+                            -1, -1, self.hyper_streams, -1).contiguous()
+                    v_first = None
+                    if self.loop_blocks > 0:
+                        n_loops = self.num_transformer_blocks // self.loop_blocks
+                        x0 = tokens
+                        step_idx = 0
+                        for loop_i in range(n_loops):
+                            tokens = tokens + self.loop_step_embed[loop_i] + self.loop_in_gate[loop_i] * x0
+                            for tb in self.transformer_blocks:
+                                tokens, v = tb(tokens, v_first)
+                                if v_first is None:
+                                    v_first = v
+                                step_idx += 1
+                                if self.early_exit_layer > 0 and step_idx == self.early_exit_layer:
+                                    tok_e = (tokens[:, n_reg:] if n_reg > 0 else tokens).contiguous()
+                                    if exit_early:
+                                        return self.early_policy_head(tok_e), self.early_value_head(tok_e), None, None
+                                    if return_aux:
+                                        aux["early_policy"] = self.early_policy_head(tok_e)
+                                        aux["early_wdl"] = self.early_value_head(tok_e)
+                    else:
+                        for idx_tb, tb in enumerate(self.transformer_blocks):
+                            tokens, v = tb(tokens, v_first)
+                            if v_first is None:
+                                v_first = v
+                            if self.early_exit_layer > 0 and (idx_tb + 1) == self.early_exit_layer:
+                                tok_e = (tokens[:, n_reg:] if n_reg > 0 else tokens).contiguous()
+                                if exit_early:
+                                    return self.early_policy_head(tok_e), self.early_value_head(tok_e), None, None
+                                if return_aux:
+                                    aux["early_policy"] = self.early_policy_head(tok_e)
+                                    aux["early_wdl"] = self.early_value_head(tok_e)
+                    if self.hyper_streams > 0:
+                        w = torch.softmax(self.hc_out, dim=0).view(1, 1, -1, 1)
+                        tokens = (tokens * w).sum(dim=2)
+                if n_reg > 0:
+                    tokens = tokens[:, n_reg:]
+                tokens = tokens.contiguous()
+                x = tokens.transpose(1, 2).contiguous().view(B, C, H, W)
+            elif self.ray_scan:
+                x = self._apply_ray_block(self.ray_blocks[1], x)
+
+        if (self.attn_policy or self.attn_value_head or self.enable_q_head
+                or self.enable_optimistic_policy or (return_aux and self.enable_mtp)) and tokens is None:
+            tokens = x.flatten(2).transpose(1, 2).contiguous()
+
+        base_policy = self.policy_head(tokens if self.attn_policy else x)
+        opt_delta = None
+        if self.enable_optimistic_policy and (return_aux or (not self.training and self.policy_optimism != 0.0)):
+            opt_delta = self.opt_policy_head(tokens)
+        policy = (
+            base_policy + self.policy_optimism * opt_delta
+            if (opt_delta is not None and not self.training and self.policy_optimism != 0.0)
+            else base_policy
+        )
+        wdl_logits = self.value_head(tokens if self.attn_value_head else x)
+        mlh_raw = self.mlh_head(x) if self.enable_mlh else None
+        if self.enable_future and self.training:
+            future = self.future_head(tokens if self.attn_policy else x)
+        else:
+            future = None
+        if not return_aux:
+            if return_q_move:
+                verr = (self.value_error_head(x.mean(dim=(2, 3)))
+                        if (return_value_err and self.enable_value_error_head) else None)
+                qm = self.q_head(tokens) if self.enable_q_head else None
+                return policy, wdl_logits, mlh_raw, future, {"q_move": qm, "value_err": verr}
+            if return_value_err:
+                verr = (self.value_error_head(x.mean(dim=(2, 3)))
+                        if self.enable_value_error_head else None)
+                return policy, wdl_logits, mlh_raw, future, verr
+            return policy, wdl_logits, mlh_raw, future
+        if self.enable_attack_head:
+            aux["attack"] = self.attack_head(x)
+        if self.enable_hl_gauss_value:
+            aux["hl_gauss"] = self.hl_gauss_head(x.mean(dim=(2, 3)))
+        if self.enable_q_head:
+            aux["q_move"] = self.q_head(tokens)
+        if self.enable_optimistic_policy and opt_delta is not None:
+            aux["opt_policy"] = base_policy + opt_delta
+        if self.enable_value_error_head:
+            aux["value_err"] = self.value_error_head(x.mean(dim=(2, 3)))
+        if self.enable_mtp:
+            aux["mtp_tokens"] = tokens
+        return policy, wdl_logits, mlh_raw, future, aux
+
+    def forward(self, x: torch.Tensor, exit_early: bool = False,
+                return_aux: bool = False, return_value_err: bool = False,
+                return_q_move: bool = False):
         """
         Args:
             x: (batch, 139, 8, 10) float tensor (8 history × 17 + 3 meta)
@@ -977,69 +1697,14 @@ class CapablancaNet(nn.Module):
             future_logits: (batch, 7000)  — training-mode raw logits for move at k+2
                             (None if enable_future=False or the net is in eval mode)
         """
-        # Optional piece embedding: project the 16 current-position piece planes
-        # per-square to piece_embed_dim and concatenate with the raw input.
-        if self.piece_embed_dim > 0:
-            # x is (B, 139, 8, 10). Take planes 0..15 (current our + their),
-            # move to (B, 8, 10, 16), project to (B, 8, 10, E), put back.
-            pieces = x[:, :16].permute(0, 2, 3, 1).contiguous()       # (B, 8, 10, 16)
-            emb = self.piece_embed(pieces)                            # (B, 8, 10, E)
-            emb = emb.permute(0, 3, 1, 2).contiguous()                # (B, E, 8, 10)
-            x = torch.cat([x, emb], dim=1)                            # (B, 139+E, 8, 10)
+        return self._forward_impl(
+            x, exit_early=exit_early, return_aux=return_aux,
+            return_value_err=return_value_err, return_q_move=return_q_move,
+        )
 
-        x = self.input_conv(x)
-        for block in self.res_blocks:
-            x = block(x)
-
-        # Transformer "head": (B, C, 8, 10) → (B, 80, C) → blocks → back.
-        B, C, H, W = x.shape
-        tokens = None
-        if len(self.transformer_blocks) > 0:
-            tokens = x.flatten(2).transpose(1, 2).contiguous()  # (B, 80, C)
-            if self.abs_pos_embed:
-                tokens = tokens + self.pos_embed
-            n_reg = self.num_registers
-            if n_reg > 0:
-                # Registers ride along through the blocks, then are dropped —
-                # they exist only to give attention somewhere to park global
-                # state that is not tied to a board square.
-                tokens = torch.cat([self.registers.expand(B, -1, -1), tokens], dim=1)
-            if self.dca_k > 0:
-                tokens = self._forward_dca(tokens)
-            else:
-                if self.hyper_streams > 0:
-                    # Widen: every stream starts as a copy, so the stack begins
-                    # exactly equivalent to a single-stream residual.
-                    tokens = tokens.unsqueeze(2).expand(
-                        -1, -1, self.hyper_streams, -1).contiguous()
-                v_first = None
-                for tb in self.transformer_blocks:
-                    # v_first stays the FIRST block's values for the whole stack —
-                    # that is the point of ResFormer, not a running previous-layer V.
-                    tokens, v = tb(tokens, v_first)
-                    if v_first is None:
-                        v_first = v
-                if self.hyper_streams > 0:
-                    w = torch.softmax(self.hc_out, dim=0).view(1, 1, -1, 1)
-                    tokens = (tokens * w).sum(dim=2)
-            if n_reg > 0:
-                tokens = tokens[:, n_reg:]
-            tokens = tokens.contiguous()
-            x = tokens.transpose(1, 2).contiguous().view(B, C, H, W)
-
-        if self.attn_policy and tokens is None:
-            # Pure-ResNet trunk (no transformer blocks): the bilinear head still
-            # wants per-square tokens, so read them straight off the feature map.
-            tokens = x.flatten(2).transpose(1, 2).contiguous()
-
-        policy     = self.policy_head(tokens if self.attn_policy else x)
-        wdl_logits = self.value_head(x)
-        mlh_raw    = self.mlh_head(x) if self.enable_mlh else None
-        if self.enable_future and self.training:
-            future = self.future_head(tokens if self.attn_policy else x)
-        else:
-            future = None
-        return policy, wdl_logits, mlh_raw, future
+    def forward_with_aux(self, x: torch.Tensor):
+        """Training forward returning (policy, wdl_logits, mlh_raw, future, aux_dict)."""
+        return self.forward(x, exit_early=False, return_aux=True)
 
     def inference(self, x: torch.Tensor):
         """
@@ -1084,9 +1749,29 @@ def describe_arch(net) -> str:
         ("restricted-policy", "restricted_policy", False),
         ("abs-pos", "abs_pos_embed", False),
         ("wide-value", "wide_value", False),
+        ("ray-scan", "ray_scan", False),
+        ("attn-value", "attn_value_head", False),
+        ("interleave", "interleave_conv", False),
+        ("attack-head", "enable_attack_head", False),
+        ("hl-gauss", "enable_hl_gauss_value", False),
+        ("q-head", "enable_q_head", False),
+        ("canon", "canon_layers", False),
+        ("opt-policy", "enable_optimistic_policy", False),
+        ("val-err", "enable_value_error_head", False),
+        ("mtp", "enable_mtp", False),
     ):
         if getattr(net, attr, default) != default:
             opts.append(name)
+    if getattr(net, "smolgen_mode", "dense") != "dense":
+        opts.append(f"smolgen-{net.smolgen_mode}")
+    if getattr(net, "kv_heads", 0):
+        opts.append(f"gqa={net.kv_heads}")
+    if getattr(net, "ffn_mult_schedule", ""):
+        opts.append(f"ffn-{net.ffn_mult_schedule}")
+    if getattr(net, "loop_blocks", 0):
+        opts.append(f"loop={net.loop_blocks}")
+    if getattr(net, "early_exit_layer", 0):
+        opts.append(f"early-exit={net.early_exit_layer}")
     if getattr(net, "ffn_mult", 2) != 2:
         opts.append(f"ffn×{net.ffn_mult}")
     for name, attr in (("registers", "num_registers"),
@@ -1124,7 +1809,13 @@ def build_net_from_state_dict(raw_sd: dict):
                      and "bias" not in k), None)
     ch = sd[stem_key].shape[0] if stem_key else 128
     bl = sum(1 for k in sd if "res_blocks" in k and k.endswith("conv1.weight"))
-    tb = len({k.split(".")[1] for k in sd if k.startswith("transformer_blocks.")})
+    tb_unique = len({k.split(".")[1] for k in sd if k.startswith("transformer_blocks.")})
+    if "loop_total_steps" in sd:
+        tb = int(sd["loop_total_steps"].item())
+        loop_blocks = tb_unique
+    else:
+        tb = tb_unique
+        loop_blocks = 0
     rpb = sd.get("transformer_blocks.0.attn.rpb.bias_table")
     heads = rpb.shape[0] if rpb is not None else 8
     enable_mlh    = any(k.startswith("mlh_head.")    for k in sd)
@@ -1157,17 +1848,55 @@ def build_net_from_state_dict(raw_sd: dict):
     global_pool_interval = min(pool_indices) + 1 if pool_indices else 0
     sg = sd.get("smolgen_shared.weight")
     smolgen_dim = sg.shape[1] if sg is not None else 0
-    abs_pos_embed = "pos_embed" in sd
-    vw = sd.get("value_head.4.weight")
-    wide_value = vw is not None and vw.shape[0] == 512
-    fw = sd.get("transformer_blocks.0.ffn.w_in.weight")
-    if fw is not None:
-        # SwiGLU: w_in = (2*hidden, d), hidden = d*mult*2/3
-        ffn_mult = max(1, round(fw.shape[0] / 2 * 3 / (2 * ch)))
+    if sg is not None:
+        if sg.shape[0] == len(reachable_normal_pairs()):
+            smolgen_mode = "reachable"
+        elif sg.shape[0] == 2 * 80 * 16:
+            smolgen_mode = "lowrank"
+        else:
+            smolgen_mode = "dense"
     else:
-        # Plain FFN: ffn.0 = (d*mult, d).
-        fw = sd.get("transformer_blocks.0.ffn.0.weight")
-        ffn_mult = max(1, fw.shape[0] // ch) if fw is not None else 2
+        smolgen_mode = "dense"
+    abs_pos_embed = "pos_embed" in sd
+    attn_value_head = "value_head.queries" in sd
+    if attn_value_head:
+        vh_fc = sd.get("value_head.fc1.weight")
+        wide_value = vh_fc is not None and vh_fc.shape[0] == 512
+    else:
+        vw = sd.get("value_head.4.weight")
+        wide_value = vw is not None and vw.shape[0] == 512
+    qkv_w = sd.get("transformer_blocks.0.attn.qkv.weight")
+    if qkv_w is not None and qkv_w.shape[0] != 3 * ch:
+        hd = max(1, ch // heads)
+        kv_heads = max(1, (qkv_w.shape[0] - ch) // (2 * hd))
+    else:
+        kv_heads = 0
+
+    def _infer_ffn_mult(block_i: int) -> int:
+        f_w = sd.get(f"transformer_blocks.{block_i}.ffn.w_in.weight")
+        if f_w is not None:
+            return max(1, round(f_w.shape[0] / 2 * 3 / (2 * ch)))
+        f_w = sd.get(f"transformer_blocks.{block_i}.ffn.0.weight")
+        return max(1, f_w.shape[0] // ch) if f_w is not None else 2
+
+    if tb_unique >= 2:
+        m0 = _infer_ffn_mult(0)
+        mlast = _infer_ffn_mult(tb_unique - 1)
+        ffn_mult = mlast
+        ffn_mult_schedule = "pyramid" if m0 < mlast else ""
+    else:
+        ffn_mult = _infer_ffn_mult(0)
+        ffn_mult_schedule = ""
+    ray_scan = "ray_blocks.0.out_proj.weight" in sd
+    interleave_conv = "interleave_conv_flag" in sd
+    early_exit_layer = int(sd["early_exit_idx"].item()) if "early_exit_idx" in sd else 0
+    enable_attack_head = "attack_head.weight" in sd
+    enable_hl_gauss_value = "hl_gauss_head.0.weight" in sd
+    enable_q_head = "q_head.q_proj.weight" in sd
+    canon_layers = "transformer_blocks.0.canon_attn.conv.weight" in sd
+    enable_optimistic_policy = "opt_policy_head.q_proj.weight" in sd
+    enable_value_error_head = "value_error_head.0.weight" in sd
+    enable_mtp = "mtp_head.head1.q_proj.weight" in sd
     net = CapablancaNet(smolgen_dim=smolgen_dim,
                         num_channels=ch, num_res_blocks=bl,
                         num_transformer_blocks=tb, transformer_heads=heads,
@@ -1183,8 +1912,23 @@ def build_net_from_state_dict(raw_sd: dict):
                         restricted_policy=restricted_policy,
                         abs_pos_embed=abs_pos_embed,
                         wide_value=wide_value, ffn_mult=ffn_mult,
-                         res_block_type=res_block_type,
-                         global_pool_interval=global_pool_interval)
+                        res_block_type=res_block_type,
+                        global_pool_interval=global_pool_interval,
+                        smolgen_mode=smolgen_mode,
+                        ray_scan=ray_scan,
+                        attn_value_head=attn_value_head,
+                        kv_heads=kv_heads,
+                        ffn_mult_schedule=ffn_mult_schedule,
+                        interleave_conv=interleave_conv,
+                        loop_blocks=loop_blocks,
+                        early_exit_layer=early_exit_layer,
+                        enable_attack_head=enable_attack_head,
+                        enable_hl_gauss_value=enable_hl_gauss_value,
+                        enable_q_head=enable_q_head,
+                        canon_layers=canon_layers,
+                        enable_optimistic_policy=enable_optimistic_policy,
+                        enable_value_error_head=enable_value_error_head,
+                        enable_mtp=enable_mtp)
     target = net.state_dict()
     # The arch is inferred FROM this state_dict, so drops should be ~empty; a
     # real drop is a mismatch to surface (those weights stay default-initialised).

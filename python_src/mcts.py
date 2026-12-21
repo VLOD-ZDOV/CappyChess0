@@ -109,7 +109,8 @@ class UltraFastMCTS:
                  rust_c_puct: float = None, trt_inference: bool = False,
                  rust_fpu: float = None, policy_temp: float = 1.0,
                  dirichlet_eps: float = None, disable_early_stop: bool = False,
-                 forced_playouts_k: float = 0.0, rust_eval_cache_size: int = 0):
+                 forced_playouts_k: float = 0.0, rust_eval_cache_size: int = 0,
+                 value_err_weight_power: float = 0.0, q_fpu_weight: float = 0.0):
         # compile_mode: None, 'default', 'reduce-overhead', 'max-autotune'.
         # 'reduce-overhead' (CUDA graphs) crashes on Blackwell — do not use.
         #
@@ -151,6 +152,15 @@ class UltraFastMCTS:
         # BLUR an over-sharp policy; here the case is the opposite — the policy is
         # smeared, so the temperature must be BELOW one.
         self._policy_temp = float(policy_temp)
+        self._value_err_power = max(0.0, float(value_err_weight_power))
+        self._q_fpu_weight = max(0.0, min(1.0, float(q_fpu_weight)))
+        raw_net_q = net._orig_mod if hasattr(net, '_orig_mod') else net
+        self._use_q_move = (
+            self._q_fpu_weight > 0.0
+            and bool(getattr(raw_net_q, "enable_q_head", False))
+            and not self._trt
+        )
+        self._last_q_move = None
         self._dirichlet_eps = None if dirichlet_eps is None else float(dirichlet_eps)
         if self._dirichlet_eps is not None and not 0.0 <= self._dirichlet_eps <= 1.0:
             raise ValueError("dirichlet_eps must be in [0, 1]")
@@ -169,6 +179,10 @@ class UltraFastMCTS:
         # a ready engine anyway, and warming up the thing costs a minute per iteration.
         if self._compile_mode is not None and hasattr(torch, 'compile'):
             try:
+                if hasattr(torch, "_dynamo") and hasattr(torch._dynamo, "config"):
+                    torch._dynamo.config.recompile_limit = max(
+                        int(getattr(torch._dynamo.config, "recompile_limit", 64)), 128
+                    )
                 # dynamic=False: shapes are bucketed, so compile sees a bounded
                 # set of static shapes and can optimize them aggressively.
                 self.net = torch.compile(self.net, mode=self._compile_mode, dynamic=False)
@@ -178,7 +192,7 @@ class UltraFastMCTS:
 
         # Pinned BF16 (FP16 for TRT) buffer only with CUDA: on CPU pin_memory
         # raises and BF16 input into FP32 weights is a dtype mismatch.
-        self._has_cuda = torch.cuda.is_available()
+        self._has_cuda = torch.cuda.is_available() and (device.type == "cuda")
         MAX_LEAVES = max(8192, batch_size * self._parallel_sims * 2)
         if self._has_cuda:
             # NCHW, NOT channels_last: GroupNorm-heavy net, channels_last is
@@ -207,7 +221,7 @@ class UltraFastMCTS:
             # pinned buffer: that one is taken with a large excess (8192), and a
             # profile of such a width TensorRT cannot build.
             trt_max = min(MAX_LEAVES, batch_size * self._parallel_sims * 2)
-            self.net = TRTNet(self.net, self.device, max_batch=trt_max)
+            self.net = TRTNet(self.net, self.device, max_batch=trt_max, refit=True)
         self.net.eval()
 
         # NN cache: for play (play_timed, ONNX engine); off in self-play and
@@ -245,6 +259,15 @@ class UltraFastMCTS:
     def sync_weights(self, net) -> bool:
         """Refresh the inference copy's weights in-place so torch.compile stays warm."""
         if self._trt:
+            if hasattr(self.net, "refit_from_net") and getattr(self.net, "refit_enabled", False):
+                self.net.refit_from_net(net)
+                self.clear_nn_cache()
+                self._last_value_err = np.empty((0,), dtype=np.float32)
+                self._kld_early_exits = 0
+                self._kld_total_calls = 0
+                self._kld_sims_saved = 0
+                self._kld_sims_requested = 0
+                return True
             return False
         src = net._orig_mod if hasattr(net, "_orig_mod") else net
         dst = self.net._orig_mod if hasattr(self.net, "_orig_mod") else self.net
@@ -256,6 +279,7 @@ class UltraFastMCTS:
                     d_b.copy_(s_b)
         dst.eval()
         self.clear_nn_cache()
+        self._last_value_err = np.empty((0,), dtype=np.float32)
         self._kld_early_exits = 0
         self._kld_total_calls = 0
         self._kld_sims_saved = 0
@@ -287,6 +311,8 @@ class UltraFastMCTS:
             if len(tensors) == 0:
                 empty_p = np.empty((0, POLICY_SIZE), dtype=np.float32)
                 empty_v = np.empty((0,), dtype=np.float32)
+                self._last_value_err = empty_v.copy()
+                self._last_q_move = None
                 return empty_p, empty_v, empty_v.copy(), empty_v.copy()
             tensors = np.stack(tensors, axis=0).reshape(len(tensors), FLAT_SIZE)
 
@@ -294,6 +320,8 @@ class UltraFastMCTS:
         if n == 0:
             empty_p = np.empty((0, POLICY_SIZE), dtype=np.float32)
             empty_v = np.empty((0,), dtype=np.float32)
+            self._last_value_err = empty_v.copy()
+            self._last_q_move = None
             return empty_p, empty_v, empty_v.copy(), empty_v.copy()
 
         # === NN cache fast-path ===
@@ -308,32 +336,55 @@ class UltraFastMCTS:
             q_values = np.empty(n, dtype=np.float32)
             d_values = np.empty(n, dtype=np.float32)
             m_values = np.empty(n, dtype=np.float32)
+            e_values = np.zeros(n, dtype=np.float32)
+            qm_values = np.full((n, POLICY_SIZE), np.nan, dtype=np.float32) if self._use_q_move else None
             for i, k in enumerate(keys):
                 cached = self.nn_cache.get(k)
                 if cached is None:
                     uncached_idx.append(i)
                 else:
-                    p, q, d, m = cached
+                    if len(cached) == 6:
+                        p, q, d, m, e, qm = cached
+                    elif len(cached) == 5:
+                        p, q, d, m, e = cached; qm = None
+                    else:
+                        p, q, d, m = cached; e = 0.0; qm = None
                     policies[i] = p
                     q_values[i] = q
                     d_values[i] = d
                     m_values[i] = m
+                    e_values[i] = e
+                    if qm_values is not None and qm is not None:
+                        qm_values[i] = qm
                     self.nn_cache.move_to_end(k)
             self._cache_hits   += (n - len(uncached_idx))
             self._cache_misses += len(uncached_idx)
             if not uncached_idx:
+                self._last_value_err = e_values
+                self._last_q_move = qm_values
                 return policies, q_values, d_values, m_values
             uncached_tensors = tensors[uncached_idx]
             p_un, q_un, d_un, m_un = self._infer_raw_nn(uncached_tensors)
+            e_un = self._last_value_err
+            qm_un = self._last_q_move
             for j, i in enumerate(uncached_idx):
                 policies[i] = p_un[j]
                 q_values[i] = q_un[j]
                 d_values[i] = d_un[j]
                 m_values[i] = m_un[j]
-                self.nn_cache[keys[i]] = (p_un[j].copy(), float(q_un[j]),
-                                          float(d_un[j]), float(m_un[j]))
+                e_values[i] = e_un[j]
+                if qm_values is not None and qm_un is not None:
+                    qm_row = qm_un[j].copy()
+                    qm_values[i] = qm_row
+                    self.nn_cache[keys[i]] = (p_un[j].copy(), float(q_un[j]),
+                                              float(d_un[j]), float(m_un[j]), float(e_un[j]), qm_row)
+                else:
+                    self.nn_cache[keys[i]] = (p_un[j].copy(), float(q_un[j]),
+                                              float(d_un[j]), float(m_un[j]), float(e_un[j]))
                 if len(self.nn_cache) > self.nn_cache_max:
                     self.nn_cache.popitem(last=False)
+            self._last_value_err = e_values
+            self._last_q_move = qm_values
             return policies, q_values, d_values, m_values
 
         return self._infer_raw_nn(tensors)
@@ -353,9 +404,12 @@ class UltraFastMCTS:
         if buf is None:
             if self.pinned_buf is None:
                 cap = max(self.pinned_size, target)
+                buf_dtype = ((torch.float16 if self._trt else torch.bfloat16)
+                             if self._has_cuda else torch.float32)
                 self.pinned_buf = torch.empty(
-                    (cap, INPUT_PLANES, BOARD_H, BOARD_W), pin_memory=True,
-                    dtype=torch.bfloat16)
+                    (cap, INPUT_PLANES, BOARD_H, BOARD_W),
+                    pin_memory=self._has_cuda,
+                    dtype=buf_dtype)
             buf = self.pinned_buf
         if target <= buf.shape[0]:
             b = buf[:target]
@@ -380,18 +434,33 @@ class UltraFastMCTS:
 
     def _forward_post(self, x):
         """Forward + postprocessing on the device. Returns float32 device
-        tensors (policies, q, d, m) over the padded batch; m/d may be None."""
+        tensors (policies, q, d, m, err, q_move) over the padded batch."""
+        use_verr = (self._value_err_power > 0.0) and not self._trt
+        use_qm = self._use_q_move
         if self._trt or self._bf16_weights or not self._has_cuda:
             # TRT: FP16 engine; BF16 weights + BF16 input; CPU: all FP32.
-            out = self.net(x)
+            if use_qm:
+                out = self.net(x, return_value_err=use_verr, return_q_move=True)
+            elif use_verr:
+                out = self.net(x, return_value_err=True)
+            else:
+                out = self.net(x)
         else:
             # FP32 weights on CUDA: autocast runs matmul/conv in BF16 on the fly.
             with torch.amp.autocast(device_type='cuda', dtype=torch.bfloat16):
-                out = self.net(x)
+                if use_qm:
+                    out = self.net(x, return_value_err=use_verr, return_q_move=True)
+                elif use_verr:
+                    out = self.net(x, return_value_err=True)
+                else:
+                    out = self.net(x)
 
-        # Output variants: (policy, wdl, mlh, future) / (policy, wdl, mlh) /
+        # Output variants: (policy, wdl, mlh, future[, aux_or_verr]) / (policy, wdl, mlh) /
         # (policy, wdl) for old checkpoints. future is not needed at inference.
-        if isinstance(out, tuple) and len(out) == 4:
+        aux_or_verr = None
+        if isinstance(out, tuple) and len(out) == 5:
+            logits, values, mlh_raw, _, aux_or_verr = out
+        elif isinstance(out, tuple) and len(out) == 4:
             logits, values, mlh_raw, _ = out
         elif isinstance(out, tuple) and len(out) == 3:
             logits, values, mlh_raw = out
@@ -421,7 +490,20 @@ class UltraFastMCTS:
             # sigmoid raw → ∈ [0, 1] (share of the game left).
             mlh_f = torch.nan_to_num(mlh_raw.float(), nan=0.0, posinf=0.0, neginf=0.0)
             m = torch.sigmoid(mlh_f).view(-1)
-        return policies, q, d, m
+        err = None
+        if isinstance(aux_or_verr, dict):
+            raw_err = aux_or_verr.get("value_err")
+        else:
+            raw_err = aux_or_verr
+        if raw_err is not None:
+            ef = torch.nan_to_num(raw_err.float(), nan=0.0, posinf=0.0, neginf=0.0)
+            err = torch.sigmoid(ef).view(-1)
+        q_move = None
+        if use_qm and isinstance(aux_or_verr, dict):
+            raw_qm = aux_or_verr.get("q_move")
+            if raw_qm is not None:
+                q_move = torch.tanh(torch.nan_to_num(raw_qm.float(), nan=0.0, posinf=0.0, neginf=0.0))
+        return policies, q, d, m, err, q_move
 
     @torch.no_grad()
     def _infer_raw_nn(self, tensors):
@@ -431,13 +513,17 @@ class UltraFastMCTS:
         if n == 0:
             empty_p = np.empty((0, POLICY_SIZE), dtype=np.float32)
             empty_v = np.empty((0,), dtype=np.float32)
+            self._last_q_move = None
             return empty_p, empty_v, empty_v.copy(), empty_v.copy()
         x, n = self._stage_input(tensors)
-        pol, q, d, m = self._forward_post(x)
+        pol, q, d, m, err, qm = self._forward_post(x)
         policies = pol.cpu().numpy()
         q_values = q.cpu().numpy()
         d_values = d.cpu().numpy() if d is not None else np.zeros_like(q_values)
         m_values = m.cpu().numpy() if m is not None else np.zeros_like(q_values)
+        e_values = err.cpu().numpy() if err is not None else np.zeros_like(q_values)
+        self._last_value_err = e_values[:n]
+        self._last_q_move = qm.cpu().numpy()[:n] if qm is not None else None
         return policies[:n], q_values[:n], d_values[:n], m_values[:n]
 
     def _can_async(self) -> bool:
@@ -460,32 +546,41 @@ class UltraFastMCTS:
             cap = max(target, self.batch_size * self._parallel_sims)
             cap = _bucket_size(cap, self._parallel_sims, pow2=True)
             # Its own input, not the shared pinned_buf: the synchronous _infer takes that one.
+            qm_out = (torch.empty((cap, POLICY_SIZE), dtype=torch.float32, pin_memory=True)
+                      if self._use_q_move else None)
             bufs = (torch.empty((cap, INPUT_PLANES, BOARD_H, BOARD_W),
                                 pin_memory=True, dtype=torch.bfloat16),
                     torch.empty((cap, POLICY_SIZE), dtype=torch.float32, pin_memory=True),
-                    torch.empty((cap, 3), dtype=torch.float32, pin_memory=True),
-                    torch.cuda.Event())
+                    torch.empty((cap, 4), dtype=torch.float32, pin_memory=True),
+                    torch.cuda.Event(),
+                    qm_out)
             self._slot_bufs[slot] = bufs
-        in_buf, pol_out, qdm_out, ev = bufs
+        in_buf, pol_out, qdm_out, ev, qm_out = bufs
         x, n = self._stage_input(tensors, in_buf)
-        pol, q, d, m = self._forward_post(x)
+        pol, q, d, m, err, qm = self._forward_post(x)
         zeros = torch.zeros_like(q)
         qdm = torch.stack([q, d if d is not None else zeros,
-                           m if m is not None else zeros], dim=1)
+                           m if m is not None else zeros,
+                           err if err is not None else zeros], dim=1)
         pol_out[:n].copy_(pol[:n], non_blocking=True)
         qdm_out[:n].copy_(qdm[:n], non_blocking=True)
+        has_qm = (qm is not None and qm_out is not None)
+        if has_qm:
+            qm_out[:n].copy_(qm[:n], non_blocking=True)
         ev.record()
-        return slot, n
+        return slot, n, has_qm
 
     def _wait(self, handle):
         """Wait for a batch from _launch. The arrays are views on the slot's pinned
         buffers: valid until the next _launch into that slot."""
-        slot, n = handle
-        _, pol_out, qdm_out, ev = self._slot_bufs[slot]
+        slot, n, has_qm = handle
+        _, pol_out, qdm_out, ev, qm_out = self._slot_bufs[slot]
         ev.synchronize()
         qdm = qdm_out[:n].numpy()
         return (pol_out[:n].numpy(), np.ascontiguousarray(qdm[:, 0]),
-                np.ascontiguousarray(qdm[:, 1]), np.ascontiguousarray(qdm[:, 2]))
+                np.ascontiguousarray(qdm[:, 1]), np.ascontiguousarray(qdm[:, 2]),
+                np.ascontiguousarray(qdm[:, 3]),
+                qm_out[:n].numpy() if has_qm else None)
 
     def raw_policies(self, engines: List) -> np.ndarray:
         """The network policy WITHOUT search — one pass per position.
@@ -519,6 +614,10 @@ class UltraFastMCTS:
             rust_mcts.set_dirichlet_eps(self._dirichlet_eps)
         if self._rust_fpu is not None:
             rust_mcts.set_fpu_reduction(self._rust_fpu)
+        if getattr(self, "_value_err_power", 0.0) > 0.0:
+            rust_mcts.set_value_err_weight_power(self._value_err_power)
+        if getattr(self, "_q_fpu_weight", 0.0) > 0.0:
+            rust_mcts.set_q_fpu_weight(self._q_fpu_weight)
         if getattr(self, "forced_playouts_k", 0.0) > 0.0:
             rust_mcts.set_forced_playouts_k(self.forced_playouts_k)
         if getattr(self, "rust_eval_cache_size", 0) > 0:
@@ -584,18 +683,32 @@ class UltraFastMCTS:
                 handle = self._launch(leaf_matrix, slot)
                 del leaf_matrix
                 yield
-                p, v, d, m = self._wait(handle)
+                p, v, d, m, ve, qm = self._wait(handle)
             else:
                 curr_hashes = rust_mcts.get_leaf_hashes() if self.nn_cache_enabled else None
                 p, v, d, m = self._infer(leaf_matrix, hashes=curr_hashes)
+                ve = self._last_value_err if self._value_err_power > 0.0 else None
+                qm = self._last_q_move if self._use_q_move else None
                 yield
-            rust_mcts.apply_inference_buffered(
-                np.ascontiguousarray(p, dtype=np.float32),
-                np.ascontiguousarray(v, dtype=np.float32),
-                np.ascontiguousarray(d, dtype=np.float32),
-                np.ascontiguousarray(m, dtype=np.float32),
-                curr_counts,
-            )
+            if qm is not None:
+                rust_mcts.apply_inference_buffered(
+                    np.ascontiguousarray(p, dtype=np.float32),
+                    np.ascontiguousarray(v, dtype=np.float32),
+                    np.ascontiguousarray(d, dtype=np.float32),
+                    np.ascontiguousarray(m, dtype=np.float32),
+                    curr_counts,
+                    None if ve is None else np.ascontiguousarray(ve, dtype=np.float32),
+                    np.ascontiguousarray(qm, dtype=np.float32),
+                )
+            else:
+                rust_mcts.apply_inference_buffered(
+                    np.ascontiguousarray(p, dtype=np.float32),
+                    np.ascontiguousarray(v, dtype=np.float32),
+                    np.ascontiguousarray(d, dtype=np.float32),
+                    np.ascontiguousarray(m, dtype=np.float32),
+                    curr_counts,
+                    None if ve is None else np.ascontiguousarray(ve, dtype=np.float32),
+                )
 
             if (kld_enabled and step >= kld_min_steps
                     and (step + 1) % self.kld_check_every == 0

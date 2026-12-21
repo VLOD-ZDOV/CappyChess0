@@ -48,6 +48,7 @@ import androidx.compose.material3.Slider
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -58,6 +59,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -66,6 +68,7 @@ import androidx.core.content.ContextCompat
 import com.capablanca.chess.AppController
 import com.capablanca.chess.AppSection
 import com.capablanca.chess.PlayMode
+import com.capablanca.chess.TimeControlPreset
 import com.capablanca.chess.TransportKind
 import com.capablanca.chess.engine.Variant
 import com.capablanca.chess.multiplayer.ConnectionState
@@ -81,12 +84,30 @@ fun PlayScreen(controller: AppController) {
     }
     var kind by remember { mutableStateOf(controller.activeTransport) }
     var hostAsWhite by remember { mutableStateOf(true) }
-    var manualAddress by remember { mutableStateOf("192.168.43.1:43821") }
+    var manualAddress by remember {
+        mutableStateOf(controller.wifiTransport.defaultManualAddress(controller.discoveredWifiPeers))
+    }
+    var manualEdited by remember { mutableStateOf(false) }
     var permNote by remember { mutableStateOf("") }
 
     // Pre-game setup state (does not mutate or launch an active game until tapped)
     var chosenVariant by remember { mutableStateOf(controller.variant) }
     var colorChoice by remember { mutableIntStateOf(0) } // 0 = white, 1 = black, 2 = random
+    var chosenTc by remember { mutableStateOf(controller.timeControl) }
+
+    val suggestedIps = remember(controller.discoveredWifiPeers, controller.connState, kind) {
+        if (kind == TransportKind.WIFI) {
+            controller.wifiTransport.suggestedConnectAddresses(controller.discoveredWifiPeers)
+        } else {
+            emptyList()
+        }
+    }
+    LaunchedEffect(controller.discoveredWifiPeers, kind) {
+        if (kind == TransportKind.WIFI && (!manualEdited || manualAddress.isBlank() || manualAddress.endsWith("."))) {
+            val cand = controller.wifiTransport.defaultManualAddress(controller.discoveredWifiPeers)
+            if (cand.isNotBlank()) manualAddress = cand
+        }
+    }
 
     val btPermLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
@@ -163,12 +184,18 @@ fun PlayScreen(controller: AppController) {
                     onKindChange = { kind = it; controller.activeTransport = it },
                     hostAsWhite = hostAsWhite,
                     onHostColor = { hostAsWhite = it },
+                    chosenTc = chosenTc,
+                    onTcChange = { chosenTc = it },
                     manualAddress = manualAddress,
-                    onManualAddress = { manualAddress = it },
+                    onManualAddress = {
+                        manualAddress = it
+                        manualEdited = true
+                    },
+                    suggestedIps = suggestedIps,
                     permNote = permNote,
                     onHost = {
                         if (kind == TransportKind.BLUETOOTH && !ensureBtPermissions()) return@FriendLobbyPanel
-                        controller.hostGame(kind, hostAsWhite)
+                        controller.hostGame(kind, hostAsWhite, chosenTc)
                     },
                     onDiscover = {
                         if (kind == TransportKind.BLUETOOTH && !ensureBtPermissions()) return@FriendLobbyPanel
@@ -285,6 +312,62 @@ fun PlayScreen(controller: AppController) {
                         }
                     }
 
+                    // Time control selection card
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(CbColors.Panel)
+                            .padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Text("Контроль времени", color = CbColors.TextPrimary, fontWeight = FontWeight.Bold, fontSize = 14.sp)
+                        val tcRows = listOf(
+                            listOf(
+                                TimeControlPreset.UNLIMITED,
+                                TimeControlPreset.BULLET_1_0,
+                                TimeControlPreset.BULLET_1_1,
+                                TimeControlPreset.BULLET_2_1
+                            ),
+                            listOf(
+                                TimeControlPreset.BLITZ_3_0,
+                                TimeControlPreset.BLITZ_3_2,
+                                TimeControlPreset.BLITZ_5_0
+                            ),
+                            listOf(
+                                TimeControlPreset.RAPID_10_0,
+                                TimeControlPreset.RAPID_10_5,
+                                TimeControlPreset.RAPID_15_10
+                            )
+                        )
+                        for (tcRow in tcRows) {
+                            Row(
+                                modifier = Modifier.horizontalScroll(rememberScrollState()),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                for (tc in tcRow) {
+                                    FilterChip(
+                                        selected = chosenTc == tc,
+                                        onClick = { chosenTc = tc },
+                                        label = { Text(tc.label, fontSize = 12.sp) },
+                                        colors = FilterChipDefaults.filterChipColors(
+                                            selectedContainerColor = CbColors.Accent,
+                                            selectedLabelColor = Color.White
+                                        )
+                                    )
+                                }
+                            }
+                        }
+                        if (chosenTc.isTimed) {
+                            Text(
+                                "Контроль ${chosenTc.label}: ${chosenTc.baseSec / 60} мин" +
+                                    if (chosenTc.incSec > 0) " + ${chosenTc.incSec} с/ход" else "",
+                                color = CbColors.TextMuted,
+                                fontSize = 11.sp
+                            )
+                        }
+                    }
+
                     // Network strength & behavior card
                     Column(
                         modifier = Modifier
@@ -347,7 +430,11 @@ fun PlayScreen(controller: AppController) {
                             valueRange = 1f..1600f
                         )
                         Text(
-                            "Новичок (1 узел + мягкий выбор) — для ~1000 Эло · 50 — уже очень сильно · 200–800 — максимум.",
+                            if (chosenTc.isTimed) {
+                                "В режиме на время сеть сама распределяет время на ход по остатку на часах."
+                            } else {
+                                "Новичок (1 узел + мягкий выбор) — для ~1000 Эло · 50 — уже очень сильно · 200–800 — максимум."
+                            },
                             color = CbColors.TextMuted,
                             fontSize = 11.sp
                         )
@@ -379,7 +466,7 @@ fun PlayScreen(controller: AppController) {
                                 1 -> false
                                 else -> Random.nextBoolean()
                             }
-                            controller.startPlayVsAi(asWhite = asWhite, v = chosenVariant)
+                            controller.startPlayVsAi(asWhite = asWhite, v = chosenVariant, tc = chosenTc)
                         },
                         enabled = controller.netReady,
                         colors = ButtonDefaults.buttonColors(containerColor = CbColors.Good),
@@ -415,7 +502,16 @@ fun PlayScreen(controller: AppController) {
         verticalArrangement = Arrangement.spacedBy(6.dp)
     ) {
         if (controller.engineThinking) {
-            LinearProgressIndicator(modifier = Modifier.fillMaxWidth().height(3.dp), color = CbColors.Good)
+            if (!controller.timeControl.isTimed && controller.playNodes > 1 && controller.aiThinkSims > 0) {
+                val frac = (controller.aiThinkSims.toFloat() / controller.playNodes.toFloat()).coerceIn(0f, 1f)
+                LinearProgressIndicator(
+                    progress = { frac },
+                    modifier = Modifier.fillMaxWidth().height(3.dp),
+                    color = CbColors.Good
+                )
+            } else {
+                LinearProgressIndicator(modifier = Modifier.fillMaxWidth().height(3.dp), color = CbColors.Good)
+            }
         }
         Row(
             modifier = Modifier
@@ -432,11 +528,27 @@ fun PlayScreen(controller: AppController) {
                     "Партия завершена · ${controller.gameOutcomePgn} ($reason)"
                 }
                 controller.posState.isOver -> "Партия завершена · ${if (controller.posState.result > 0) "1-0" else if (controller.posState.result < 0) "0-1" else "½-½"}"
+                controller.engineThinking -> when {
+                    controller.timeControl.isTimed -> {
+                        if (controller.aiThinkSims > 0) {
+                            "Сеть думает: ${controller.aiThinkSims} узл. · ${controller.aiThinkNps} узл/с"
+                        } else {
+                            "Сеть думает…"
+                        }
+                    }
+                    controller.playNodes > 1 -> {
+                        if (controller.aiThinkSims > 0) {
+                            "Сеть думает: ${controller.aiThinkSims} / ${controller.playNodes} узл. · ${controller.aiThinkNps} узл/с"
+                        } else {
+                            "Сеть думает: 0 / ${controller.playNodes} узл.…"
+                        }
+                    }
+                    else -> "Сеть думает…"
+                }
                 playTarget == 1 -> {
                     val turnTxt = if (controller.isLocalHumanTurn()) "ваш ход" else "ход ${controller.remotePeerName}"
                     "С другом (${if (controller.localPlaysWhiteInMp) "белые" else "чёрные"}) · $turnTxt"
                 }
-                controller.engineThinking -> "Сеть считает (${controller.playNodes} узл.)…"
                 else -> "Ваш ход · ${controller.variant.displayName} (${if (controller.playMode == PlayMode.PLAY_WHITE) "белые" else "чёрные"})"
             }
             Text(
@@ -455,6 +567,17 @@ fun PlayScreen(controller: AppController) {
             }
         }
 
+        if (controller.timeControl.isTimed) {
+            val topSide = if (controller.flipped) 0 else 1
+            val topMs = if (topSide == 0) controller.whiteClockMs else controller.blackClockMs
+            val topActive = controller.clockRunning && controller.clockActiveSide == topSide
+            ClockBar(
+                label = if (topSide == 0) "Белые" else "Чёрные",
+                ms = topMs,
+                active = topActive
+            )
+        }
+
         CapablancaBoardView(
             pieces = controller.pieces,
             legalMoves = controller.legalMoves,
@@ -467,6 +590,17 @@ fun PlayScreen(controller: AppController) {
             interactive = controller.isBoardInteractive(),
             onMoveSelected = { mv -> controller.playMove(mv) }
         )
+
+        if (controller.timeControl.isTimed) {
+            val botSide = if (controller.flipped) 1 else 0
+            val botMs = if (botSide == 0) controller.whiteClockMs else controller.blackClockMs
+            val botActive = controller.clockRunning && controller.clockActiveSide == botSide
+            ClockBar(
+                label = if (botSide == 0) "Белые" else "Чёрные",
+                ms = botMs,
+                active = botActive
+            )
+        }
 
         Row(
             modifier = Modifier
@@ -561,14 +695,63 @@ fun PlayScreen(controller: AppController) {
 }
 
 @Composable
+private fun ClockBar(label: String, ms: Long, active: Boolean) {
+    val low = ms < 20_000L
+    val bg = if (active) CbColors.Card else CbColors.Panel
+    val timeColor = when {
+        ms <= 0L || low -> CbColors.Danger
+        active -> CbColors.Good
+        else -> CbColors.TextPrimary
+    }
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(8.dp))
+            .background(bg)
+            .padding(horizontal = 12.dp, vertical = 5.dp),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Text(
+            label,
+            color = if (active) CbColors.TextPrimary else CbColors.TextMuted,
+            fontSize = 12.sp,
+            fontWeight = if (active) FontWeight.Bold else FontWeight.Normal
+        )
+        Text(
+            formatClockMs(ms),
+            color = timeColor,
+            fontSize = 16.sp,
+            fontWeight = FontWeight.Bold,
+            fontFamily = FontFamily.Monospace
+        )
+    }
+}
+
+private fun formatClockMs(ms: Long): String {
+    if (ms <= 0L) return "00:00"
+    if (ms < 20_000L) {
+        val tenths = ((ms + 99L) / 100L).toInt()
+        return String.format("%02d.%d", tenths / 10, tenths % 10)
+    }
+    val totalSec = (ms + 999L) / 1000L
+    val mins = totalSec / 60L
+    val secs = totalSec % 60L
+    return String.format("%02d:%02d", mins, secs)
+}
+
+@Composable
 private fun FriendLobbyPanel(
     controller: AppController,
     kind: TransportKind,
     onKindChange: (TransportKind) -> Unit,
     hostAsWhite: Boolean,
     onHostColor: (Boolean) -> Unit,
+    chosenTc: TimeControlPreset,
+    onTcChange: (TimeControlPreset) -> Unit,
     manualAddress: String,
     onManualAddress: (String) -> Unit,
+    suggestedIps: List<String>,
     permNote: String,
     onHost: () -> Unit,
     onDiscover: () -> Unit,
@@ -612,6 +795,18 @@ private fun FriendLobbyPanel(
                 FilterChip(selected = hostAsWhite, onClick = { onHostColor(true) }, label = { Text("Белые", fontSize = 11.sp) })
                 FilterChip(selected = !hostAsWhite, onClick = { onHostColor(false) }, label = { Text("Чёрные", fontSize = 11.sp) })
             }
+            Row(
+                modifier = Modifier.horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                for (tc in TimeControlPreset.entries) {
+                    FilterChip(
+                        selected = chosenTc == tc,
+                        onClick = { onTcChange(tc) },
+                        label = { Text(tc.label, fontSize = 11.sp) }
+                    )
+                }
+            }
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Button(onClick = onHost) { Text("Ждать друга") }
                 if (kind == TransportKind.BLUETOOTH) {
@@ -633,11 +828,26 @@ private fun FriendLobbyPanel(
                     OutlinedTextField(
                         value = manualAddress,
                         onValueChange = onManualAddress,
-                        label = { Text("IP:порт (напр. 192.168.43.1:43821)", fontSize = 10.sp) },
+                        label = { Text("IP или IP:порт", fontSize = 10.sp) },
+                        placeholder = { Text("например, IP друга", fontSize = 11.sp) },
                         singleLine = true,
                         modifier = Modifier.weight(1f)
                     )
                     Button(onClick = { onJoin(manualAddress) }) { Text("Войти") }
+                }
+                if (suggestedIps.isNotEmpty()) {
+                    Row(
+                        modifier = Modifier.horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        for (addr in suggestedIps) {
+                            FilterChip(
+                                selected = manualAddress == addr,
+                                onClick = { onManualAddress(addr) },
+                                label = { Text(addr, fontSize = 11.sp) }
+                            )
+                        }
+                    }
                 }
             }
             if (peers.isEmpty()) {

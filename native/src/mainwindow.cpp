@@ -48,6 +48,38 @@
 namespace {
 
 const QStringList kModes = {"Анализ", "Играть белыми", "Играть чёрными", "Самоигра"};
+
+struct TimeControlDef {
+    const char* label;
+    int base_sec;
+    int inc_sec;
+};
+
+constexpr TimeControlDef kTimeControls[] = {
+    {"Без времени", 0, 0},
+    {"1", 60, 0},
+    {"1+1", 60, 1},
+    {"2+1", 120, 1},
+    {"3", 180, 0},
+    {"3+2", 180, 2},
+    {"5", 300, 0},
+    {"10", 600, 0},
+    {"10+5", 600, 5},
+    {"15+10", 900, 10},
+};
+constexpr int kTimeControlCount = static_cast<int>(sizeof(kTimeControls) / sizeof(kTimeControls[0]));
+
+QString format_clock_ms(int64_t ms) {
+    if (ms <= 0) return QStringLiteral("00:00");
+    if (ms < 20'000) {
+        const int tenths = static_cast<int>((ms + 99) / 100);
+        return QString("%1.%2").arg(tenths / 10, 2, 10, QChar('0')).arg(tenths % 10);
+    }
+    const int64_t total_sec = (ms + 999) / 1000;
+    const int64_t mins = total_sec / 60;
+    const int64_t secs = total_sec % 60;
+    return QString("%1:%2").arg(mins, 2, 10, QChar('0')).arg(secs, 2, 10, QChar('0'));
+}
 const QStringList kDevices = {
     "авто", "видеокарта", "процессор",
     "NPU (авто)", "NPU Intel (OpenVINO)", "NPU AMD (VitisAI)"};
@@ -138,6 +170,10 @@ MainWindow::MainWindow() {
     net_label_ = new QLabel("сеть не загружена");
     net_label_->setStyleSheet(QString("color: %1; padding: 0 6px;").arg(theme::FG_DIM));
     statusBar()->addPermanentWidget(net_label_);
+
+    clock_timer_ = new QTimer(this);
+    clock_timer_->setInterval(100);
+    connect(clock_timer_, &QTimer::timeout, this, &MainWindow::on_clock_tick);
 
     build_shortcuts();
     load_settings();
@@ -294,6 +330,12 @@ QWidget* MainWindow::build_analysis_tab() {
     mode_->setToolTip("Анализ — свободный разбор; в режимах игры сеть отвечает сама");
     row->addWidget(mode_);
 
+    time_control_ = new QComboBox();
+    for (const auto& tc : kTimeControls) time_control_->addItem(QString::fromUtf8(tc.label));
+    time_control_->setFocusPolicy(Qt::NoFocus);
+    time_control_->setToolTip("Контроль времени в партии (минуты + добавка в секундах)");
+    row->addWidget(time_control_);
+
     analyze_btn_ = make_button("▶ Анализ", "Запустить или остановить анализ (Пробел)");
     analyze_btn_->setObjectName("primary");
     analyze_btn_->setCheckable(true);
@@ -344,7 +386,7 @@ QWidget* MainWindow::build_analysis_tab() {
                          20, 20000, 20, 240);
     row2->addWidget(make_vline());
     spin_cpuct_ = spin("c_puct", "Коэффициент исследования поиска, в тысячных",
-                       500, 5000, 100, 1745, "‰");
+                       500, 5000, 100, 1000, "‰");
     spin_contempt_ = spin("Contempt", "Штраф за ничьи в поиске: плюс — ничья хуже для ходящего",
                           -100, 100, 5, 0, "%");
     row2->addWidget(make_vline());
@@ -385,11 +427,33 @@ QWidget* MainWindow::build_analysis_tab() {
 
     graph_ = new EvalGraph();
 
+    auto make_clock_bar = [&](QLabel*& side_lbl, QLabel*& time_lbl) {
+        auto* frame = new QFrame();
+        frame->setObjectName("toolbar");
+        auto* hl = new QHBoxLayout(frame);
+        hl->setContentsMargins(10, 4, 10, 4);
+        side_lbl = new QLabel();
+        time_lbl = new QLabel("00:00");
+        QFont f = QFontDatabase::systemFont(QFontDatabase::FixedFont);
+        f.setBold(true);
+        f.setPointSize(13);
+        time_lbl->setFont(f);
+        hl->addWidget(side_lbl);
+        hl->addStretch();
+        hl->addWidget(time_lbl);
+        frame->setVisible(false);
+        return frame;
+    };
+    clock_top_frame_ = make_clock_bar(clock_top_side_, clock_top_time_);
+    clock_bot_frame_ = make_clock_bar(clock_bot_side_, clock_bot_time_);
+
     auto* left = new QWidget();
     auto* left_lay = new QVBoxLayout(left);
     left_lay->setContentsMargins(0, 0, 0, 0);
     left_lay->setSpacing(6);
+    left_lay->addWidget(clock_top_frame_);
     left_lay->addLayout(board_row, 1);
+    left_lay->addWidget(clock_bot_frame_);
     left_lay->addWidget(hint_label_);
     left_lay->addWidget(graph_);
 
@@ -495,10 +559,21 @@ QWidget* MainWindow::build_analysis_tab() {
         analyze_btn_->setText(analyze_btn_->isChecked() ? "⏸ Стоп" : "▶ Анализ");
         has_hint_ = false;
         game_resigned_ = false;
+        reset_clocks();
         board_->set_arrows({});
         board_->clear_selection();
         hint_label_->setVisible(idx != 0);
         refresh_position();
+    });
+    connect(time_control_, &QComboBox::currentIndexChanged, this, [this](int idx) {
+        tc_index_ = std::clamp(idx, 0, kTimeControlCount - 1);
+        reset_clocks();
+        save_settings();
+        if (in_game()) {
+            new_game();
+        } else {
+            update_clock_ui();
+        }
     });
     connect(device_, &QComboBox::currentIndexChanged, this, [this](int idx) {
         if (device_big_ && device_big_->currentIndex() != idx) {
@@ -644,6 +719,7 @@ void MainWindow::flip_board() {
     flipped_ = !flipped_;
     board_->set_flipped(flipped_);
     eval_bar_->set_flipped(flipped_);
+    update_clock_ui();
 }
 
 // ───────────────────────────── Position and search ────────────────────────
@@ -653,6 +729,7 @@ void MainWindow::new_game() {
     join_retired();
     if (game_log_.active()) game_log_.reset();
     game_resigned_ = false;
+    reset_clocks();
     has_hint_ = false;
     history_.clear();
     cursor_ = 0;
@@ -713,7 +790,7 @@ void MainWindow::on_human_move(uint32_t move) {
         status_->setText("В режиме самоигры ходит сеть. Смените режим, чтобы ходить самому.");
         return;
     }
-    if (eng_.is_over() || game_resigned_) return;
+    if (eng_.is_over() || game_resigned_ || flag_loser_ >= 0) return;
     if (in_game() && cursor_ == static_cast<int>(history_.size()) && engine_to_move()) {
         status_->setText("Сейчас ход сети.");
         return;
@@ -731,7 +808,29 @@ void MainWindow::on_human_move(uint32_t move) {
 
 void MainWindow::apply_move(uint32_t move, bool by_engine) {
     (void)by_engine;
-    if (in_game() && !game_log_.active() && !game_resigned_) {
+    if (in_game() && is_timed() && cursor_ == static_cast<int>(history_.size())) {
+        const int mover = eng_.side();
+        if (clock_running_ && clock_active_side_ == mover) {
+            const auto elapsed_ms =
+                std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::steady_clock::now() - clock_turn_start_)
+                    .count();
+            int64_t& rem = (mover == 0) ? white_ms_ : black_ms_;
+            rem -= std::max<int64_t>(0, elapsed_ms);
+            if (rem <= 0) {
+                trigger_flag_timeout(mover);
+                return;
+            }
+            rem += tc_inc_ms();
+        } else if (!history_.empty()) {
+            int64_t& rem = (mover == 0) ? white_ms_ : black_ms_;
+            rem += tc_inc_ms();
+        }
+        clock_running_ = false;
+        clock_timer_->stop();
+    }
+
+    if (in_game() && !game_log_.active() && !game_resigned_ && flag_loser_ < 0) {
         game_log_.start(mode_index_ == 1 ? "play_white"
                                          : mode_index_ == 2 ? "play_black" : "selfplay",
                         QFileInfo(net_path_value_).fileName());
@@ -758,24 +857,35 @@ void MainWindow::refresh_position() {
     board_->set_arrows({});
 
     const bool at_end = (cursor_ == static_cast<int>(history_.size()));
-    const bool over = eng_.is_over() || (at_end && game_resigned_);
+    const bool over = eng_.is_over() || (at_end && (game_resigned_ || flag_loser_ >= 0));
 
     btn_resign_->setEnabled(in_game() && !over && mode_index_ != 3);
     btn_resign_->setVisible(in_game() && mode_index_ != 3);
     analyze_btn_->setVisible(!in_game());
     hint_label_->setVisible(in_game());
+    spin_play_->setEnabled(!(in_game() && is_timed()));
 
     if (over) {
+        stop_clock();
         if (game_log_.active() && at_end) {
             const float r = game_resigned_
                                 ? (mode_index_ == 1 ? -1.0f : 1.0f)
-                                : eng_.result();
+                                : (flag_loser_ >= 0 ? (flag_loser_ == 0 ? -1.0f : 1.0f)
+                                                    : eng_.result());
             game_log_.finish(r);
         }
         board_->set_interactive(false);
         if (game_resigned_ && at_end) {
             panel_->set_message("Сдача", "партия признана проигранной");
             eval_bar_->set_eval(0.5, 0, false);
+        } else if (flag_loser_ >= 0 && at_end) {
+            const QString msg = (flag_loser_ == 0) ? "Белые просрочили время · 0-1"
+                                                   : "Чёрные просрочили время · 1-0";
+            panel_->set_message("Время вышло", msg);
+            const double wr = (flag_loser_ == 0) ? 0.0 : 1.0;
+            eval_bar_->set_eval(wr, 0, true);
+            evals_[cursor_] = wr;
+            status_->setText("Партия окончена — " + msg.toLower());
         } else {
             const float r = eng_.result();
             const QString msg = std::abs(r) < 1e-6f ? "Ничья"
@@ -786,9 +896,27 @@ void MainWindow::refresh_position() {
             evals_[cursor_] = wr;
             status_->setText("Партия окончена — " + msg.toLower());
         }
+        update_clock_ui();
         update_eval_graph();
         update_moves_table();
         return;
+    }
+
+    if (in_game() && is_timed()) {
+        if (at_end && (!history_.empty() || engine_to_move())) {
+            const int active = eng_.side();
+            const int cur_ply = static_cast<int>(history_.size());
+            if (!clock_running_ || clock_active_side_ != active || clock_ply_ != cur_ply) {
+                start_clock_for(active);
+            }
+        } else if (!at_end) {
+            // Keep running if already started; UI remains visible.
+        } else {
+            update_clock_ui();
+        }
+    } else {
+        stop_clock();
+        update_clock_ui();
     }
 
     // Show saved snapshot or ttable cache immediately if available.
@@ -828,7 +956,11 @@ void MainWindow::refresh_position() {
         board_->set_interactive(false);
         panel_->set_thinking(true);
         hint_label_->clear();
-        if (has_hint_ && net_.loaded()) {
+        if (is_timed() && net_.loaded()) {
+            const int64_t rem = (eng_.side() == 0) ? white_ms_ : black_ms_;
+            const int budget = engine_time_budget_ms(rem, tc_inc_ms(), static_cast<int>(history_.size()));
+            start_search(Purpose::Engine, 0, budget);
+        } else if (has_hint_ && net_.loaded()) {
             start_search(Purpose::Compare, spin_shallow_->value());
         } else if (net_.loaded()) {
             start_search(Purpose::Engine, spin_play_->value());
@@ -839,7 +971,7 @@ void MainWindow::refresh_position() {
             panel_->set_message("Твой ход", "подсказки скрыты");
             board_->set_arrows({});
             eval_bar_->set_eval(0.5, 0, false);
-            if (net_.loaded()) start_search(Purpose::Hint, spin_shallow_->value());
+            if (net_.loaded() && !is_timed()) start_search(Purpose::Hint, spin_shallow_->value());
         } else if (net_.loaded()) {
             const int budget =
                 spin_analysis_->value() > 0 ? spin_analysis_->value() : spin_play_->value();
@@ -851,7 +983,7 @@ void MainWindow::refresh_position() {
     update_moves_table();
 }
 
-void MainWindow::start_search(Purpose purpose, int max_sims) {
+void MainWindow::start_search(Purpose purpose, int max_sims, int max_time_ms) {
     if (!net_.loaded() || eng_.is_over()) return;
     stop_search();
 
@@ -864,7 +996,7 @@ void MainWindow::start_search(Purpose purpose, int max_sims) {
     search_started_ = std::chrono::steady_clock::now();
     search_ = new Search(&tree_, &net_, std::move(view), start_fen_, max_sims,
                          spin_cpuct_->value() / 1000.0, spin_contempt_->value() / 100.0,
-                         token_, prev, this);
+                         token_, prev, this, max_time_ms);
     connect(search_, &Search::snapshot, this, &MainWindow::on_snapshot);
     search_->start();
 }
@@ -1128,21 +1260,42 @@ void MainWindow::on_snapshot(const SearchResult& r) {
             }
             break;
 
-        case Purpose::Engine:
+        case Purpose::Engine: {
             snapshots_[cursor_] = r;
+            const QLocale loc = QLocale::c();
+            const double elapsed = std::max(
+                1e-3, std::chrono::duration<double>(std::chrono::steady_clock::now() -
+                                                    search_started_)
+                          .count());
+            const int fresh = std::max(0, r.sims - r.reused);
+            const int nps = static_cast<int>(fresh / elapsed);
+            if (!r.finished) {
+                if (is_timed()) {
+                    status_->setText(QString("Сеть думает: %1 узл. · %2 узл/с")
+                                         .arg(loc.toString(r.sims), loc.toString(nps)));
+                } else if (spin_play_->value() > 1) {
+                    status_->setText(QString("Сеть думает: %1 / %2 узл. · %3 узл/с")
+                                         .arg(loc.toString(r.sims),
+                                              loc.toString(spin_play_->value()),
+                                              loc.toString(nps)));
+                }
+            }
             if (r.finished && !r.moves.isEmpty() && in_game() &&
-                cursor_ == static_cast<int>(history_.size()) && engine_to_move()) {
+                cursor_ == static_cast<int>(history_.size()) && engine_to_move() &&
+                flag_loser_ < 0) {
                 const uint32_t best = r.moves.front().move;
                 evals_[cursor_] = eval_white;
                 const quint64 tok = token_;
                 QTimer::singleShot(20, this, [this, best, tok] {
                     if (tok == token_ && in_game() &&
-                        cursor_ == static_cast<int>(history_.size()) && engine_to_move()) {
+                        cursor_ == static_cast<int>(history_.size()) && engine_to_move() &&
+                        flag_loser_ < 0) {
                         apply_move(best, true);
                     }
                 });
             }
             break;
+        }
     }
 }
 
@@ -1244,6 +1397,7 @@ void MainWindow::open_archive_game(int gid) {
     stop_search();
     game_log_.reset();
     game_resigned_ = false;
+    reset_clocks();
     has_hint_ = false;
     history_ = std::move(moves);
     cursor_ = 0;  // start at ply 0 like gui.py so user can step through with arrows
@@ -1313,6 +1467,7 @@ void MainWindow::open_pgn(const QString& file) {
     stop_search();
     game_log_.reset();
     game_resigned_ = false;
+    reset_clocks();
     has_hint_ = false;
     history_ = std::move(moves);
     cursor_ = 0;  // start at ply 0 like gui.py
@@ -1328,12 +1483,136 @@ void MainWindow::open_pgn(const QString& file) {
 }
 
 void MainWindow::resign_game() {
-    if (!in_game() || mode_index_ == 3 || eng_.is_over() || game_resigned_) return;
+    if (!in_game() || mode_index_ == 3 || eng_.is_over() || game_resigned_ || flag_loser_ >= 0)
+        return;
     stop_search();
+    stop_clock();
     game_resigned_ = true;
     cursor_ = static_cast<int>(history_.size());
     refresh_position();
     status_->setText("Партия проиграна: сдача");
+}
+
+// ───────────────────────────────── Clocks ─────────────────────────────────
+
+bool MainWindow::is_timed() const {
+    return tc_index_ > 0 && tc_index_ < kTimeControlCount;
+}
+
+int64_t MainWindow::tc_base_ms() const {
+    if (!is_timed()) return 0;
+    return static_cast<int64_t>(kTimeControls[tc_index_].base_sec) * 1000LL;
+}
+
+int64_t MainWindow::tc_inc_ms() const {
+    if (!is_timed()) return 0;
+    return static_cast<int64_t>(kTimeControls[tc_index_].inc_sec) * 1000LL;
+}
+
+int64_t MainWindow::displayed_ms(int side) const {
+    int64_t ms = (side == 0) ? white_ms_ : black_ms_;
+    if (clock_running_ && clock_active_side_ == side) {
+        const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                 std::chrono::steady_clock::now() - clock_turn_start_)
+                                 .count();
+        ms -= std::max<int64_t>(0, elapsed);
+    }
+    return std::max<int64_t>(0, ms);
+}
+
+void MainWindow::reset_clocks() {
+    if (clock_timer_) clock_timer_->stop();
+    clock_running_ = false;
+    clock_active_side_ = 0;
+    clock_ply_ = -1;
+    flag_loser_ = -1;
+    white_ms_ = tc_base_ms();
+    black_ms_ = tc_base_ms();
+    update_clock_ui();
+}
+
+void MainWindow::start_clock_for(int side) {
+    if (!is_timed() || flag_loser_ >= 0) return;
+    clock_active_side_ = side;
+    clock_ply_ = static_cast<int>(history_.size());
+    clock_turn_start_ = std::chrono::steady_clock::now();
+    clock_running_ = true;
+    if (clock_timer_ && !clock_timer_->isActive()) clock_timer_->start();
+    update_clock_ui();
+}
+
+void MainWindow::stop_clock() {
+    if (clock_running_) {
+        const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                 std::chrono::steady_clock::now() - clock_turn_start_)
+                                 .count();
+        int64_t& rem = (clock_active_side_ == 0) ? white_ms_ : black_ms_;
+        rem = std::max<int64_t>(0, rem - std::max<int64_t>(0, elapsed));
+        clock_running_ = false;
+    }
+    if (clock_timer_) clock_timer_->stop();
+}
+
+void MainWindow::update_clock_ui() {
+    if (!clock_top_frame_ || !clock_bot_frame_) return;
+    const bool show = in_game() && is_timed();
+    clock_top_frame_->setVisible(show);
+    clock_bot_frame_->setVisible(show);
+    if (!show) return;
+
+    const int top_side = flipped_ ? 0 : 1;
+    const int bot_side = flipped_ ? 1 : 0;
+
+    auto fill = [&](QFrame* frame, QLabel* side_lbl, QLabel* time_lbl, int side) {
+        const int64_t ms = displayed_ms(side);
+        const bool active = clock_running_ && clock_active_side_ == side && flag_loser_ < 0;
+        const bool low = ms < 20'000;
+        side_lbl->setText(side == 0 ? "Белые" : "Чёрные");
+        time_lbl->setText(format_clock_ms(ms));
+        side_lbl->setStyleSheet(QString("color: %1; font-weight: %2;")
+                                    .arg(active ? theme::FG : theme::FG_DIM)
+                                    .arg(active ? "bold" : "normal"));
+        const QString tcol = (ms == 0 || low) ? QStringLiteral("#cf4f3a")
+                                              : (active ? QStringLiteral("#3fb35f") : theme::FG);
+        time_lbl->setStyleSheet(QString("color: %1;").arg(tcol));
+        frame->setStyleSheet(
+            active ? QString("QFrame#toolbar { border: 1px solid %1; }").arg(theme::ACCENT)
+                   : QString());
+    };
+    fill(clock_top_frame_, clock_top_side_, clock_top_time_, top_side);
+    fill(clock_bot_frame_, clock_bot_side_, clock_bot_time_, bot_side);
+}
+
+void MainWindow::on_clock_tick() {
+    if (!clock_running_ || !in_game() || !is_timed()) {
+        if (clock_timer_) clock_timer_->stop();
+        return;
+    }
+    const int64_t rem = displayed_ms(clock_active_side_);
+    update_clock_ui();
+    if (rem <= 0) {
+        trigger_flag_timeout(clock_active_side_);
+    }
+}
+
+void MainWindow::trigger_flag_timeout(int loser_side) {
+    if (flag_loser_ >= 0) return;
+    flag_loser_ = loser_side;
+    if (loser_side == 0) white_ms_ = 0;
+    else black_ms_ = 0;
+    clock_running_ = false;
+    if (clock_timer_) clock_timer_->stop();
+    stop_search();
+    cursor_ = static_cast<int>(history_.size());
+    refresh_position();
+}
+
+int MainWindow::engine_time_budget_ms(int64_t rem_ms, int64_t inc_ms, int plies) {
+    const double moves_to_go = (plies < 24) ? 38.0 : 28.0;
+    const double target = rem_ms / moves_to_go + inc_ms * 0.75;
+    const double reserve = std::min(rem_ms * 0.25, 1500.0);
+    const double cap = std::max(40.0, std::min(rem_ms * 0.30, rem_ms - reserve));
+    return std::clamp(static_cast<int>(target), 40, static_cast<int>(cap));
 }
 
 // ───────────────────────────────── Network ────────────────────────────────
@@ -1467,9 +1746,14 @@ void MainWindow::load_settings() {
     spin_analysis_->setValue(s.value("analysis_sims", 0).toInt());
     spin_play_->setValue(s.value("play_sims", 1200).toInt());
     spin_shallow_->setValue(s.value("shallow_sims", 240).toInt());
-    spin_cpuct_->setValue(s.value("cpuct", 1745).toInt());
+    spin_cpuct_->setValue(s.value("cpuct", 1000).toInt());
     spin_contempt_->setValue(s.value("contempt", 0).toInt());
     flipped_ = s.value("flipped", false).toBool();
+    tc_index_ = std::clamp(s.value("time_control", 0).toInt(), 0, kTimeControlCount - 1);
+    if (time_control_) {
+        QSignalBlocker b(time_control_);
+        time_control_->setCurrentIndex(tc_index_);
+    }
     archive_dir_ = s.value("archive", "").toString();
     const int variant = s.value("variant", 0).toInt();
     if (variant == 1) start_fen_ = kGothicFen;
@@ -1497,6 +1781,7 @@ void MainWindow::save_settings() {
     s.setValue("cpuct", spin_cpuct_->value());
     s.setValue("contempt", spin_contempt_->value());
     s.setValue("flipped", flipped_);
+    s.setValue("time_control", tc_index_);
     if (!archive_dir_.isEmpty()) s.setValue("archive", archive_dir_);
     s.setValue("variant", variant_ ? variant_->currentIndex() : 0);
     s.endGroup();

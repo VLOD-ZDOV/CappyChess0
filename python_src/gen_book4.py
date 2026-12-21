@@ -31,16 +31,20 @@ def uci(m):
 
 
 def enumerate_lines(plies):
-    lvl = [[]]
+    lvl = [(CapablancaEngine(), [])]
     for _ in range(plies):
         nxt = []
-        for seq in lvl:
-            e = CapablancaEngine()
-            for m in seq:
-                e.make_move_int(m)
-            nxt.extend(seq + [m] for m in e.get_legal_moves_int())
+        seen = set()
+        for eng, seq in lvl:
+            for m in eng.get_legal_moves_int():
+                child = eng.copy()
+                child.make_move_int(m)
+                h = child.position_hash()
+                if h not in seen:
+                    seen.add(h)
+                    nxt.append((child, seq + [m]))
         lvl = nxt
-    return [[uci(m) for m in seq] for seq in lvl]
+    return [[uci(m) for m in seq] for _, seq in lvl]
 
 
 class Engine:

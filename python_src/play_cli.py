@@ -58,8 +58,10 @@ def load_engine_from(moves):
     return e
 
 
-def net_move(net, device, engine, sims, batch, parallel):
-    mcts = UltraFastMCTS(net, device, c_puct=1.745, batch_size=1,
+def net_move(net, device, engine, sims, batch, parallel,
+             c_puct=1.0, policy_temp=1.3):
+    mcts = UltraFastMCTS(net, device, c_puct=c_puct, rust_c_puct=c_puct,
+                         policy_temp=policy_temp, batch_size=1,
                          add_dirichlet=False, parallel_sims=parallel)
     tree = mcts.new_tree([engine])
     mcts.run_search(tree, sims)
@@ -78,6 +80,8 @@ def main():
     ap.add_argument("checkpoint")
     ap.add_argument("--sims", type=int, default=800)
     ap.add_argument("--parallel", type=int, default=32)
+    ap.add_argument("--c-puct", type=float, default=1.0)
+    ap.add_argument("--policy-temp", type=float, default=1.3)
     ap.add_argument("--side", choices=["white", "black"], default="white",
                     help="сторона ЧЕЛОВЕКА")
     ap.add_argument("--archive-dir", default="", help="писать законченные партии в архив")
@@ -118,7 +122,9 @@ def main():
             return None
         with torch.inference_mode():
             mv, q, d, top = net_move(net, device, engine, args.sims,
-                                     1, args.parallel)
+                                     1, args.parallel,
+                                     c_puct=args.c_puct,
+                                     policy_temp=args.policy_temp)
         engine.make_move_int(mv)
         state["moves"].append(mv)
         alts = "  ".join(f"{move_to_uci(m)} {p:.0%}" for p, m in top)
