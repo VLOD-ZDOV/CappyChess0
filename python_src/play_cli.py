@@ -84,7 +84,10 @@ def main():
     ap.add_argument("--policy-temp", type=float, default=1.3)
     ap.add_argument("--side", choices=["white", "black"], default="white",
                     help="сторона ЧЕЛОВЕКА")
-    ap.add_argument("--archive-dir", default="", help="писать законченные партии в архив")
+    ap.add_argument("--archive-dir",
+                    default=os.path.join(os.path.dirname(os.path.abspath(__file__)), "archive"),
+                    help="писать законченные партии в архив "
+                         "(по умолчанию: python_src/archive; '' — отключить)")
     ap.add_argument("--move", default=None, help="сделать один ход и выйти")
     ap.add_argument("--state", default="play_state.json")
     ap.add_argument("--new", action="store_true", help="начать партию заново")

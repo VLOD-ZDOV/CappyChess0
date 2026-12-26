@@ -101,7 +101,7 @@ void launch_extract_ranks_6_7_f16(
 void launch_attn_policy_promo_f16(
     const __half* pq, const __half* pk,
     float* policy_out,
-    int batch, int d_promo, cudaStream_t stream);
+    int batch, int d_promo, cudaStream_t stream, bool accumulate = false);
 
 void launch_mean_pool_tokens_f16(
     const __half* tokens, __half* pooled,

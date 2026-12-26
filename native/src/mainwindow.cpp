@@ -40,9 +40,11 @@
 #include "analysispanel.h"
 #include "archivepanel.h"
 #include "boardwidget.h"
+#include "cudadialog.h"
 #include "evalgraph.h"
 #include "netsync.h"
 #include "theme.h"
+#include "theorypanel.h"
 #include "trainertab.h"
 
 namespace {
@@ -181,6 +183,8 @@ MainWindow::MainWindow() {
         QSignalBlocker block(variant_);
         variant_->setCurrentIndex(start_fen_.empty() ? 0 : 1);
     }
+    if (theory_) theory_->set_variant(!start_fen_.empty());
+    refresh_cuda_status(false);
     new_game();
 
     // Load network and archive after the first paint unless overridden by CLI.
@@ -196,6 +200,7 @@ MainWindow::MainWindow() {
             return;
         }
         status_->setText("Сеть не загружена — кнопка «Сеть…» или вкладка «Настройки»");
+        QTimer::singleShot(450, this, &MainWindow::maybe_prompt_cuda_download);
     });
 
     QTimer::singleShot(350, this, [this] {
@@ -460,12 +465,14 @@ QWidget* MainWindow::build_analysis_tab() {
     panel_ = new AnalysisPanel();
     book_ = new BookPanel();
     archive_ = new ArchivePanel();
+    theory_ = new TheoryPanel();
 
     right_tabs_ = new QTabWidget();
     right_tabs_->setFocusPolicy(Qt::NoFocus);
     right_tabs_->addTab(panel_, "Анализ");
     right_tabs_->addTab(book_, "Книга");
     right_tabs_->addTab(archive_, "Архив");
+    right_tabs_->addTab(theory_, "Теория");
 
     moves_table_ = new QTableWidget(0, 5);
     moves_table_->setHorizontalHeaderLabels({"", "Ход", "Белые", "Лучший", "Узлы"});
@@ -542,6 +549,7 @@ QWidget* MainWindow::build_analysis_tab() {
     connect(panel_, &AnalysisPanel::hover_pv, board_, &BoardWidget::set_preview);
     connect(book_, &BookPanel::move_activated, this, &MainWindow::on_human_move);
     connect(archive_, &ArchivePanel::game_chosen, this, &MainWindow::open_archive_game);
+    connect(theory_, &TheoryPanel::open_line_requested, this, &MainWindow::open_theory_line);
 
     connect(btn_net, &QPushButton::clicked, this, &MainWindow::choose_net_file);
     connect(btn_open, &QPushButton::clicked, this, [this] { open_pgn(); });
@@ -642,11 +650,43 @@ QWidget* MainWindow::build_settings_tab() {
     ar_lay->addWidget(ar_load);
     lay->addWidget(ar_box);
 
-    auto* dev_box = new QGroupBox("Счёт");
+    auto* dev_box = new QGroupBox("Счёт и ускорение CUDA");
     auto* dl2 = new QFormLayout(dev_box);
     device_big_ = new QComboBox();
     device_big_->addItems(kDevices);
     dl2->addRow("Устройство", device_big_);
+
+    cuda_status_label_ = new QLabel("проверяю CUDA…");
+    cuda_status_label_->setWordWrap(true);
+    cuda_status_label_->setTextFormat(Qt::RichText);
+    dl2->addRow("CUDA (GPU)", cuda_status_label_);
+
+    auto* cuda_btns_row = new QWidget();
+    auto* cbl = new QHBoxLayout(cuda_btns_row);
+    cbl->setContentsMargins(0, 0, 0, 0);
+    cbl->setSpacing(6);
+    auto* btn_find_cuda = make_button("Найти CUDA", "Просканировать систему, CUDA_PATH, venv и локальный кеш");
+    auto* btn_dl_cuda = make_button("Скачать / настроить CUDA…",
+                                    "Показать диагностику, скачать ORT CUDA-провайдер и ссылки на CUDA 12 / cuDNN 9");
+    btn_dl_cuda->setObjectName("primary");
+    cbl->addWidget(btn_find_cuda);
+    cbl->addWidget(btn_dl_cuda);
+    cbl->addStretch();
+    dl2->addRow("", cuda_btns_row);
+
+    auto* cuda_dir_row = new QWidget();
+    auto* cdl = new QHBoxLayout(cuda_dir_row);
+    cdl->setContentsMargins(0, 0, 0, 0);
+    cdl->setSpacing(6);
+    cuda_dir_edit_ = new QLineEdit();
+    cuda_dir_edit_->setPlaceholderText("необязательно: папка с CUDA 12 / cuDNN 9 или venv");
+    auto* btn_cuda_browse = make_button("Обзор…");
+    auto* btn_cuda_clear = make_button("Сброс");
+    cdl->addWidget(cuda_dir_edit_, 1);
+    cdl->addWidget(btn_cuda_browse);
+    cdl->addWidget(btn_cuda_clear);
+    dl2->addRow("Папка CUDA", cuda_dir_row);
+
     lay->addWidget(dev_box);
 
     auto* hint = new QLabel(
@@ -675,6 +715,49 @@ QWidget* MainWindow::build_settings_tab() {
     });
     connect(device_big_, &QComboBox::currentIndexChanged, this,
             [this](int idx) { device_->setCurrentIndex(idx); });
+    connect(btn_find_cuda, &QPushButton::clicked, this, [this] {
+        cuda_custom_dir_ = cuda_dir_edit_->text().trimmed();
+        save_settings();
+        const CudaDiagnostics diag = run_cuda_probe(true);
+        refresh_cuda_status(false);
+        if (diag.ready()) {
+            status_->setText("CUDA найдена и готова к работе.");
+            if (!net_path_value_.isEmpty() && QFileInfo::exists(net_path_value_) && !net_.on_gpu()) {
+                const QString dev = kDeviceIds.value(device_->currentIndex(), "auto");
+                if (dev == "auto" || dev == "cuda") {
+                    set_net(net_path_value_);
+                }
+            }
+        } else {
+            open_cuda_setup_dialog(false);
+        }
+    });
+    connect(btn_dl_cuda, &QPushButton::clicked, this,
+            [this] { open_cuda_setup_dialog(false); });
+    connect(btn_cuda_browse, &QPushButton::clicked, this, [this] {
+        const QString dir = QFileDialog::getExistingDirectory(
+            this, "Папка с библиотеками CUDA 12 / cuDNN 9 / venv");
+        if (!dir.isEmpty()) {
+            cuda_dir_edit_->setText(dir);
+            cuda_custom_dir_ = dir;
+            save_settings();
+            refresh_cuda_status(true);
+        }
+    });
+    connect(btn_cuda_clear, &QPushButton::clicked, this, [this] {
+        cuda_dir_edit_->clear();
+        cuda_custom_dir_.clear();
+        save_settings();
+        refresh_cuda_status(true);
+    });
+    connect(cuda_dir_edit_, &QLineEdit::editingFinished, this, [this] {
+        const QString dir = cuda_dir_edit_->text().trimmed();
+        if (dir != cuda_custom_dir_) {
+            cuda_custom_dir_ = dir;
+            save_settings();
+            refresh_cuda_status(true);
+        }
+    });
     connect(ar_browse, &QPushButton::clicked, this, [this] {
         const QString path = QFileDialog::getExistingDirectory(this, "Каталог архива");
         if (!path.isEmpty()) archive_path_->setText(path);
@@ -768,6 +851,14 @@ void MainWindow::update_board() {
     board_->set_flipped(flipped_);
     eval_bar_->set_flipped(flipped_);
     update_book();
+    if (theory_) {
+        QStringList played;
+        played.reserve(cursor_);
+        for (int i = 0; i < cursor_ && i < static_cast<int>(history_.size()); ++i) {
+            played.push_back(QString::fromStdString(move_uci(history_[static_cast<size_t>(i)])));
+        }
+        theory_->set_played_moves(played);
+    }
 }
 
 bool MainWindow::engine_to_move() const {
@@ -1034,6 +1125,7 @@ void MainWindow::join_retired() {
 
 void MainWindow::on_variant_changed(int index) {
     start_fen_ = (index == 1) ? kGothicFen : "";
+    if (theory_) theory_->set_variant(index == 1);
     new_game();
 
     QString dir = archive_dir_;
@@ -1417,6 +1509,54 @@ void MainWindow::open_archive_game(int gid) {
                          .arg(history_.size()));
 }
 
+void MainWindow::open_theory_line(const QStringList& moves_uci, int seek_target, const QString& title) {
+    if (moves_uci.isEmpty()) return;
+    Engine probe = start_fen_.empty() ? Engine() : Engine::from_fen(start_fen_);
+    std::vector<uint32_t> moves;
+    moves.reserve(static_cast<size_t>(moves_uci.size()));
+    for (const QString& token_raw : moves_uci) {
+        const QString token = token_raw.trimmed().toLower();
+        const std::vector<uint32_t> legal = probe.legal_moves();
+        uint32_t found = 0xFFFFFFFFu;
+        for (uint32_t m : legal) {
+            if (QString::fromStdString(move_uci(m)) == token) {
+                found = m;
+                break;
+            }
+        }
+        if (found == 0xFFFFFFFFu) break;
+        probe.move(found);
+        moves.push_back(found);
+        if (probe.is_over()) break;
+    }
+    if (moves.empty()) return;
+
+    stop_search();
+    if (mode_index_ != 0 && mode_) {
+        QSignalBlocker b(mode_);
+        mode_->setCurrentIndex(0);
+        mode_index_ = 0;
+        hint_label_->setVisible(false);
+    }
+    game_log_.reset();
+    game_resigned_ = false;
+    reset_clocks();
+    has_hint_ = false;
+    history_ = std::move(moves);
+    cursor_ = std::clamp(seek_target, 0, static_cast<int>(history_.size()));
+    evals_.clear();
+    snapshots_.clear();
+    tree_.clear();
+
+    title_label_->setText(title);
+    board_->clear_selection();
+    refresh_position();
+    status_->setText(QString("Теория: %1 (полуход %2 из %3). ← → или колесо мыши — листать.")
+                         .arg(title)
+                         .arg(cursor_)
+                         .arg(history_.size()));
+}
+
 void MainWindow::open_pgn(const QString& file) {
     const QString path = file.isEmpty()
                              ? QFileDialog::getOpenFileName(this, "Открыть партию", QString(),
@@ -1668,6 +1808,7 @@ void MainWindow::set_net(const QString& raw_path) {
 
     stop_search();
     join_retired();
+    Net::set_cuda_search_dirs(collect_extra_cuda_dirs());
     status_->setText("Загружаю сеть…");
     QApplication::setOverrideCursor(Qt::WaitCursor);
     QApplication::processEvents();
@@ -1678,6 +1819,20 @@ void MainWindow::set_net(const QString& raw_path) {
     QApplication::restoreOverrideCursor();
     if (!ok) {
         status_->setText("Сеть не загружена");
+        if (dev == "cuda" && !headless_) {
+            QMessageBox box(this);
+            box.setIcon(QMessageBox::Warning);
+            box.setWindowTitle("CUDA недоступна");
+            box.setText(QString("Не удалось запустить сеть на видеокарте (CUDA):\n%1")
+                            .arg(QString::fromStdString(err)));
+            auto* setup_btn = box.addButton("Найти / скачать CUDA…", QMessageBox::AcceptRole);
+            box.addButton("Закрыть", QMessageBox::RejectRole);
+            box.exec();
+            if (box.clickedButton() == setup_btn) {
+                open_cuda_setup_dialog(false);
+            }
+            return;
+        }
         QMessageBox::critical(this, "Сеть",
                               QString("Не удалось загрузить %1:\n%2")
                                   .arg(path, QString::fromStdString(err)));
@@ -1703,6 +1858,9 @@ void MainWindow::set_net(const QString& raw_path) {
                              .arg(net_.recommended_batch_size()));
     } else {
         status_->setText(QString("Сеть загружена (CPU). Пробел — запустить анализ"));
+        if (dev == "auto") {
+            QTimer::singleShot(250, this, &MainWindow::maybe_prompt_cuda_download);
+        }
     }
 
     if (pending_analysis_ && !in_game()) {
@@ -1727,6 +1885,192 @@ void MainWindow::update_net_label() {
 void MainWindow::download_latest_net() {
     status_->setText("Ищу последний релиз…");
     sync_->fetch_latest();
+}
+
+// ───────────────────────────────── CUDA ───────────────────────────────────
+
+std::vector<std::string> MainWindow::collect_extra_cuda_dirs() const {
+    std::vector<std::string> dirs;
+    auto push_dir = [&](const QString& d) {
+        if (d.isEmpty()) return;
+        const QString clean = QDir::cleanPath(d);
+        if (!QFileInfo(clean).isDir()) return;
+        const std::string s = clean.toStdString();
+        if (std::find(dirs.begin(), dirs.end(), s) == dirs.end()) dirs.push_back(s);
+    };
+    auto push_venv_site_packages = [&](const QString& venv_root) {
+        if (venv_root.isEmpty() || !QFileInfo(venv_root).isDir()) return;
+#ifdef Q_OS_WIN
+        push_dir(venv_root + "/Lib/site-packages");
+#else
+        QDir lib_dir(venv_root + "/lib");
+        if (lib_dir.exists()) {
+            const QStringList pys = lib_dir.entryList({"python*"}, QDir::Dirs | QDir::NoDotAndDotDot);
+            for (const QString& py : pys) {
+                push_dir(lib_dir.filePath(py + "/site-packages"));
+            }
+        }
+#endif
+    };
+
+    if (!cuda_custom_dir_.isEmpty()) {
+        push_dir(cuda_custom_dir_);
+        push_venv_site_packages(cuda_custom_dir_);
+    }
+    push_dir(NetSync::cuda_cache_dir());
+
+    // Python venv from TrainerTab (if configured as a virtualenv) or local repo venv.
+    if (trainer_) {
+        const QString py = trainer_->python_path();
+        if (!py.isEmpty() && QFileInfo::exists(py)) {
+            QDir bin_dir(QFileInfo(py).absolutePath());
+            if (bin_dir.cdUp() && QFileInfo::exists(bin_dir.filePath("pyvenv.cfg"))) {
+                push_venv_site_packages(bin_dir.absolutePath());
+            }
+        }
+    }
+    const QString app_dir = QCoreApplication::applicationDirPath();
+    const QString cwd = QDir::currentPath();
+    for (const QString& cand :
+         {cwd + "/venv", app_dir + "/venv", app_dir + "/../venv", app_dir + "/../../venv"}) {
+        if (QFileInfo::exists(cand + "/pyvenv.cfg")) push_venv_site_packages(cand);
+    }
+    return dirs;
+}
+
+QString MainWindow::preferred_cuda_provider_install_dir() const {
+    const QString ort_dir = QString::fromStdString(Net::ort_library_dir());
+    if (!ort_dir.isEmpty() && QFileInfo(ort_dir).isDir() && QFileInfo(ort_dir).isWritable()) {
+        return ort_dir;
+    }
+#ifdef Q_OS_WIN
+    const QString app_lib = QCoreApplication::applicationDirPath();
+#else
+    const QString app_lib = QCoreApplication::applicationDirPath() + "/lib";
+#endif
+    if (QFileInfo(app_lib).isDir() && QFileInfo(app_lib).isWritable()) {
+        return app_lib;
+    }
+    return NetSync::cuda_cache_dir();
+}
+
+CudaDiagnostics MainWindow::run_cuda_probe(bool force_refresh) {
+    Net::set_cuda_search_dirs(collect_extra_cuda_dirs());
+    CudaDiagnostics diag = Net::probe_cuda({}, force_refresh);
+
+    if (force_refresh) {
+        nvidia_smi_checked_ = false;
+        cached_nvidia_smi_gpu_.clear();
+        cached_nvidia_smi_drv_.clear();
+    }
+    if (diag.gpu_name.empty()) {
+        if (!nvidia_smi_checked_) {
+            nvidia_smi_checked_ = true;
+            QProcess proc;
+            proc.start("nvidia-smi", {"--query-gpu=name,driver_version", "--format=csv,noheader"});
+            if (proc.waitForStarted(800) && proc.waitForFinished(1500) &&
+                proc.exitStatus() == QProcess::NormalExit && proc.exitCode() == 0) {
+                const QString line = QString::fromLocal8Bit(proc.readAllStandardOutput())
+                                         .split('\n', Qt::SkipEmptyParts)
+                                         .value(0)
+                                         .trimmed();
+                if (!line.isEmpty()) {
+                    const QStringList parts = line.split(',');
+                    cached_nvidia_smi_gpu_ = parts.value(0).trimmed();
+                    cached_nvidia_smi_drv_ = parts.value(1).trimmed();
+                }
+            }
+        }
+        if (!cached_nvidia_smi_gpu_.isEmpty()) {
+            diag.has_nvidia_gpu = true;
+            diag.gpu_name = cached_nvidia_smi_gpu_.toStdString();
+            if (diag.driver_version.empty() && !cached_nvidia_smi_drv_.isEmpty()) {
+                diag.driver_version = cached_nvidia_smi_drv_.toStdString();
+            }
+        }
+    }
+    return diag;
+}
+
+void MainWindow::refresh_cuda_status(bool force_refresh) {
+    const CudaDiagnostics diag = run_cuda_probe(force_refresh);
+    if (!cuda_status_label_) return;
+
+    if (diag.ready()) {
+        const QString gpu = diag.gpu_name.empty() ? QStringLiteral("NVIDIA GPU")
+                                                  : QString::fromStdString(diag.gpu_name);
+        cuda_status_label_->setText(
+            QString("<span style='color:#4cc96d; font-weight:bold;'>✓ Готова</span> — %1 "
+                    "(CUDA 12 + cuDNN 9 + ORT провайдер найдены)")
+                .arg(gpu.toHtmlEscaped()));
+    } else if (diag.has_nvidia_gpu) {
+        QStringList miss;
+        if (!diag.has_nvidia_driver) miss << "драйвер NVIDIA";
+        if (!diag.has_cuda12_runtime) {
+            miss << (diag.has_cuda13_only ? "CUDA 12 (найдена только CUDA 13)" : "CUDA 12");
+        }
+        if (!diag.has_cudnn9) miss << "cuDNN 9";
+        if (!diag.has_ort_cuda_provider) miss << "ORT CUDA-провайдер";
+        const QString gpu = diag.gpu_name.empty() ? QStringLiteral("NVIDIA")
+                                                  : QString::fromStdString(diag.gpu_name);
+        cuda_status_label_->setText(
+            QString("<span style='color:#e0932b; font-weight:bold;'>⚠ Не настроена</span> — "
+                    "видеокарта %1 найдена, но не хватает: %2")
+                .arg(gpu.toHtmlEscaped(), miss.join(", ").toHtmlEscaped()));
+    } else {
+        cuda_status_label_->setText(
+            QString("<span style='color:%1;'>Видеокарта NVIDIA не обнаружена</span>")
+                .arg(theme::FG_DIM));
+    }
+}
+
+void MainWindow::open_cuda_setup_dialog(bool allow_suppress) {
+    CudaSetupDialog dlg(
+        sync_,
+        [this](bool force) { return run_cuda_probe(force); },
+        preferred_cuda_provider_install_dir(),
+        allow_suppress,
+        this);
+
+    connect(&dlg, &CudaSetupDialog::custom_dir_selected, this, [this](const QString& dir) {
+        cuda_custom_dir_ = dir;
+        if (cuda_dir_edit_) cuda_dir_edit_->setText(dir);
+        save_settings();
+    });
+    connect(&dlg, &CudaSetupDialog::activate_cuda_requested, this, [this] {
+        refresh_cuda_status(true);
+        if (device_) {
+            const int cur = device_->currentIndex();
+            const QString id = kDeviceIds.value(cur, "auto");
+            if (id != "auto" && id != "cuda") {
+                device_->setCurrentIndex(1);  // cuda
+                return;
+            }
+        }
+        if (!net_path_value_.isEmpty() && QFileInfo::exists(net_path_value_)) {
+            set_net(net_path_value_);
+        }
+    });
+
+    dlg.exec();
+    if (allow_suppress && dlg.suppress_future_prompts()) {
+        suppress_cuda_prompt_ = true;
+        save_settings();
+    }
+    refresh_cuda_status(false);
+}
+
+void MainWindow::maybe_prompt_cuda_download() {
+    if (headless_ || suppress_cuda_prompt_ || cuda_prompted_this_run_) return;
+    if (net_.on_gpu()) return;
+    const QString dev = device_ ? kDeviceIds.value(device_->currentIndex(), "auto") : "auto";
+    if (dev == "cpu") return;
+
+    const CudaDiagnostics diag = run_cuda_probe(false);
+    if (!diag.has_nvidia_gpu || diag.ready()) return;
+
+    cuda_prompted_this_run_ = true;
+    open_cuda_setup_dialog(true);
 }
 
 // ─────────────────────────────── Settings ─────────────────────────────────
@@ -1766,6 +2110,9 @@ void MainWindow::load_settings() {
         }
     }
     archive_path_->setText(archive_dir_);
+    cuda_custom_dir_ = s.value("cuda_custom_dir", "").toString();
+    if (cuda_dir_edit_) cuda_dir_edit_->setText(cuda_custom_dir_);
+    suppress_cuda_prompt_ = s.value("suppress_cuda_prompt", false).toBool();
     s.endGroup();
 }
 
@@ -1784,5 +2131,7 @@ void MainWindow::save_settings() {
     s.setValue("time_control", tc_index_);
     if (!archive_dir_.isEmpty()) s.setValue("archive", archive_dir_);
     s.setValue("variant", variant_ ? variant_->currentIndex() : 0);
+    s.setValue("cuda_custom_dir", cuda_custom_dir_);
+    s.setValue("suppress_cuda_prompt", suppress_cuda_prompt_);
     s.endGroup();
 }

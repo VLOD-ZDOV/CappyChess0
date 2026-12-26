@@ -106,6 +106,7 @@ def main():
     ap.add_argument("--smolgen-mode", choices=["dense", "reachable", "lowrank"],
                     default="dense")
     ap.add_argument("--ray-scan", action="store_true")
+    ap.add_argument("--los-bias", action="store_true")
     ap.add_argument("--attn-value-head", action="store_true")
     ap.add_argument("--kv-heads", type=int, default=0)
     ap.add_argument("--ffn-mult-schedule", choices=["", "pyramid"], default="")
@@ -149,6 +150,7 @@ def main():
         res_branch_zero_init=a.res_branch_zero_init,
         smolgen_mode=a.smolgen_mode,
         ray_scan=a.ray_scan,
+        los_bias=a.los_bias,
         attn_value_head=a.attn_value_head,
         kv_heads=a.kv_heads,
         ffn_mult_schedule=a.ffn_mult_schedule,

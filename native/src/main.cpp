@@ -25,9 +25,11 @@ int main(int argc, char** argv) {
     app.setStyleSheet(theme::styleSheet());
 
     MainWindow window;
-    window.show();
-
     const QStringList args = app.arguments();
+    if (args.contains("--shot") || qEnvironmentVariable("QT_QPA_PLATFORM") == "offscreen") {
+        window.set_headless(true);
+    }
+    window.show();
     if (args.contains("--cpu")) window.set_device_by_name("cpu");
     if (args.contains("--npu")) window.set_device_by_name("npu");
     const int dev_arg = args.indexOf("--device");
@@ -55,7 +57,8 @@ int main(int argc, char** argv) {
     for (int i = 1; i < args.size(); ++i) {
         const QString& a = args[i];
         if (a.startsWith("--")) {
-            if (a != "--cpu" && a != "--npu" && a != "--analyze" && a != "--train-run" && a != "--download-net")
+            if (a != "--cpu" && a != "--npu" && a != "--analyze" && a != "--train-run" &&
+                a != "--download-net" && a != "--cuda-dialog")
                 ++i;  // skip flag value
             continue;
         }
@@ -77,17 +80,22 @@ int main(int argc, char** argv) {
     const int rtab = args.indexOf("--rtab");
     if (rtab >= 0 && rtab + 1 < args.size()) {
         const QString n = args[rtab + 1].toLower();
-        window.select_right_tab(n == "book" ? 1 : n == "archive" ? 2 : 0);
+        window.select_right_tab(n == "book" ? 1 : n == "archive" ? 2 : n == "theory" ? 3 : 0);
     }
     if (args.contains("--train-run")) window.start_training();
     if (args.contains("--download-net")) window.download_net_now();
+    if (args.contains("--cuda-dialog")) {
+        QTimer::singleShot(150, &window, [&window] { window.open_cuda_dialog_cli(); });
+    }
     const int shot = args.indexOf("--shot");
     if (shot >= 0 && shot + 1 < args.size()) {
         const QString path = args[shot + 1];
         int delay = qEnvironmentVariableIntValue("CB_SHOT_DELAY");
         if (delay <= 0) delay = 1500;
         QTimer::singleShot(delay, &app, [&window, path] {
-            window.grab().save(path);
+            QWidget* target = QApplication::activeModalWidget();
+            if (!target) target = &window;
+            target->grab().save(path);
             QCoreApplication::quit();
         });
     }

@@ -59,8 +59,11 @@ add_executable(capablanca-gui
   src/analysispanel.cpp
   src/archive.cpp
   src/archivepanel.cpp
+  src/cudadialog.cpp
   src/evalgraph.cpp
   src/netsync.cpp
+  src/openingtheory.cpp
+  src/theorypanel.cpp
   src/trainertab.cpp
 )
 

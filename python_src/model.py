@@ -51,7 +51,7 @@ ARCH_FIELDS = (
     "ffn_mult_schedule", "interleave_conv", "loop_blocks",
     "early_exit_layer", "enable_attack_head", "enable_hl_gauss_value",
     "enable_q_head", "canon_layers", "enable_optimistic_policy",
-    "enable_value_error_head", "enable_mtp",
+    "enable_value_error_head", "enable_mtp", "los_bias",
 )
 
 
@@ -178,6 +178,65 @@ class Smolgen(nn.Module):
         return y.view(B, self.heads, self.n_sq, self.n_sq)
 
 
+class LosXRayEncoder(nn.Module):
+    """Exact 4-channel line-of-sight & 1-blocker X-ray geometry maps (B, 4, 80, 80).
+
+    Channels:
+      0: unobstructed orthogonal ray (R/Q/C direct line of sight)
+      1: unobstructed diagonal ray (B/Q/A direct line of sight)
+      2: 1-blocker orthogonal ray (pin / skewer / X-ray)
+      3: 1-blocker diagonal ray (pin / skewer / X-ray)
+    Zero learnable parameters; all index tables are non-persistent buffers.
+    """
+
+    N_CHANNELS = 4
+
+    def __init__(self, board_h: int = 8, board_w: int = 10):
+        super().__init__()
+        n_sq = board_h * board_w
+        max_between = max(board_h, board_w) - 2
+        orth_mask = torch.zeros(n_sq, n_sq, dtype=torch.bool)
+        diag_mask = torch.zeros(n_sq, n_sq, dtype=torch.bool)
+        between_idx = torch.full((n_sq, n_sq, max_between), n_sq, dtype=torch.long)
+
+        for i in range(n_sq):
+            ri, fi = divmod(i, board_w)
+            for j in range(n_sq):
+                if i == j:
+                    continue
+                rj, fj = divmod(j, board_w)
+                dr, df = rj - ri, fj - fi
+                is_orth = (dr == 0) or (df == 0)
+                is_diag = abs(dr) == abs(df)
+                if not (is_orth or is_diag):
+                    continue
+                if is_orth:
+                    orth_mask[i, j] = True
+                else:
+                    diag_mask[i, j] = True
+                sr = (1 if dr > 0 else (-1 if dr < 0 else 0))
+                sf = (1 if df > 0 else (-1 if df < 0 else 0))
+                steps = max(abs(dr), abs(df)) - 1
+                for k in range(steps):
+                    between_idx[i, j, k] = (ri + (k + 1) * sr) * board_w + (fi + (k + 1) * sf)
+
+        self.register_buffer("orth_mask", orth_mask, persistent=False)
+        self.register_buffer("diag_mask", diag_mask, persistent=False)
+        self.register_buffer("between_idx", between_idx, persistent=False)
+
+    def forward(self, boards: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
+        occ = (boards[:, :16] > 0.5).any(dim=1).flatten(1).to(torch.int16)  # (B, 80)
+        occ_pad = F.pad(occ, (0, 1))                                         # (B, 81), sentinel=0
+        blockers = occ_pad[:, self.between_idx].sum(dim=-1)                  # (B, 80, 80)
+        is_los = blockers == 0
+        is_xray = blockers == 1
+        c0 = self.orth_mask & is_los
+        c1 = self.diag_mask & is_los
+        c2 = self.orth_mask & is_xray
+        c3 = self.diag_mask & is_xray
+        return torch.stack((c0, c1, c2, c3), dim=1).to(dtype)
+
+
 class MultiHeadAttentionRPB(nn.Module):
     """MHA with Relative Position Bias (no Smolgen). Pre-LN style.
 
@@ -191,7 +250,8 @@ class MultiHeadAttentionRPB(nn.Module):
                  board_h: int = 8, board_w: int = 10,
                  qkv_bias: bool = True, qk_norm: bool = False,
                  value_residual: bool = False, smolgen: nn.Module = None,
-                 gated_attention: bool = False, kv_heads: int = 0):
+                 gated_attention: bool = False, kv_heads: int = 0,
+                 los_bias: bool = False):
         super().__init__()
         assert d_model % heads == 0, f"d_model={d_model} must be divisible by heads={heads}"
         eff_kv = heads if kv_heads == 0 else kv_heads
@@ -207,6 +267,12 @@ class MultiHeadAttentionRPB(nn.Module):
         self.out_proj = nn.Linear(d_model, d_model)
         self.rpb = RelativePositionBias(heads, board_h, board_w)
         self.smolgen = smolgen
+        self.los_bias = los_bias
+        if los_bias:
+            # Per-head scalar weights for [orth_los, diag_los, orth_xray, diag_xray].
+            # Zero-initialized so warm-start from existing checkpoints is exact identity.
+            self.los_bias_weight = nn.Parameter(
+                torch.zeros(heads, LosXRayEncoder.N_CHANNELS))
         if qk_norm:
             self.q_norm = _make_norm(self.head_dim, use_rmsnorm=True)
             self.k_norm = _make_norm(self.head_dim, use_rmsnorm=True)
@@ -220,7 +286,8 @@ class MultiHeadAttentionRPB(nn.Module):
             # One query-dependent gate per head (Gated Attention, NeurIPS 2025).
             self.attn_output_gate = nn.Linear(d_model, heads)
 
-    def forward(self, x: torch.Tensor, v_first: torch.Tensor = None):
+    def forward(self, x: torch.Tensor, v_first: torch.Tensor = None,
+                los_maps: torch.Tensor = None):
         """Returns (out, v) — `v` is this block's value tensor so the stack can
         feed the FIRST block's values back into the later ones (ResFormer)."""
         # x: (B, S, D)
@@ -240,10 +307,11 @@ class MultiHeadAttentionRPB(nn.Module):
             v = (1.0 - lam) * v + lam * v_first
         # Hand upward the mixed values in (B, S, kv_dim) form, before the head split.
         v_out = v
-        return self._attend_heads(q, k, v, x), v_out
+        return self._attend_heads(q, k, v, x, los_maps=los_maps), v_out
 
     def forward_qkv(self, q_input: torch.Tensor, k_input: torch.Tensor,
-                    v_input: torch.Tensor) -> torch.Tensor:
+                    v_input: torch.Tensor,
+                    los_maps: torch.Tensor = None) -> torch.Tensor:
         """Attention from independently depth-routed Q/K/V inputs.
 
         Inputs are already normalized. DCA uses this instead of applying one
@@ -257,10 +325,11 @@ class MultiHeadAttentionRPB(nn.Module):
                      None if bias is None else bias[dim:dim + kv_dim])
         v = F.linear(v_input, self.qkv.weight[dim + kv_dim:],
                      None if bias is None else bias[dim + kv_dim:])
-        return self._attend_heads(q, k, v, q_input)
+        return self._attend_heads(q, k, v, q_input, los_maps=los_maps)
 
     def _attend_heads(self, q: torch.Tensor, k: torch.Tensor,
-                      v: torch.Tensor, x: torch.Tensor) -> torch.Tensor:
+                      v: torch.Tensor, x: torch.Tensor,
+                      los_maps: torch.Tensor = None) -> torch.Tensor:
         B, S, D = q.shape
         # (B, S, h, hd) → (B, h, S, hd)
         q = q.view(B, S, self.heads, self.head_dim).transpose(1, 2)
@@ -285,6 +354,7 @@ class MultiHeadAttentionRPB(nn.Module):
             and q.dtype == k.dtype == v.dtype
             and q.dtype in (torch.float16, torch.bfloat16, torch.float32)
             and not torch.onnx.is_in_onnx_export()
+            and not self.los_bias
             and os.environ.get("CAPABLANCA_TRITON_ATTN", "0") == "1"
         )
         if can_triton:
@@ -309,6 +379,16 @@ class MultiHeadAttentionRPB(nn.Module):
                     pad = S - sm.shape[-1]
                     sm = F.pad(sm, (pad, 0, pad, 0))
                 bias = bias + sm
+            if self.los_bias and los_maps is not None:
+                los_b = torch.einsum(
+                    "hc,bcij->bhij",
+                    self.los_bias_weight.to(los_maps.dtype),
+                    los_maps,
+                )
+                if los_b.shape[-1] != S:
+                    pad = S - los_b.shape[-1]
+                    los_b = F.pad(los_b, (pad, 0, pad, 0))
+                bias = bias + los_b
             out = F.scaled_dot_product_attention(q, k, v, attn_mask=bias)
         if self.gated_attention:
             gate = torch.sigmoid(self.attn_output_gate(x))       # (B, S, heads)
@@ -543,7 +623,7 @@ class TransformerBlock(nn.Module):
                  value_residual: bool = False, hyper_streams: int = 0,
                  smolgen: nn.Module = None, gated_attention: bool = False,
                  dca_num_layers: int = 0, kv_heads: int = 0,
-                 canon_layers: bool = False):
+                 canon_layers: bool = False, los_bias: bool = False):
         super().__init__()
         # 0 = a plain residual; >0 = mHC with that many parallel streams.
         self.hyper_streams = hyper_streams
@@ -562,7 +642,8 @@ class TransformerBlock(nn.Module):
                                           value_residual=value_residual,
                                           smolgen=smolgen,
                                           gated_attention=gated_attention,
-                                          kv_heads=kv_heads)
+                                          kv_heads=kv_heads,
+                                          los_bias=los_bias)
         self.ln2 = _make_norm(d_model, use_rmsnorm)
         self.ffn = SwiGLU(d_model, ffn_mult) if swiglu else nn.Sequential(
             nn.Linear(d_model, d_model * ffn_mult),
@@ -570,10 +651,11 @@ class TransformerBlock(nn.Module):
             nn.Linear(d_model * ffn_mult, d_model),
         )
 
-    def forward(self, x: torch.Tensor, v_first: torch.Tensor = None):
+    def forward(self, x: torch.Tensor, v_first: torch.Tensor = None,
+                los_maps: torch.Tensor = None):
         if self.hyper_streams == 0:
             h_attn = self.canon_attn(x) if self.canon_layers else x
-            attn_out, v = self.attn(self.ln1(h_attn), v_first)
+            attn_out, v = self.attn(self.ln1(h_attn), v_first, los_maps=los_maps)
             x = x + attn_out
             h_ffn = self.canon_ffn(x) if self.canon_layers else x
             x = x + self.ffn(self.ln2(h_ffn))
@@ -582,7 +664,7 @@ class TransformerBlock(nn.Module):
         h = self.hc_attn.aggregate(x)
         if self.canon_layers:
             h = self.canon_attn(h)
-        attn_out, v = self.attn(self.ln1(h), v_first)
+        attn_out, v = self.attn(self.ln1(h), v_first, los_maps=los_maps)
         x = self.hc_attn.scatter(x, attn_out)
         h = self.hc_ffn.aggregate(x)
         if self.canon_layers:
@@ -590,10 +672,12 @@ class TransformerBlock(nn.Module):
         x = self.hc_ffn.scatter(x, self.ffn(self.ln2(h)))
         return x, v
 
-    def forward_dca(self, layers: torch.Tensor) -> torch.Tensor:
+    def forward_dca(self, layers: torch.Tensor,
+                    los_maps: torch.Tensor = None) -> torch.Tensor:
         q_input, k_input, v_input = self.dca_grn(layers)
         attn_out = self.attn.forward_qkv(
-            self.ln1(q_input), self.ln1(k_input), self.ln1(v_input))
+            self.ln1(q_input), self.ln1(k_input), self.ln1(v_input),
+            los_maps=los_maps)
         ff_out = self.ffn(self.ln2(attn_out + q_input))
         return ff_out + attn_out
 
@@ -1066,7 +1150,8 @@ class CapablancaNet(nn.Module):
                  canon_layers: bool = False,
                  enable_optimistic_policy: bool = False,
                  enable_value_error_head: bool = False,
-                 enable_mtp: bool = False):
+                 enable_mtp: bool = False,
+                 los_bias: bool = False):
         super().__init__()
         if res_block_type not in ("default", "bottleneck"):
             raise ValueError("res_block_type must be 'default' or 'bottleneck'")
@@ -1132,6 +1217,7 @@ class CapablancaNet(nn.Module):
         self.enable_optimistic_policy = enable_optimistic_policy
         self.enable_value_error_head = enable_value_error_head
         self.enable_mtp = enable_mtp
+        self.los_bias = los_bias
         self.policy_optimism = 0.0
 
         # ── Piece embedding (BT3 trick) ─────────────────────────────────────────
@@ -1190,6 +1276,8 @@ class CapablancaNet(nn.Module):
                 if ffn_mult_schedule == "pyramid" and idx < num_transformer_blocks // 2:
                     return max(2, ffn_mult // 2)
                 return ffn_mult
+            if los_bias:
+                self.los_encoder = LosXRayEncoder(self.BOARD_H, self.BOARD_W)
             self.transformer_blocks = nn.ModuleList([
                 TransformerBlock(num_channels, heads=transformer_heads,
                                  ffn_mult=_tb_ffn_mult(i),
@@ -1202,6 +1290,7 @@ class CapablancaNet(nn.Module):
                                  dca_num_layers=(min(dca_k + 2, i + 1) if dca_k > 0 else 0),
                                  kv_heads=kv_heads,
                                  canon_layers=canon_layers,
+                                 los_bias=los_bias,
                                  smolgen=(Smolgen(num_channels, transformer_heads,
                                                   self.BOARD_H * self.BOARD_W,
                                                   self.smolgen_shared,
@@ -1440,6 +1529,10 @@ class CapablancaNet(nn.Module):
                 nn.init.zeros_(block.canon_ffn.conv.weight)
                 nn.init.zeros_(block.canon_ffn.conv.bias)
 
+        if self.los_bias and self.num_transformer_blocks > 0:
+            for block in self.transformer_blocks:
+                nn.init.zeros_(block.attn.los_bias_weight)
+
         if self.enable_optimistic_policy:
             for lin in (self.opt_policy_head.q_proj, self.opt_policy_head.promo_q):
                 nn.init.xavier_uniform_(lin.weight, gain=0.1)
@@ -1477,7 +1570,8 @@ class CapablancaNet(nn.Module):
             nn.init.xavier_uniform_(last.weight, gain=0.01)
             nn.init.zeros_(last.bias)
 
-    def _forward_dca(self, tokens: torch.Tensor) -> torch.Tensor:
+    def _forward_dca(self, tokens: torch.Tensor,
+                     los_maps: torch.Tensor = None) -> torch.Tensor:
         first = tokens
         recent = []
         pooled = None
@@ -1486,7 +1580,7 @@ class CapablancaNet(nn.Module):
             if pooled is not None:
                 parts.append(pooled)
             parts.extend(recent)
-            out = block.forward_dca(torch.stack(parts))
+            out = block.forward_dca(torch.stack(parts), los_maps=los_maps)
             if len(recent) < self.dca_k:
                 recent.append(out)
             else:
@@ -1504,7 +1598,8 @@ class CapablancaNet(nn.Module):
         tok = rb(x.flatten(2).transpose(1, 2).contiguous())
         return tok.transpose(1, 2).contiguous().view(B, C, H, W)
 
-    def _forward_interleaved(self, x: torch.Tensor):
+    def _forward_interleaved(self, x: torch.Tensor,
+                             los_maps: torch.Tensor = None):
         B, C, H, W = x.shape
         R = len(self.res_blocks)
         T = len(self.transformer_blocks)
@@ -1547,7 +1642,7 @@ class CapablancaNet(nn.Module):
                     else:
                         tokens = board_tok
                     in_tokens = True
-                tokens, v = self.transformer_blocks[idx](tokens, v_first)
+                tokens, v = self.transformer_blocks[idx](tokens, v_first, los_maps=los_maps)
                 if v_first is None:
                     v_first = v
         if in_tokens:
@@ -1560,6 +1655,11 @@ class CapablancaNet(nn.Module):
     def _forward_impl(self, x: torch.Tensor, exit_early: bool = False,
                       return_aux: bool = False, return_value_err: bool = False,
                       return_q_move: bool = False):
+        los_maps = (
+            self.los_encoder(x, x.dtype)
+            if (self.los_bias and len(self.transformer_blocks) > 0)
+            else None
+        )
         # Optional piece embedding: project the 16 current-position piece planes
         # per-square to piece_embed_dim and concatenate with the raw input.
         if self.piece_embed_dim > 0:
@@ -1572,7 +1672,7 @@ class CapablancaNet(nn.Module):
         aux = {} if return_aux else None
 
         if self.interleave_conv:
-            x, tokens = self._forward_interleaved(x)
+            x, tokens = self._forward_interleaved(x, los_maps=los_maps)
         else:
             n_res = len(self.res_blocks)
             if self.ray_scan and n_res < 2:
@@ -1594,7 +1694,7 @@ class CapablancaNet(nn.Module):
                 if n_reg > 0:
                     tokens = torch.cat([self.registers.expand(B, -1, -1), tokens], dim=1)
                 if self.dca_k > 0:
-                    tokens = self._forward_dca(tokens)
+                    tokens = self._forward_dca(tokens, los_maps=los_maps)
                 else:
                     if self.hyper_streams > 0:
                         tokens = tokens.unsqueeze(2).expand(
@@ -1607,7 +1707,7 @@ class CapablancaNet(nn.Module):
                         for loop_i in range(n_loops):
                             tokens = tokens + self.loop_step_embed[loop_i] + self.loop_in_gate[loop_i] * x0
                             for tb in self.transformer_blocks:
-                                tokens, v = tb(tokens, v_first)
+                                tokens, v = tb(tokens, v_first, los_maps=los_maps)
                                 if v_first is None:
                                     v_first = v
                                 step_idx += 1
@@ -1620,7 +1720,7 @@ class CapablancaNet(nn.Module):
                                         aux["early_wdl"] = self.early_value_head(tok_e)
                     else:
                         for idx_tb, tb in enumerate(self.transformer_blocks):
-                            tokens, v = tb(tokens, v_first)
+                            tokens, v = tb(tokens, v_first, los_maps=los_maps)
                             if v_first is None:
                                 v_first = v
                             if self.early_exit_layer > 0 and (idx_tb + 1) == self.early_exit_layer:
@@ -1759,6 +1859,7 @@ def describe_arch(net) -> str:
         ("opt-policy", "enable_optimistic_policy", False),
         ("val-err", "enable_value_error_head", False),
         ("mtp", "enable_mtp", False),
+        ("los-bias", "los_bias", False),
     ):
         if getattr(net, attr, default) != default:
             opts.append(name)
@@ -1897,6 +1998,7 @@ def build_net_from_state_dict(raw_sd: dict):
     enable_optimistic_policy = "opt_policy_head.q_proj.weight" in sd
     enable_value_error_head = "value_error_head.0.weight" in sd
     enable_mtp = "mtp_head.head1.q_proj.weight" in sd
+    los_bias = "transformer_blocks.0.attn.los_bias_weight" in sd
     net = CapablancaNet(smolgen_dim=smolgen_dim,
                         num_channels=ch, num_res_blocks=bl,
                         num_transformer_blocks=tb, transformer_heads=heads,
@@ -1928,7 +2030,8 @@ def build_net_from_state_dict(raw_sd: dict):
                         canon_layers=canon_layers,
                         enable_optimistic_policy=enable_optimistic_policy,
                         enable_value_error_head=enable_value_error_head,
-                        enable_mtp=enable_mtp)
+                        enable_mtp=enable_mtp,
+                        los_bias=los_bias)
     target = net.state_dict()
     # The arch is inferred FROM this state_dict, so drops should be ~empty; a
     # real drop is a mismatch to surface (those weights stay default-initialised).

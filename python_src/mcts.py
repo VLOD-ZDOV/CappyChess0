@@ -110,7 +110,8 @@ class UltraFastMCTS:
                  rust_fpu: float = None, policy_temp: float = 1.0,
                  dirichlet_eps: float = None, disable_early_stop: bool = False,
                  forced_playouts_k: float = 0.0, rust_eval_cache_size: int = 0,
-                 value_err_weight_power: float = 0.0, q_fpu_weight: float = 0.0):
+                 value_err_weight_power: float = 0.0, q_fpu_weight: float = 0.0,
+                 cuda_engine: bool = False):
         # compile_mode: None, 'default', 'reduce-overhead', 'max-autotune'.
         # 'reduce-overhead' (CUDA graphs) crashes on Blackwell — do not use.
         #
@@ -122,7 +123,13 @@ class UltraFastMCTS:
         # positions, the evaluation differs by 0.0008. The engine is built for the fresh
         # weights right here, because generate_games creates the MCTS every iteration.
         self._trt = bool(trt_inference) and torch.cuda.is_available()
-        self._bf16_weights = bf16_weights and torch.cuda.is_available() and not self._trt
+        self._cuda_engine = bool(cuda_engine) and torch.cuda.is_available() and not self._trt
+        self._q_fpu_weight = max(0.0, min(1.0, float(q_fpu_weight)))
+        raw_net_q = net._orig_mod if hasattr(net, '_orig_mod') else net
+        self._bf16_weights = (
+            bf16_weights and torch.cuda.is_available()
+            and not self._trt and not self._cuda_engine
+        )
         if self._bf16_weights:
             import copy as _copy
             # Unwrap _orig_mod if net is already under torch.compile.
@@ -153,8 +160,6 @@ class UltraFastMCTS:
         # smeared, so the temperature must be BELOW one.
         self._policy_temp = float(policy_temp)
         self._value_err_power = max(0.0, float(value_err_weight_power))
-        self._q_fpu_weight = max(0.0, min(1.0, float(q_fpu_weight)))
-        raw_net_q = net._orig_mod if hasattr(net, '_orig_mod') else net
         self._use_q_move = (
             self._q_fpu_weight > 0.0
             and bool(getattr(raw_net_q, "enable_q_head", False))
@@ -174,7 +179,7 @@ class UltraFastMCTS:
 
         # torch.compile on top of the BF16 copy (if any) or the original net;
         # +15-50% raw inference speed on Blackwell with BF16.
-        self._compile_mode = None if self._trt else compile_mode
+        self._compile_mode = None if (self._trt or self._cuda_engine) else compile_mode
         # With TensorRT compilation is pointless: the graph will be replaced by
         # a ready engine anyway, and warming up the thing costs a minute per iteration.
         if self._compile_mode is not None and hasattr(torch, 'compile'):
@@ -198,11 +203,11 @@ class UltraFastMCTS:
             # NCHW, NOT channels_last: GroupNorm-heavy net, channels_last is
             # ~10-15% slower (see experiments/perf/); NCHW also makes the H2D
             # copy a plain memcpy (measured 1.1-1.3x faster).
-            if self._trt or nn_cache:
+            if self._trt or self._cuda_engine or nn_cache:
                 self.pinned_buf = torch.empty(
                     (MAX_LEAVES, INPUT_PLANES, BOARD_H, BOARD_W),
                     pin_memory=True,
-                    dtype=torch.float16 if self._trt else torch.bfloat16)
+                    dtype=torch.float16 if (self._trt or self._cuda_engine) else torch.bfloat16)
             else:
                 # The regular search path allocates per-slot buffers in _launch.
                 # Keep this large shared buffer lazy for direct synchronous calls.
@@ -222,6 +227,11 @@ class UltraFastMCTS:
             # profile of such a width TensorRT cannot build.
             trt_max = min(MAX_LEAVES, batch_size * self._parallel_sims * 2)
             self.net = TRTNet(self.net, self.device, max_batch=trt_max, refit=True)
+        elif self._cuda_engine:
+            from cuda_engine_wrapper import CudaEngineNet
+            ce_max = max(256, batch_size * self._parallel_sims)
+            src = net._orig_mod if hasattr(net, '_orig_mod') else net
+            self.net = CudaEngineNet(src, self.device, max_batch=ce_max)
         self.net.eval()
 
         # NN cache: for play (play_timed, ONNX engine); off in self-play and
@@ -258,7 +268,7 @@ class UltraFastMCTS:
 
     def sync_weights(self, net) -> bool:
         """Refresh the inference copy's weights in-place so torch.compile stays warm."""
-        if self._trt:
+        if self._trt or self._cuda_engine:
             if hasattr(self.net, "refit_from_net") and getattr(self.net, "refit_enabled", False):
                 self.net.refit_from_net(net)
                 self.clear_nn_cache()
@@ -389,22 +399,29 @@ class UltraFastMCTS:
 
         return self._infer_raw_nn(tensors)
 
+    def _batch_target(self, n: int) -> int:
+        if self._cuda_engine:
+            if n <= 32:
+                return _bucket_size(n, self._parallel_sims, pow2=False)
+            return ((n + 31) // 32) * 32
+        return _bucket_size(n, self._parallel_sims, pow2=self._compile_mode is not None)
+
     def _stage_input(self, tensors, buf=None):
         """Leaves → padded device tensor. buf — pinned staging buffer to use
         (default: the shared one). Returns (x, n)."""
         n = tensors.shape[0]
-        # Pad to a bucket (see _bucket_size): bounded shapes for torch.compile,
-        # minimal padding in eager mode.
-        ps = self._parallel_sims
-        target = _bucket_size(n, ps, pow2=self._compile_mode is not None)
+        # Pad to a bucket (see _bucket_size): bounded shapes for torch.compile /
+        # CUDA Graphs, minimal padding in eager mode.
+        target = self._batch_target(n)
         n_pad = target - n
         arr = np.ascontiguousarray(
             tensors.reshape(n, INPUT_PLANES, BOARD_H, BOARD_W)
         )
+        use_f16 = self._trt or self._cuda_engine
         if buf is None:
             if self.pinned_buf is None:
                 cap = max(self.pinned_size, target)
-                buf_dtype = ((torch.float16 if self._trt else torch.bfloat16)
+                buf_dtype = ((torch.float16 if use_f16 else torch.bfloat16)
                              if self._has_cuda else torch.float32)
                 self.pinned_buf = torch.empty(
                     (cap, INPUT_PLANES, BOARD_H, BOARD_W),
@@ -427,7 +444,7 @@ class UltraFastMCTS:
         if n_pad > 0:
             pad_idx = np.arange(n_pad) % n
             arr = np.concatenate([arr, arr[pad_idx]], axis=0)
-        target_dtype = (torch.float16 if self._trt else
+        target_dtype = (torch.float16 if use_f16 else
                         torch.bfloat16) if self._has_cuda else torch.float32
         cpu_t = torch.from_numpy(arr).to(target_dtype)
         return cpu_t.to(self.device, non_blocking=True), n
@@ -437,7 +454,7 @@ class UltraFastMCTS:
         tensors (policies, q, d, m, err, q_move) over the padded batch."""
         use_verr = (self._value_err_power > 0.0) and not self._trt
         use_qm = self._use_q_move
-        if self._trt or self._bf16_weights or not self._has_cuda:
+        if self._trt or self._cuda_engine or self._bf16_weights or not self._has_cuda:
             # TRT: FP16 engine; BF16 weights + BF16 input; CPU: all FP32.
             if use_qm:
                 out = self.net(x, return_value_err=use_verr, return_q_move=True)
@@ -539,17 +556,17 @@ class UltraFastMCTS:
         slot. Self-play works that way — the group waits for its answer, applies it and
         only then queues the next batch; two slots = two batches in flight."""
         n = tensors.shape[0]
-        target = _bucket_size(n, self._parallel_sims,
-                              pow2=self._compile_mode is not None)
+        target = self._batch_target(n)
         bufs = self._slot_bufs.get(slot)
         if bufs is None or bufs[0].shape[0] < target:
             cap = max(target, self.batch_size * self._parallel_sims)
-            cap = _bucket_size(cap, self._parallel_sims, pow2=True)
+            cap = self._batch_target(cap)
             # Its own input, not the shared pinned_buf: the synchronous _infer takes that one.
             qm_out = (torch.empty((cap, POLICY_SIZE), dtype=torch.float32, pin_memory=True)
                       if self._use_q_move else None)
+            in_dtype = torch.float16 if (self._trt or self._cuda_engine) else torch.bfloat16
             bufs = (torch.empty((cap, INPUT_PLANES, BOARD_H, BOARD_W),
-                                pin_memory=True, dtype=torch.bfloat16),
+                                pin_memory=True, dtype=in_dtype),
                     torch.empty((cap, POLICY_SIZE), dtype=torch.float32, pin_memory=True),
                     torch.empty((cap, 4), dtype=torch.float32, pin_memory=True),
                     torch.cuda.Event(),

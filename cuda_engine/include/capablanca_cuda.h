@@ -34,7 +34,7 @@ int cb_cuda_infer_f32(
 /* Device-memory inference (zero host copies).
  * d_boards_f16: (batch, 139, 8, 10) FP16 device pointer.
  * Output pointers are FP32 device pointers (may be NULL except needed outputs).
- * cuda_stream: cudaStream_t cast to void* (NULL uses engine internal stream). */
+ * cuda_stream: cudaStream_t cast to void* (NULL runs on default stream 0). */
 int cb_cuda_infer_device_f16(
     CbCudaEngine* eng,
     int batch,
@@ -46,8 +46,25 @@ int cb_cuda_infer_device_f16(
     void* cuda_stream
 );
 
+/* Same as cb_cuda_infer_device_f16 with optional d_q_move (batch, 7000) output. */
+int cb_cuda_infer_device_f16_q(
+    CbCudaEngine* eng,
+    int batch,
+    const void* d_boards_f16,
+    float* d_policy,
+    float* d_wdl,
+    float* d_mlh,
+    float* d_value_err,
+    float* d_q_move,
+    void* cuda_stream
+);
+
 /* Query last error message (never NULL). */
 const char* cb_cuda_last_error(const CbCudaEngine* eng);
+
+/* Reload CBW1 weights in-place into existing device buffers (preserves CUDA graphs & plans).
+ * Returns 0 on success, non-zero on error (check cb_cuda_last_error). */
+int cb_cuda_reload_weights(CbCudaEngine* eng, const char* weights_path);
 
 #ifdef __cplusplus
 }

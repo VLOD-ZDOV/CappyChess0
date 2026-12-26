@@ -20,7 +20,6 @@ import com.capablanca.chess.engine.MctsController
 import com.capablanca.chess.engine.NativeEngine
 import com.capablanca.chess.engine.OnnxEvaluator
 import com.capablanca.chess.engine.OpeningBookManager
-import com.capablanca.chess.engine.OpeningTrap
 import com.capablanca.chess.engine.PieceOnBoard
 import com.capablanca.chess.engine.PlyReview
 import com.capablanca.chess.engine.PositionState
@@ -51,7 +50,7 @@ enum class AppSection(val title: String) {
     GAME_REVIEW("Анализировать партию"),
     BOARD_EDITOR("Редактор доски"),
     ARCHIVE("Архив игр"),
-    OPENINGS("Опенинг / ловушки"),
+    OPENINGS("Дебюты и теория"),
     SETTINGS("Настройки")
 }
 
@@ -141,8 +140,6 @@ class AppController(private val context: Context) {
     var posState by mutableStateOf(PositionState(true, 0, false, false, -1, 0, 0f, 0f))
         private set
     var bookMoves by mutableStateOf<List<BookMove>>(emptyList())
-        private set
-    var openingTraps by mutableStateOf<List<OpeningTrap>>(emptyList())
         private set
 
     // Engine settings
@@ -263,7 +260,6 @@ class AppController(private val context: Context) {
                 savedGames = archiveRepo.loadAll()
             }
             refreshBookOnly()
-            reloadTraps()
         }
     }
 
@@ -302,20 +298,10 @@ class AppController(private val context: Context) {
         }
     }
 
-    fun reloadTraps(minGames: Int = 25, minWinPct: Int = 62) {
-        val v = variant
-        scope.launch {
-            openingTraps = withContext(Dispatchers.IO) {
-                bookManager.findTraps(v, minGames, minWinPct)
-            }
-        }
-    }
-
     fun setVariantAndReset(v: Variant) {
         variant = v
         customStartFen = ""
         newGame()
-        reloadTraps()
     }
 
     fun startFromCustomFen(fen: String, mode: PlayMode, section: AppSection) {

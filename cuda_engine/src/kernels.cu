@@ -1153,7 +1153,7 @@ void launch_extract_ranks_6_7_f16(
 
 __global__ void k_attn_policy_promo_f16(
     const __half* __restrict__ pq, const __half* __restrict__ pk,
-    float* __restrict__ policy_out, int d_promo, float scale) {
+    float* __restrict__ policy_out, int d_promo, float scale, bool accumulate) {
     int b = blockIdx.x;
     int idx = threadIdx.x; // 0..599 (10*10*6)
     if (idx >= 600) return;
@@ -1172,15 +1172,20 @@ __global__ void k_attn_policy_promo_f16(
         float2 c = __half22float2(pk2[d]);
         dot += a.x * c.x + a.y * c.y;
     }
-    policy_out[(size_t)b * POLICY_SIZE + 6400 + idx] = dot * scale;
+    size_t out_idx = (size_t)b * POLICY_SIZE + 6400 + idx;
+    if (accumulate) {
+        policy_out[out_idx] += dot * scale;
+    } else {
+        policy_out[out_idx] = dot * scale;
+    }
 }
 
 void launch_attn_policy_promo_f16(
     const __half* pq, const __half* pk,
     float* policy_out,
-    int batch, int d_promo, cudaStream_t stream) {
+    int batch, int d_promo, cudaStream_t stream, bool accumulate) {
     k_attn_policy_promo_f16<<<batch, 608, 0, stream>>>(
-        pq, pk, policy_out, d_promo, rsqrtf((float)d_promo));
+        pq, pk, policy_out, d_promo, rsqrtf((float)d_promo), accumulate);
 }
 
 // ── Cast FP16 -> FP32 ─────────────────────────────────────────────────────────

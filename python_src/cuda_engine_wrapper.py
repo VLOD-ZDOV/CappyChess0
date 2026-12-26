@@ -21,8 +21,10 @@ class CudaEngine:
         weights_path: str,
         max_batch: int = 256,
         use_cuda_graphs: bool = True,
-        lib_path: str = "/tmp/cuda-engine-build/libcapablanca_cuda.so",
+        lib_path: Optional[str] = None,
     ):
+        if lib_path is None:
+            lib_path = os.environ.get("CB_CUDA_LIB", "/tmp/cuda-engine-build/libcapablanca_cuda.so")
         if not os.path.exists(lib_path):
             raise FileNotFoundError(f"libcapablanca_cuda.so not found at {lib_path}")
         self._lib = ctypes.CDLL(lib_path)
@@ -32,6 +34,8 @@ class CudaEngine:
         self._lib.cb_cuda_destroy.restype = None
         self._lib.cb_cuda_last_error.argtypes = [ctypes.c_void_p]
         self._lib.cb_cuda_last_error.restype = ctypes.c_char_p
+        self._lib.cb_cuda_reload_weights.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
+        self._lib.cb_cuda_reload_weights.restype = ctypes.c_int
         self._lib.cb_cuda_infer_f32.argtypes = [
             ctypes.c_void_p,
             ctypes.c_int,
@@ -53,6 +57,18 @@ class CudaEngine:
             ctypes.c_void_p,
         ]
         self._lib.cb_cuda_infer_device_f16.restype = ctypes.c_int
+        self._lib.cb_cuda_infer_device_f16_q.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_int,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+        ]
+        self._lib.cb_cuda_infer_device_f16_q.restype = ctypes.c_int
 
         self.max_batch = int(max_batch)
         self._handle = self._lib.cb_cuda_create(
@@ -64,6 +80,13 @@ class CudaEngine:
         if err:
             self.close()
             raise RuntimeError(f"cb_cuda_create failed: {err}")
+
+    def reload_weights(self, weights_path: str) -> None:
+        if not self._handle:
+            raise RuntimeError("CudaEngine is closed")
+        rc = self._lib.cb_cuda_reload_weights(self._handle, weights_path.encode("utf-8"))
+        if rc != 0:
+            raise RuntimeError(f"cb_cuda_reload_weights failed (rc={rc}): {self.last_error()}")
 
     def last_error(self) -> str:
         if not self._handle:
@@ -93,7 +116,7 @@ class CudaEngine:
             raise RuntimeError(f"cb_cuda_infer_f32 failed (rc={rc}): {self.last_error()}")
         return pol, wdl, mlh, verr
 
-    def infer_torch(self, boards_cuda_f16, stream=None):
+    def infer_torch(self, boards_cuda_f16, stream=None, want_q_move: bool = False):
         """Zero-copy GPU tensor inference (input: CUDA FP16 NCHW (B, 139, 8, 10))."""
         import torch
 
@@ -104,6 +127,22 @@ class CudaEngine:
         mlh = torch.empty((b,), dtype=torch.float32, device=x.device)
         verr = torch.empty((b,), dtype=torch.float32, device=x.device)
         s_ptr = ctypes.c_void_p(int(stream.cuda_stream)) if stream is not None else None
+        if want_q_move:
+            qm = torch.empty((b, 7000), dtype=torch.float32, device=x.device)
+            rc = self._lib.cb_cuda_infer_device_f16_q(
+                self._handle,
+                b,
+                ctypes.c_void_p(x.data_ptr()),
+                ctypes.c_void_p(pol.data_ptr()),
+                ctypes.c_void_p(wdl.data_ptr()),
+                ctypes.c_void_p(mlh.data_ptr()),
+                ctypes.c_void_p(verr.data_ptr()),
+                ctypes.c_void_p(qm.data_ptr()),
+                s_ptr,
+            )
+            if rc != 0:
+                raise RuntimeError(f"cb_cuda_infer_device_f16_q failed (rc={rc}): {self.last_error()}")
+            return pol, wdl, mlh, verr, qm
         rc = self._lib.cb_cuda_infer_device_f16(
             self._handle,
             b,
@@ -122,6 +161,115 @@ class CudaEngine:
         if getattr(self, "_handle", None):
             self._lib.cb_cuda_destroy(self._handle)
             self._handle = None
+
+    def __del__(self):
+        self.close()
+
+
+class CudaEngineNet:
+    """PyTorch-like wrapper around native CudaEngine with in-place weight reload."""
+
+    def __init__(
+        self,
+        net,
+        device,
+        max_batch: int = 256,
+        lib_path: Optional[str] = None,
+        use_cuda_graphs: bool = True,
+    ):
+        self.device = device
+        self.max_batch = int(max_batch)
+        self.refit_enabled = True
+        self._tmp_path = f"/tmp/cb_cuda_{os.getpid()}_{id(self)}.cbw1"
+        self._eng = None
+        self._export_to_tmp(net)
+        try:
+            self._eng = CudaEngine(
+                self._tmp_path,
+                max_batch=self.max_batch,
+                use_cuda_graphs=use_cuda_graphs,
+                lib_path=lib_path,
+            )
+        finally:
+            self._rm_tmp()
+
+    def _export_to_tmp(self, net) -> None:
+        from export_cuda_weights import export_cbw1_from_net
+
+        src = net._orig_mod if hasattr(net, "_orig_mod") else net
+        export_cbw1_from_net(src, self._tmp_path, log=None)
+
+    def _rm_tmp(self) -> None:
+        try:
+            if os.path.exists(self._tmp_path):
+                os.unlink(self._tmp_path)
+        except OSError:
+            pass
+
+    def eval(self):
+        return self
+
+    def refit_from_net(self, net) -> None:
+        import torch
+
+        if self._eng is None:
+            raise RuntimeError("CudaEngineNet is closed")
+        self._export_to_tmp(net)
+        try:
+            torch.cuda.synchronize()
+            self._eng.reload_weights(self._tmp_path)
+        finally:
+            self._rm_tmp()
+
+    def __call__(self, x, return_value_err: bool = False, return_q_move: bool = False, **kwargs):
+        return self.forward(
+            x, return_value_err=return_value_err, return_q_move=return_q_move, **kwargs
+        )
+
+    def forward(self, x, return_value_err: bool = False, return_q_move: bool = False, **kwargs):
+        import torch
+
+        if self._eng is None:
+            raise RuntimeError("CudaEngineNet is closed")
+        if x.dtype != torch.float16:
+            x = x.half()
+        x = x.contiguous()
+        stream = torch.cuda.current_stream(x.device)
+        b = int(x.shape[0])
+        if b <= self.max_batch:
+            if return_q_move:
+                pol, wdl, mlh, verr, qm = self._eng.infer_torch(x, stream=stream, want_q_move=True)
+            else:
+                pol, wdl, mlh, verr = self._eng.infer_torch(x, stream=stream, want_q_move=False)
+                qm = None
+        else:
+            pols, wdls, mlhs, verrs, qms = [], [], [], [], []
+            for start in range(0, b, self.max_batch):
+                res = self._eng.infer_torch(
+                    x[start:start + self.max_batch], stream=stream, want_q_move=return_q_move
+                )
+                pols.append(res[0])
+                wdls.append(res[1])
+                mlhs.append(res[2])
+                verrs.append(res[3])
+                if return_q_move:
+                    qms.append(res[4])
+            pol = torch.cat(pols, dim=0)
+            wdl = torch.cat(wdls, dim=0)
+            mlh = torch.cat(mlhs, dim=0)
+            verr = torch.cat(verrs, dim=0)
+            qm = torch.cat(qms, dim=0) if return_q_move else None
+        if return_q_move:
+            return pol, wdl, mlh, None, {"q_move": qm, "value_err": verr if return_value_err else None}
+        if return_value_err:
+            return pol, wdl, mlh, None, verr
+        return pol, wdl, mlh, None
+
+    def close(self) -> None:
+        if getattr(self, "_eng", None) is not None:
+            self._eng.close()
+            self._eng = None
+        self._rm_tmp()
 
     def __del__(self):
         self.close()

@@ -128,6 +128,8 @@ struct CbCudaEngine {
     int c_kn = 0;
     bool use_cuda_graphs = false;
     bool force_safe_conv = false;
+    bool has_opt_policy = false;
+    bool has_q_head = false;
     cublasComputeType_t compute_type = CUBLAS_COMPUTE_16F;
     std::string last_error;
 
@@ -188,6 +190,7 @@ struct CbCudaEngine {
     float* d_wdl = nullptr;
     float* d_mlh = nullptr;
     float* d_value_err = nullptr;
+    float* d_q_move = nullptr;
 
     std::unordered_map<int, GraphSlot> graphs;
 
@@ -389,7 +392,7 @@ struct CbCudaEngine {
         const __half* A, int rows_a, int cols_a, int lda, int64_t stride_a, cublasOperation_t trans_a,
         const __half* B, int rows_b, int cols_b, int ldb, int64_t stride_b, cublasOperation_t trans_b,
         void* C, int ldc, int64_t stride_c, bool c_is_f32,
-        float alpha_f, cudaStream_t s) {
+        float alpha_f, cudaStream_t s, float beta_f = 0.0f) {
         GemmPlan* plan = nullptr;
         if (!get_or_create_gemm_plan(
                 m_cm, n_cm, k_cm, batch, stride_a, stride_b, stride_c,
@@ -400,8 +403,7 @@ struct CbCudaEngine {
             return false;
         }
         bool use_h = (!c_is_f32 && compute_type == CUBLAS_COMPUTE_16F);
-        float beta_f = 0.0f;
-        __half alpha_h = __float2half(alpha_f), beta_h = __float2half(0.0f);
+        __half alpha_h = __float2half(alpha_f), beta_h = __float2half(beta_f);
         const void* pa = use_h ? (const void*)&alpha_h : (const void*)&alpha_f;
         const void* pb = use_h ? (const void*)&beta_h : (const void*)&beta_f;
         cublasStatus_t st = cublasLtMatmul(
@@ -686,6 +688,49 @@ struct CbCudaEngine {
             return false;
         cb::launch_attn_policy_promo_f16(d_pol_pq, d_pol_pk, d_policy, B, cb::POLICY_D_PROMO, s);
 
+        if (has_opt_policy) {
+            if (!matmul_f16(rows, cb::POLICY_D_HEAD, C, d_x, get_w<__half>("opt_policy.q.weight"), get_w<__half>("opt_policy.q.bias"), d_pol_q, s))
+                return false;
+            if (!matmul_f16(rows, cb::POLICY_D_HEAD, C, d_x, get_w<__half>("opt_policy.k.weight"), get_w<__half>("opt_policy.k.bias"), d_pol_k, s))
+                return false;
+            if (!matmul_strided_batched(
+                    cb::N_SQ, cb::N_SQ, cb::POLICY_D_HEAD, B,
+                    d_pol_k, cb::POLICY_D_HEAD, cb::N_SQ, cb::POLICY_D_HEAD, (int64_t)cb::N_SQ * cb::POLICY_D_HEAD, CUBLAS_OP_T,
+                    d_pol_q, cb::POLICY_D_HEAD, cb::N_SQ, cb::POLICY_D_HEAD, (int64_t)cb::N_SQ * cb::POLICY_D_HEAD, CUBLAS_OP_N,
+                    d_policy, cb::N_SQ, (int64_t)cb::POLICY_SIZE, true,
+                    pol_scale, s, 1.0f)) {
+                return false;
+            }
+            if (!matmul_f16(B * cb::BOARD_W, cb::N_PROMO * cb::POLICY_D_PROMO, C, d_tmp1, get_w<__half>("opt_policy.pq.weight"), get_w<__half>("opt_policy.pq.bias"), d_pol_pq, s))
+                return false;
+            if (!matmul_f16(B * cb::BOARD_W, cb::POLICY_D_PROMO, C, d_tmp2, get_w<__half>("opt_policy.pk.weight"), get_w<__half>("opt_policy.pk.bias"), d_pol_pk, s))
+                return false;
+            cb::launch_attn_policy_promo_f16(d_pol_pq, d_pol_pk, d_policy, B, cb::POLICY_D_PROMO, s, true);
+        }
+
+        if (has_q_head) {
+            constexpr int Q_D_HEAD = 64;
+            constexpr int Q_D_PROMO = 32;
+            const float q_scale = 1.0f / sqrtf((float)Q_D_HEAD);
+            if (!matmul_f16(rows, Q_D_HEAD, C, d_x, get_w<__half>("q_head.q.weight"), get_w<__half>("q_head.q.bias"), d_pol_q, s))
+                return false;
+            if (!matmul_f16(rows, Q_D_HEAD, C, d_x, get_w<__half>("q_head.k.weight"), get_w<__half>("q_head.k.bias"), d_pol_k, s))
+                return false;
+            if (!matmul_strided_batched(
+                    cb::N_SQ, cb::N_SQ, Q_D_HEAD, B,
+                    d_pol_k, Q_D_HEAD, cb::N_SQ, Q_D_HEAD, (int64_t)cb::N_SQ * Q_D_HEAD, CUBLAS_OP_T,
+                    d_pol_q, Q_D_HEAD, cb::N_SQ, Q_D_HEAD, (int64_t)cb::N_SQ * Q_D_HEAD, CUBLAS_OP_N,
+                    d_q_move, cb::N_SQ, (int64_t)cb::POLICY_SIZE, true,
+                    q_scale, s, 0.0f)) {
+                return false;
+            }
+            if (!matmul_f16(B * cb::BOARD_W, cb::N_PROMO * Q_D_PROMO, C, d_tmp1, get_w<__half>("q_head.pq.weight"), get_w<__half>("q_head.pq.bias"), d_pol_pq, s))
+                return false;
+            if (!matmul_f16(B * cb::BOARD_W, Q_D_PROMO, C, d_tmp2, get_w<__half>("q_head.pk.weight"), get_w<__half>("q_head.pk.bias"), d_pol_pk, s))
+                return false;
+            cb::launch_attn_policy_promo_f16(d_pol_pq, d_pol_pk, d_q_move, B, Q_D_PROMO, s, false);
+        }
+
         // value_head
         int v_groups = (v_ch / 8 > 0) ? (v_ch / 8) : 1;
         if (!matmul_f16(rows, v_ch, C, d_x, get_w<__half>("value.conv.weight"), nullptr, d_val_c, s))
@@ -729,17 +774,20 @@ struct CbCudaEngine {
     }
 
     bool run_with_graph(int batch, cudaStream_t s) {
-        if (!use_cuda_graphs || s != stream) {
+        if (!use_cuda_graphs) {
             return run_forward_f16_nhwc(batch, s);
         }
         GraphSlot& gs = graphs[batch];
         if (!gs.valid) {
+            if (s != stream) {
+                cudaStreamSynchronize(s);
+            }
             // Warm up once outside capture so cuBLASLt/cuDNN build & cache plans.
             if (!run_forward_f16_nhwc(batch, stream)) return false;
             cudaStreamSynchronize(stream);
 
             auto try_capture = [&]() -> bool {
-                if (cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal) != cudaSuccess) {
+                if (cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
                     return false;
                 }
                 bool ok = run_forward_f16_nhwc(batch, stream);
@@ -766,11 +814,12 @@ struct CbCudaEngine {
                 cudaStreamSynchronize(stream);
                 try_capture();
             }
+            cudaStreamSynchronize(stream);
         }
         if (gs.valid) {
-            return cudaGraphLaunch(gs.exec, stream) == cudaSuccess;
+            return cudaGraphLaunch(gs.exec, s) == cudaSuccess;
         }
-        return run_forward_f16_nhwc(batch, stream);
+        return run_forward_f16_nhwc(batch, s);
     }
 
     void free_all() {
@@ -801,7 +850,7 @@ struct CbCudaEngine {
         cf(d_mlh_c); cf(d_mlh_nchw); cf(d_mlh_h); cf(d_mlh_out);
         cf(d_verr_pool); cf(d_verr_h); cf(d_verr_out);
         cf(d_host_in);
-        cf(d_policy); cf(d_wdl); cf(d_mlh); cf(d_value_err);
+        cf(d_policy); cf(d_wdl); cf(d_mlh); cf(d_value_err); cf(d_q_move);
         if (stream) cudaStreamSynchronize(stream);
         if (cudnn) cudnnDestroy(cudnn);
         if (lt) cublasLtDestroy(lt);
@@ -849,7 +898,7 @@ CbCudaEngine* cb_cuda_create(const char* weights_path, int max_batch, int use_cu
     if (eng->v_ch == 0) eng->v_ch = 32;
     if (eng->v_hid == 0) eng->v_hid = 512;
 
-    if (cudaStreamCreate(&eng->stream) != cudaSuccess ||
+    if (cudaStreamCreateWithFlags(&eng->stream, cudaStreamNonBlocking) != cudaSuccess ||
         cublasLtCreate(&eng->lt) != CUBLAS_STATUS_SUCCESS ||
         cudnnCreate(&eng->cudnn) != CUDNN_STATUS_SUCCESS) {
         std::fclose(fp);
@@ -912,6 +961,8 @@ CbCudaEngine* cb_cuda_create(const char* weights_path, int max_batch, int use_cu
     const int ffn_h = (int)eng->cfg.ffn_hidden;
     const int sg_dim = (int)eng->cfg.smolgen_dim;
     const int max_rows = max_batch * cb::N_SQ;
+    eng->has_opt_policy = (eng->weights.find("opt_policy.q.weight") != eng->weights.end());
+    eng->has_q_head = (eng->weights.find("q_head.q.weight") != eng->weights.end());
 
     if (eng->cfg.has_ray_scan) {
         eng->c_dir = (C / 16 > 16) ? (C / 16) : 16;
@@ -988,6 +1039,9 @@ CbCudaEngine* cb_cuda_create(const char* weights_path, int max_batch, int use_cu
           && alloc_h(&eng->d_verr_out, (size_t)max_batch)
           && alloc_f(&eng->d_value_err, (size_t)max_batch);
     }
+    if (ok && eng->has_q_head) {
+        ok = alloc_f(&eng->d_q_move, (size_t)max_batch * cb::POLICY_SIZE);
+    }
     (void)ok;
     return eng;
 }
@@ -1033,6 +1087,33 @@ int cb_cuda_infer_f32(
     return 0;
 }
 
+int cb_cuda_infer_device_f16_q(
+    CbCudaEngine* eng,
+    int batch,
+    const void* d_boards_f16,
+    float* d_policy,
+    float* d_wdl,
+    float* d_mlh,
+    float* d_value_err,
+    float* d_q_move,
+    void* cuda_stream) {
+    if (!eng || !eng->last_error.empty()) return -1;
+    if (batch <= 0 || batch > eng->max_batch) {
+        eng->set_err("batch out of range");
+        return -2;
+    }
+    cudaStream_t s = reinterpret_cast<cudaStream_t>(cuda_stream);
+    cb::launch_f16_nchw_to_f16_nhwc(
+        reinterpret_cast<const __half*>(d_boards_f16), eng->d_in_nhwc, batch, cb::INPUT_PLANES, s);
+    if (!eng->run_with_graph(batch, s)) return -4;
+    if (d_policy) cudaMemcpyAsync(d_policy, eng->d_policy, (size_t)batch * cb::POLICY_SIZE * sizeof(float), cudaMemcpyDeviceToDevice, s);
+    if (d_wdl) cudaMemcpyAsync(d_wdl, eng->d_wdl, (size_t)batch * 3 * sizeof(float), cudaMemcpyDeviceToDevice, s);
+    if (d_mlh && eng->cfg.has_mlh) cudaMemcpyAsync(d_mlh, eng->d_mlh, (size_t)batch * sizeof(float), cudaMemcpyDeviceToDevice, s);
+    if (d_value_err && eng->cfg.has_value_err) cudaMemcpyAsync(d_value_err, eng->d_value_err, (size_t)batch * sizeof(float), cudaMemcpyDeviceToDevice, s);
+    if (d_q_move && eng->has_q_head) cudaMemcpyAsync(d_q_move, eng->d_q_move, (size_t)batch * cb::POLICY_SIZE * sizeof(float), cudaMemcpyDeviceToDevice, s);
+    return 0;
+}
+
 int cb_cuda_infer_device_f16(
     CbCudaEngine* eng,
     int batch,
@@ -1042,25 +1123,84 @@ int cb_cuda_infer_device_f16(
     float* d_mlh,
     float* d_value_err,
     void* cuda_stream) {
-    if (!eng || !eng->last_error.empty()) return -1;
-    if (batch <= 0 || batch > eng->max_batch) {
-        eng->set_err("batch out of range");
-        return -2;
-    }
-    cudaStream_t s = cuda_stream ? reinterpret_cast<cudaStream_t>(cuda_stream) : eng->stream;
-    cb::launch_f16_nchw_to_f16_nhwc(
-        reinterpret_cast<const __half*>(d_boards_f16), eng->d_in_nhwc, batch, cb::INPUT_PLANES, s);
-    if (!eng->run_with_graph(batch, s)) return -4;
-    if (d_policy) cudaMemcpyAsync(d_policy, eng->d_policy, (size_t)batch * cb::POLICY_SIZE * sizeof(float), cudaMemcpyDeviceToDevice, s);
-    if (d_wdl) cudaMemcpyAsync(d_wdl, eng->d_wdl, (size_t)batch * 3 * sizeof(float), cudaMemcpyDeviceToDevice, s);
-    if (d_mlh && eng->cfg.has_mlh) cudaMemcpyAsync(d_mlh, eng->d_mlh, (size_t)batch * sizeof(float), cudaMemcpyDeviceToDevice, s);
-    if (d_value_err && eng->cfg.has_value_err) cudaMemcpyAsync(d_value_err, eng->d_value_err, (size_t)batch * sizeof(float), cudaMemcpyDeviceToDevice, s);
-    return 0;
+    return cb_cuda_infer_device_f16_q(
+        eng, batch, d_boards_f16, d_policy, d_wdl, d_mlh, d_value_err, nullptr, cuda_stream);
 }
 
 const char* cb_cuda_last_error(const CbCudaEngine* eng) {
     if (!eng) return "NULL engine";
     return eng->last_error.c_str();
+}
+
+int cb_cuda_reload_weights(CbCudaEngine* eng, const char* weights_path) {
+    if (!eng) return -1;
+    cudaDeviceSynchronize();
+    eng->last_error.clear();
+
+    FILE* fp = std::fopen(weights_path, "rb");
+    if (!fp) {
+        eng->set_err(std::string("Cannot open weights file: ") + weights_path);
+        return -2;
+    }
+
+    char magic[4];
+    if (std::fread(magic, 1, 4, fp) != 4 || std::memcmp(magic, "CBW1", 4) != 0) {
+        std::fclose(fp);
+        eng->set_err("Invalid CBW1 magic on reload");
+        return -3;
+    }
+    CbwHeader hdr{};
+    if (std::fread(&hdr, sizeof(CbwHeader), 1, fp) != 1 || std::memcmp(&hdr, &eng->cfg, sizeof(CbwHeader)) != 0) {
+        std::fclose(fp);
+        eng->set_err("CBW1 header mismatch on reload");
+        return -4;
+    }
+
+    std::vector<uint8_t> host_buf;
+    for (uint32_t i = 0; i < hdr.num_tensors; ++i) {
+        uint32_t thdr[3];
+        if (std::fread(thdr, sizeof(uint32_t), 3, fp) != 3) {
+            std::fclose(fp);
+            eng->set_err("Truncated CBW1 tensor header on reload");
+            return -5;
+        }
+        std::string name(thdr[0], '\0');
+        if (std::fread(&name[0], 1, thdr[0], fp) != thdr[0]) {
+            std::fclose(fp);
+            eng->set_err("Truncated CBW1 tensor name on reload");
+            return -6;
+        }
+        if (thdr[2] > 0 && std::fseek(fp, (long)(thdr[2] * sizeof(uint32_t)), SEEK_CUR) != 0) {
+            std::fclose(fp);
+            eng->set_err("Failed to skip CBW1 tensor shape on reload");
+            return -7;
+        }
+        uint64_t nbytes = 0;
+        if (std::fread(&nbytes, sizeof(uint64_t), 1, fp) != 1) {
+            std::fclose(fp);
+            eng->set_err("Truncated CBW1 tensor nbytes on reload");
+            return -8;
+        }
+        auto it = eng->weights.find(name);
+        if (it == eng->weights.end() || it->second.nbytes != (size_t)nbytes) {
+            std::fclose(fp);
+            eng->set_err("CBW1 tensor mismatch on reload: " + name);
+            return -9;
+        }
+        host_buf.resize((size_t)nbytes);
+        if (nbytes > 0 && std::fread(host_buf.data(), 1, (size_t)nbytes, fp) != (size_t)nbytes) {
+            std::fclose(fp);
+            eng->set_err("Truncated CBW1 tensor payload on reload: " + name);
+            return -10;
+        }
+        if (nbytes > 0 && cudaMemcpy(it->second.d_ptr, host_buf.data(), (size_t)nbytes, cudaMemcpyHostToDevice) != cudaSuccess) {
+            std::fclose(fp);
+            eng->set_err("cudaMemcpy failed on reload for tensor: " + name);
+            return -11;
+        }
+    }
+    std::fclose(fp);
+    return 0;
 }
 
 } // extern "C"

@@ -55,12 +55,17 @@ def main():
                     help="0 = argmax (замер силы); >0 = сэмплирование")
     ap.add_argument("--fsf-path", default=FSF_DEFAULT)
     ap.add_argument("--device", default="cuda")
-    ap.add_argument("--archive-dir", default="",
-                    help="писать партии против движка в архив")
+    ap.add_argument("--archive-dir", default=os.path.join(_THIS_DIR, "archive"),
+                    help="писать партии против движка в архив "
+                         "(по умолчанию: python_src/archive; '' — отключить)")
     ap.add_argument("--c-puct", type=float, default=1.0,
                     help="base c_puct override for search (default: 1.0)")
     ap.add_argument("--policy-temp", type=float, default=1.3,
                     help="policy prior temperature before MCTS (default: 1.3)")
+    ap.add_argument("--cuda-engine", action="store_true",
+                    help="use native C++/CUDA FP16 inference engine")
+    ap.add_argument("--openings", default=None,
+                    help="UCI opening book for paired color-reversed games")
     a = ap.parse_args()
 
     if a.tau <= 0.0:
@@ -93,9 +98,27 @@ def main():
     cfg.mcts_parallel_sims = a.parallel
     cfg.contempt = 0.0
     cfg.archive_dir = a.archive_dir
+    cfg.cuda_engine = bool(a.cuda_engine)
     if a.c_puct is not None:
         cfg.c_puct = a.c_puct
     cfg.policy_temp = a.policy_temp
+    openings = None
+    if a.openings:
+        raw_lines = []
+        with open(a.openings, "r", encoding="utf-8") as f:
+            for line in f:
+                s = line.strip()
+                if s and not s.startswith("#"):
+                    raw_lines.append(s.split())
+        if not raw_lines:
+            raise ValueError(f"Empty opening book: {a.openings}")
+        half = max(1, a.games // 2)
+        paired = [raw_lines[i % len(raw_lines)] for i in range(half)]
+        openings = paired + paired
+        cfg.mcts_batch = half
+        print(f"Openings: {half} paired color-reversed lines ({a.openings})\n", flush=True)
+    if a.cuda_engine:
+        print("Inference backend: native cuda_engine (FP16)\n", flush=True)
     if a.c_puct is not None or a.policy_temp != 1.0:
         print(f"Search overrides: c_puct={cfg.c_puct}, policy_temp={cfg.policy_temp}\n", flush=True)
 
@@ -110,7 +133,8 @@ def main():
         nodes = v if kind == "nodes" else 1000
         with torch.inference_mode():
             _, w, d, l = T.generate_fsf_games(net, dev, cfg, a.games,
-                                              a.fsf_path, nodes, a.sims)
+                                              a.fsf_path, nodes, a.sims,
+                                              openings=openings)
         tot = w + d + l
         score = (w + 0.5 * d) / tot if tot else 0.0
         label = ("Random" if (kind == "nodes" and v == 0) else

@@ -1,5 +1,6 @@
 package com.capablanca.chess.ui
 
+import android.widget.Toast
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -19,7 +20,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Backspace
+import androidx.compose.material.icons.automirrored.filled.Backspace
 import androidx.compose.material3.Button
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.FilterChip
@@ -40,8 +41,10 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
 import androidx.compose.ui.graphics.nativeCanvas
+import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -60,6 +63,7 @@ private data class PaletteTool(val label: String, val color: Int, val ptype: Int
 fun BoardEditorScreen(controller: AppController) {
     val context = LocalContext.current
     val focusManager = LocalFocusManager.current
+    val clipboard = LocalClipboardManager.current
     val renderer = remember(context) { PieceRenderer(context) }
 
     val boardMap = remember {
@@ -107,11 +111,13 @@ fun BoardEditorScreen(controller: AppController) {
 
     var fenInput by remember { mutableStateOf(buildFen()) }
     fun syncFenFromBoard() {
+        focusManager.clearFocus()
         fenInput = buildFen()
     }
 
     fun applyPreset(fen: String) {
         if (!NativeEngine.validateFen(fen)) return
+        focusManager.clearFocus()
         boardMap.clear()
         NativeEngine.pieces(IntArray(0), fen).forEach { boardMap[it.square] = it }
         val st = NativeEngine.positionState(IntArray(0), fen)
@@ -225,7 +231,7 @@ fun BoardEditorScreen(controller: AppController) {
                     contentAlignment = Alignment.Center
                 ) {
                     if (t.color < 0) {
-                        Icon(Icons.Default.Backspace, "Ластик", tint = CbColors.TextPrimary, modifier = Modifier.size(20.dp))
+                        Icon(Icons.AutoMirrored.Filled.Backspace, "Ластик", tint = CbColors.TextPrimary, modifier = Modifier.size(20.dp))
                     } else {
                         Canvas(modifier = Modifier.size(34.dp)) {
                             drawIntoCanvas { c ->
@@ -352,19 +358,19 @@ fun BoardEditorScreen(controller: AppController) {
             }
         }
 
-        // FEN input + validation
-        Row(
+        // FEN input + validation + clipboard actions
+        Column(
             modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(6.dp)
+            verticalArrangement = Arrangement.spacedBy(6.dp)
         ) {
             OutlinedTextField(
                 value = fenInput,
-                onValueChange = { fenInput = it },
-                singleLine = true,
+                onValueChange = { fenInput = it.replace("\n", " ").replace("\r", "") },
+                minLines = 1,
+                maxLines = 3,
                 textStyle = TextStyle(
                     color = CbColors.TextPrimary,
-                    fontSize = 13.sp,
+                    fontSize = 12.sp,
                     fontFamily = FontFamily.Monospace
                 ),
                 label = {
@@ -374,16 +380,54 @@ fun BoardEditorScreen(controller: AppController) {
                         fontSize = 12.sp
                     )
                 },
-                modifier = Modifier.weight(1f)
+                modifier = Modifier.fillMaxWidth()
             )
-            OutlinedButton(
-                onClick = {
-                    focusManager.clearFocus()
-                    applyPreset(fenInput)
-                },
-                enabled = fenValid
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
             ) {
-                Text("На доску", fontSize = 11.sp)
+                OutlinedButton(
+                    onClick = {
+                        clipboard.setText(AnnotatedString(fenInput))
+                        Toast.makeText(context, "FEN скопирован", Toast.LENGTH_SHORT).show()
+                    },
+                    contentPadding = PaddingValues(horizontal = 8.dp),
+                    modifier = Modifier.weight(1f).height(34.dp)
+                ) {
+                    Text("Копировать", fontSize = 11.sp, maxLines = 1)
+                }
+                OutlinedButton(
+                    onClick = {
+                        val pasted = clipboard.getText()?.text?.trim()
+                        if (pasted.isNullOrEmpty()) {
+                            Toast.makeText(
+                                context,
+                                "Буфер пуст или доступ запрещён системой",
+                                Toast.LENGTH_SHORT
+                            ).show()
+                        } else {
+                            fenInput = pasted.replace("\n", " ").replace("\r", "")
+                            if (NativeEngine.validateFen(fenInput)) {
+                                applyPreset(fenInput)
+                            }
+                        }
+                    },
+                    contentPadding = PaddingValues(horizontal = 8.dp),
+                    modifier = Modifier.weight(1f).height(34.dp)
+                ) {
+                    Text("Вставить", fontSize = 11.sp, maxLines = 1)
+                }
+                Button(
+                    onClick = {
+                        focusManager.clearFocus()
+                        applyPreset(fenInput)
+                    },
+                    enabled = fenValid,
+                    contentPadding = PaddingValues(horizontal = 8.dp),
+                    modifier = Modifier.weight(1f).height(34.dp)
+                ) {
+                    Text("На доску", fontSize = 11.sp, maxLines = 1)
+                }
             }
         }
     }

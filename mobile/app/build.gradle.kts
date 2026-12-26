@@ -12,8 +12,8 @@ android {
         applicationId = "com.capablanca.chess"
         minSdk = 26
         targetSdk = 35
-        versionCode = 4
-        versionName = "9.0"
+        versionCode = 6
+        versionName = "9.0.2"
 
         ndk {
             abiFilters += listOf("arm64-v8a")

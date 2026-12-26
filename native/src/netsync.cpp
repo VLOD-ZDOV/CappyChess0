@@ -1,6 +1,7 @@
 #include "netsync.h"
 
 #include <QCoreApplication>
+#include <QCryptographicHash>
 #include <QDateTime>
 #include <QDir>
 #include <QFile>
@@ -12,6 +13,7 @@
 #include <QNetworkProxy>
 #include <QNetworkReply>
 #include <QNetworkRequest>
+#include <QProcess>
 #include <QRegularExpression>
 #include <QStandardPaths>
 #include <QUrl>
@@ -21,10 +23,28 @@ constexpr const char* kApiLatest =
     "https://api.github.com/repos/VLOD-ZDOV/CappyChess0/releases/latest";
 constexpr const char* kReleasesPage = "https://github.com/VLOD-ZDOV/CappyChess0/releases";
 
+#ifdef Q_OS_WIN
+constexpr const char* kOrtCudaNugetUrl =
+    "https://api.nuget.org/v3-flatcontainer/microsoft.ml.onnxruntime.gpu.windows/1.24.4/"
+    "microsoft.ml.onnxruntime.gpu.windows.1.24.4.nupkg";
+#else
+constexpr const char* kOrtCudaNugetUrl =
+    "https://api.nuget.org/v3-flatcontainer/microsoft.ml.onnxruntime.gpu.linux/1.24.4/"
+    "microsoft.ml.onnxruntime.gpu.linux.1.24.4.nupkg";
+#endif
+
 QNetworkRequest api_request(const QUrl& url) {
     QNetworkRequest req(url);
     req.setHeader(QNetworkRequest::UserAgentHeader, "CapablancaGUI/1.0");
     req.setRawHeader("Accept", "application/vnd.github+json");
+    req.setAttribute(QNetworkRequest::RedirectPolicyAttribute,
+                     QNetworkRequest::NoLessSafeRedirectPolicy);
+    return req;
+}
+
+QNetworkRequest plain_request(const QUrl& url) {
+    QNetworkRequest req(url);
+    req.setHeader(QNetworkRequest::UserAgentHeader, "CapablancaGUI/1.0");
     req.setAttribute(QNetworkRequest::RedirectPolicyAttribute,
                      QNetworkRequest::NoLessSafeRedirectPolicy);
     return req;
@@ -42,6 +62,12 @@ QString NetSync::nets_dir() {
     QString base = QStandardPaths::writableLocation(QStandardPaths::AppDataLocation);
     if (base.isEmpty()) base = QDir::homePath() + "/.capablanca";
     return base + "/nets";
+}
+
+QString NetSync::cuda_cache_dir() {
+    QString base = QStandardPaths::writableLocation(QStandardPaths::AppDataLocation);
+    if (base.isEmpty()) base = QDir::homePath() + "/.capablanca";
+    return base + "/cuda/lib";
 }
 
 QString NetSync::bundled_net() {
@@ -66,6 +92,151 @@ void NetSync::fetch_app_update() {
     emit status("Проверяю обновление приложения…");
     QNetworkReply* reply = nam_->get(api_request(QUrl(kApiLatest)));
     connect(reply, &QNetworkReply::finished, this, [this, reply] { on_release_json(reply); });
+}
+
+void NetSync::cancel_cuda_download() {
+    if (cuda_reply_) {
+        cuda_reply_->abort();
+    }
+}
+
+void NetSync::fetch_cuda_provider(const QString& target_dir) {
+    if (cuda_reply_) return;
+    QDir().mkpath(target_dir);
+    QString tmp_dir = QStandardPaths::writableLocation(QStandardPaths::TempLocation);
+    if (tmp_dir.isEmpty()) tmp_dir = QDir::tempPath();
+    QDir().mkpath(tmp_dir);
+
+    const QString nupkg = tmp_dir + "/ort-cuda-1.24.4.nupkg";
+    const QString partial = nupkg + ".part";
+    auto* file = new QFile(partial);
+    if (!file->open(QIODevice::WriteOnly)) {
+        delete file;
+        emit cuda_failed("Не удалось открыть временный файл для записи: " + partial);
+        return;
+    }
+
+    emit cuda_progress(0, 0, "Подключаюсь к NuGet (ONNX Runtime CUDA 1.24.4)…");
+    emit status("Скачиваю ONNX Runtime CUDA-провайдер…");
+
+    QNetworkReply* reply = nam_->get(plain_request(QUrl(kOrtCudaNugetUrl)));
+    cuda_reply_ = reply;
+
+    connect(reply, &QNetworkReply::readyRead, this, [reply, file] { file->write(reply->readAll()); });
+    connect(reply, &QNetworkReply::downloadProgress, this, [this](qint64 got, qint64 total) {
+        if (total > 0) {
+            const QString msg = QString("Скачиваю ORT CUDA-провайдер: %1 / %2 МБ")
+                                    .arg(got / 1048576.0, 0, 'f', 1)
+                                    .arg(total / 1048576.0, 0, 'f', 1);
+            emit cuda_progress(got, total, msg);
+            emit status(msg);
+        } else {
+            const QString msg =
+                QString("Скачиваю ORT CUDA-провайдер: %1 МБ").arg(got / 1048576.0, 0, 'f', 1);
+            emit cuda_progress(got, 0, msg);
+        }
+    });
+    connect(reply, &QNetworkReply::finished, this, [this, reply, file, nupkg, partial, target_dir] {
+        file->write(reply->readAll());
+        file->close();
+        const auto err_code = reply->error();
+        const QString err_str = reply->errorString();
+        if (cuda_reply_ == reply) cuda_reply_.clear();
+        reply->deleteLater();
+        delete file;
+
+        if (err_code != QNetworkReply::NoError) {
+            QFile::remove(partial);
+            if (err_code == QNetworkReply::OperationCanceledError) {
+                emit cuda_failed("Загрузка отменена.");
+            } else {
+                emit cuda_failed("Не удалось скачать ORT CUDA-провайдер: " + err_str);
+            }
+            return;
+        }
+        QFile::remove(nupkg);
+        if (!QFile::rename(partial, nupkg)) {
+            QFile::remove(partial);
+            emit cuda_failed("Не удалось сохранить пакет " + nupkg);
+            return;
+        }
+        extract_cuda_nupkg(nupkg, target_dir);
+    });
+}
+
+void NetSync::extract_cuda_nupkg(const QString& nupkg_path, const QString& target_dir) {
+    emit cuda_progress(0, 0, "Распаковываю библиотеку CUDA-провайдера…");
+    emit status("Распаковываю ORT CUDA-провайдер…");
+
+    auto* proc = new QProcess(this);
+    proc->setProcessChannelMode(QProcess::MergedChannels);
+
+#ifdef Q_OS_WIN
+    const QString ps_script =
+        "Add-Type -AssemblyName System.IO.Compression.FileSystem; "
+        "$z = [System.IO.Compression.ZipFile]::OpenRead($args[0]); "
+        "$dst = $args[1]; "
+        "New-Item -ItemType Directory -Force -Path $dst | Out-Null; "
+        "$wanted = @('onnxruntime_providers_cuda.dll','onnxruntime_providers_shared.dll'); "
+        "foreach ($e in $z.Entries) { "
+        "  if ($e.FullName -like 'runtimes/win-x64/native/*' -and ($wanted -contains $e.Name)) { "
+        "    [System.IO.Compression.ZipFileExtensions]::ExtractToFile($e, (Join-Path $dst $e.Name), $true); "
+        "  } "
+        "}; "
+        "$z.Dispose()";
+    proc->setProgram("powershell.exe");
+    proc->setArguments({"-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps_script,
+                        nupkg_path, target_dir});
+#else
+    const QString sh_script =
+        "set -e; "
+        "if command -v unzip >/dev/null 2>&1; then "
+        "  unzip -o -j \"$1\" "
+        "    'runtimes/linux-x64/native/libonnxruntime_providers_cuda.so' "
+        "    'runtimes/linux-x64/native/libonnxruntime_providers_shared.so' "
+        "    -d \"$2\"; "
+        "elif command -v python3 >/dev/null 2>&1; then "
+        "  python3 -c 'import os, shutil, sys, zipfile; "
+        "z=zipfile.ZipFile(sys.argv[1]); dst=sys.argv[2]; "
+        "os.makedirs(dst, exist_ok=True); "
+        "names=(\"runtimes/linux-x64/native/libonnxruntime_providers_cuda.so\","
+        "\"runtimes/linux-x64/native/libonnxruntime_providers_shared.so\"); "
+        "[shutil.copyfileobj(z.open(n), open(os.path.join(dst, os.path.basename(n)), \"wb\")) "
+        "for n in names if n in z.namelist()]' \"$1\" \"$2\"; "
+        "else "
+        "  echo 'Не найдены unzip или python3 для распаковки .nupkg' >&2; exit 2; "
+        "fi";
+    proc->setProgram("/bin/sh");
+    proc->setArguments({"-c", sh_script, "cb-cuda-extract", nupkg_path, target_dir});
+#endif
+
+    connect(proc, &QProcess::finished, this,
+            [this, proc, nupkg_path, target_dir](int code, QProcess::ExitStatus st) {
+                const QString out = QString::fromLocal8Bit(proc->readAll()).trimmed();
+                proc->deleteLater();
+                QFile::remove(nupkg_path);
+
+#ifdef Q_OS_WIN
+                const QString expected = target_dir + "/onnxruntime_providers_cuda.dll";
+#else
+                const QString expected = target_dir + "/libonnxruntime_providers_cuda.so";
+#endif
+                if (st != QProcess::NormalExit || code != 0 || !QFileInfo::exists(expected)) {
+                    emit cuda_failed(
+                        QString("Не удалось распаковать ORT CUDA-провайдер.\n%1")
+                            .arg(out.isEmpty() ? QString("Код выхода: %1").arg(code) : out));
+                    return;
+                }
+                emit status("ORT CUDA-провайдер установлен: " + target_dir);
+                emit cuda_provider_ready(target_dir);
+            });
+    connect(proc, &QProcess::errorOccurred, this, [this, proc, nupkg_path](QProcess::ProcessError) {
+        const QString err = proc->errorString();
+        proc->deleteLater();
+        QFile::remove(nupkg_path);
+        emit cuda_failed("Не удалось запустить распаковку: " + err);
+    });
+    proc->start();
 }
 
 void NetSync::on_release_json(QNetworkReply* reply) {

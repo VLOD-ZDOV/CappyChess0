@@ -34,6 +34,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.rememberDrawerState
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.remember
@@ -41,6 +42,11 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.ClipEntry
+import androidx.compose.ui.platform.ClipboardManager
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.NativeClipboard
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -55,6 +61,45 @@ import com.capablanca.chess.ui.PlayScreen
 import com.capablanca.chess.ui.SettingsScreen
 import kotlinx.coroutines.launch
 
+private class SafeClipboardManager(
+    private val delegate: ClipboardManager
+) : ClipboardManager {
+    override fun setText(annotatedString: AnnotatedString) {
+        try {
+            delegate.setText(annotatedString)
+        } catch (_: Throwable) {
+        }
+    }
+
+    override fun getText(): AnnotatedString? = try {
+        delegate.getText()
+    } catch (_: Throwable) {
+        null
+    }
+
+    override fun hasText(): Boolean = try {
+        delegate.hasText()
+    } catch (_: Throwable) {
+        false
+    }
+
+    override fun getClip(): ClipEntry? = try {
+        delegate.getClip()
+    } catch (_: Throwable) {
+        null
+    }
+
+    override fun setClip(clipEntry: ClipEntry?) {
+        try {
+            delegate.setClip(clipEntry)
+        } catch (_: Throwable) {
+        }
+    }
+
+    override val nativeClipboard: NativeClipboard
+        get() = delegate.nativeClipboard
+}
+
 class MainActivity : ComponentActivity() {
     private lateinit var controller: AppController
 
@@ -64,6 +109,9 @@ class MainActivity : ComponentActivity() {
         controller = AppController(applicationContext)
 
         setContent {
+            val baseClipboard = LocalClipboardManager.current
+            val safeClipboard = remember(baseClipboard) { SafeClipboardManager(baseClipboard) }
+            CompositionLocalProvider(LocalClipboardManager provides safeClipboard) {
             CapablancaTheme {
                 val drawerState = rememberDrawerState(DrawerValue.Closed)
                 val uiScope = rememberCoroutineScope()
@@ -216,6 +264,7 @@ class MainActivity : ComponentActivity() {
                         }
                     }
                 }
+            }
             }
         }
     }

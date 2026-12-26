@@ -111,16 +111,16 @@ irm https://raw.githubusercontent.com/VLOD-ZDOV/CappyChess0/main/native/install.
 Stem: Conv 3×3 (384ch) → GroupNorm(8ch/группа) → Mish
   │
   ▼
-ResNet-башня: 10× [Conv → GN → Mish → Conv → GN + SE + Skip]  (5× в 8.0)
+ResNet-башня (9.0): 5× [Conv → GN → Mish → Conv → GN + SE + Skip] + 2× ChessRayMix (середина и конец)
   │
   ▼  reshape → 80 токенов (доска 10×8) + обучаемый abs-pos
-Transformer-башня: 10× Pre-LN (RMSNorm)  (5× в 8.0)
-  ├── MHA (12 голов, no-qkv-bias) + QK-Norm + 2D RPB + Smolgen-128 (zero-init)
+Transformer-башня (9.0): 5× Pre-LN (RMSNorm)
+  ├── MHA (12 голов, no-qkv-bias) + QK-Norm + 2D RPB + Smolgen-128 (+ опционально LOS/X-Ray bias)
   └── SwiGLU FFN (ffn×4)
   │
-  ├──► Policy-голова: билинейное внимание по 80 клеткам → 7 000 ходов
-  ├──► Value-голова: Wide WDL (512ch → 3 логита: победа / ничья / поражение)
-  └──► Вспомогательные головы (только при обучении): MLH (plies/200) + Future Move (t+2)
+  ├──► Policy-голова: билинейное внимание по 80 клеткам + дельта Optimistic Policy → 7 000 ходов
+  ├──► Value-голова: Wide WDL (512ch → 3 логита: победа / ничья / поражение) + MLH (plies/200)
+  └──► Вспомогательные головы (только обучение, 0% инференс): Attack Map + HL-Gauss (21 бин) + Value Error + 3-ply MTP
 ```
 
 - **Вход (`139 × 8 × 10`):** 8 полуходов истории × 17 плоскостей (8 типов своих фигур, 8 типов фигур соперника, флаг повторения позиции) + 3 мета-плоскости (права на рокировку, счётчик полуходов без взятия/пешек, константные единицы) в канонической ориентации со стороны ходящего.
@@ -130,13 +130,13 @@ Transformer-башня: 10× Pre-LN (RMSNorm)  (5× в 8.0)
 
 | Компонент | Зачем и почему так |
 |---|---|
-| **Гибрид ResNet + Transformer (`10+10`)** | Свёртки дёшево ловят локальную геометрию (пешечные цепи, вилки коня), а трансформер связывает любые две клетки доски `10×8` за один шаг — это критично для дальнобойных составных фигур (архиепископ и канцлер). |
+| **Гибрид ResNet + Transformer (`5+5` в `9.0`, `10+10` в `8.0-T`) + `ChessRayMix`** | Свёртки дёшево ловят локальную геометрию (пешечные цепи, вилки коня), `ChessRayMix` протягивает 8-лучевые окклюзии и ходы коня в одном Triton-ядре, а трансформер связывает любые две клетки доски `10×8` за один шаг — критично для архиепископа и канцлера. |
 | **`Smolgen-128` + `RelativePositionBias` + `abs-pos`** | RPB задаёт трансляционно-инвариантное смещение по `(Δrank, Δfile)`, `abs-pos` фиксирует геометрию краёв и углов доски, а `Smolgen` сжимает позицию в 128-мерный вектор и генерирует зависимые от позиции bias-матрицы внимания (открытая игра против закрытой) с общим проектором и zero-init. |
 | **`RMSNorm` + `QK-Norm` + `no-qkv-bias`** | Pre-LN `RMSNorm` и `QK-Norm` не дают логитам внимания взрываться в глубоком трансформере без лишнего центрирования среднего как в `LayerNorm`; отказ от QKV-bias убирает лишние параметры без потери качества. |
 | **`SwiGLU` (`ffn×4`)** | Вентильный FFN с SiLU-активацией даёт более высокую выразительность на один параметр, чем обычный ReLU/GELU FFN. |
 | **`GroupNorm` + `Mish` в ResNet** | В MCTS размер батча меняется (вплоть до `batch=1`), а распределение данных в самоигре постоянно сдвигается. `GroupNorm` (8 каналов на группу) не хранит скользящих статистик и не деградирует при смене режима. |
 | **Билинейная attention policy-голова** | Полносвязный слой на `7 000` ходов для доски `10×8` раздувает голову до `17.9M` параметров. Билинейная `Q/K`-голова сокращает её до `0.18M` параметров и естественно описывает связь «откуда → куда». |
-| **Wide WDL + MLH + Future-головы** | WDL (`3` логита) точнее скалярного tanh-value моделирует ничейные позиции; `wide-value` (`512ch`) расширяет узкое место оценки; `MLH` и `Future Move` дают плотный дополнительный сигнал при обучении. |
+| **Wide WDL + MLH + Train-Only Aux-головы** | WDL (`3` логита) точнее скалярного tanh-value моделирует ничьи; `wide-value` (`512ch`) расширяет узкое место оценки; `MLH` ускоряет матование, а `Attack`, `HL-Gauss`, `Value Error` и `3-ply MTP` дают плотный обучающий сигнал при `0%` цены на инференсе. |
 | **Дистилляция (`55.4M` → `29.0M`)** | Уменьшенный ученик `5+5` сохраняет позиционное понимание учителя, но работает в `1.56x` быстрее на GPU (`5 931` против `3 798` сим/с) и в `1.92x` быстрее на CPU (`166` против `87` поз/с у `7.1`). При равном контроле времени (`10s + 0.15s`) больший перебор даёт `+56 Elo` (`58.0%`) против самого учителя `55.4M`. |
 
 ### Сравнение архитектуры: Capablanca Chess Zero и Leela Chess Zero (BT4 / BT5)
@@ -152,10 +152,10 @@ Transformer-башня: 10× Pre-LN (RMSNorm)  (5× в 8.0)
 | **Вспомогательный тактический сигнал** | `Attack / Defense Head` + 3-полуходовой `MTP` (`--mtp-head`, `0%` цены на инференсе) | Нет | Бесплатно учит контролю полей и тактике на 3 полухода вперед |
 | **Маска легальных ходов** | Маскированный softmax по 7 000 ходам при обучении (линейка `9.0`) | Фиксированные 1 858 ходов без динамической маски при обучении | Не тратит ёмкость сети на нелегальные ходы на большой доске 10x8 |
 | **Оптимизатор и реплей** | `AdamW` (`Muon` opt-in); `Blunder Replay` (`+22 Elo` в A/B @ 800 sims, `-21 Elo` на часах); `3-ply MTP + Optimistic Policy + Value Error` (`9.0`: `+239 Elo` к `8.0` @ 800 sims, `+44 Elo` на часах от `c_puct=1.0, policy_temp=1.3`); взвешивание `value_err` проверено нейтральным (`49.6%`) | Nadam/AdamW в распределённом self-play (в BT4 есть голова ошибки, без optimistic policy и 3-ply MTP) | Быстрая сходимость, фокус на зевках и измеримый рост Эло в самоигре |
-| **GPU-инференс** | PyTorch SDPA + Triton (`smolgen_attn_triton.py`); TensorRT FP16+REFIT (`trt_engine.py`, `23 089` л/с @ `B=256`); нативный C++/CUDA движок (`cuda_engine/`, `25 110` л/с @ `B=256`, `1 850` л/с @ `B=1`) | C++ CUTLASS fused MHA / TensorRT | Нативный CUDA-движок быстрее `torch.compile BF16` (`1.40x` на `B=256`, `>2.3x` на `B=1`) и `TensorRT FP16` (`1.09x` на `B=256`, `2.49x` на `B=1`) |
+| **GPU-инференс** | PyTorch SDPA + Triton (`smolgen_attn_triton.py`); TensorRT FP16+REFIT (`trt_engine.py`, `23 089` л/с @ `B=256`); нативный C++/CUDA движок (`cuda_engine/`, `25 110` л/с @ `B=256`, `1 850` л/с @ `B=1`, релоад весов `0.08 с`, ускорение живого self-play `1.37x`) | C++ CUTLASS fused MHA / TensorRT | Нативный CUDA-движок быстрее `torch.compile BF16` (`1.40x` на `B=256`, `>2.3x` на `B=1`) и `TensorRT FP16` (`1.09x` на `B=256`, `2.49x` на `B=1`) |
 | **Квантование** | `INT8 QAT` + вращения Адамара (`qat.py`, `top1=95.2%`, policy KL ниже в `3.6x` к PTQ) | FP16 / INT8 бэкенды | Готово к квантованному инференсу без провала точности |
 | **Поиск по дереву** | Батчевый MCTS на Rust с дефолтами игры `c_puct=1.0, policy_temp=1.3` и опциональным `Q(s,a)`-FPU (`--q-head` / `--q-fpu-weight`) | C++ DAG-поиск с перестановками + таблицы эндшпилей Syzygy | Бесплатный тюнинг поиска даёт `+44 Elo` на часах и в `2.3x` больше побед над FSF-10000n |
-| **Следующие шаги** | Встроить нативный `cuda_engine` в асинхронный self-play `UltraFastMCTS`, обучить и проверить `Q(s,a)`-FPU | Распределённое масштабирование | Быстрее итерации самоигры и точнее оценка ходов на 1-м визите |
+| **Следующие шаги** | Изолированный A/B `Q(s,a)`-FPU на `9.0`, отсев `--los-bias` (точная матрица лучей/связок в Attention), `INT8 QAT` в `cuda_engine`, multi-GPU self-play | Распределённое масштабирование | Выше тактическая точность и скорость итераций самоигры |
 
 Примечание: `9.0` (`31.0M`, `iter 523`) набрала `+239 Elo` (`79.8%`, `144W/31D/25L`, 200g @ 800 sims) к `8.0` и `+42 Elo` (`56.0%`, `88W/48D/64L`) к прошлому чекпоинту ветки `9.0` (`MTP+Opt`). С `c_puct=1.0, policy_temp=1.3` (`+44 Elo` к `1.745 / 1.0` в матче `10+0.15s`) `9.0` набрала `91.5%` (`+178/=10/-12`) к `FSF-1000n` и `24.5%` (`+41/=16/-143`) к `FSF-10000n` (`200g @ 800 sims`, `--tau 0`).
 
@@ -172,7 +172,7 @@ Transformer-башня: 10× Pre-LN (RMSNorm)  (5× в 8.0)
 | [`python_src/`](python_src) | Python + PyTorch | `model.py`, `train.py`, `mcts.py`, `qat.py`, `distill.py`, `eval.py`, `eval_timed.py`, `export_onnx.py`, `archive.py`, `gui.py` |
 | [`native/`](native) | C++20 + Qt6 + ONNX Runtime | Десктопный GUI (`src/`), `include/capablanca.h`, `CMakeLists.txt`, `install.sh`, `install.ps1`, `package-linux.sh` |
 | [`mobile/`](mobile) | Kotlin + Compose + NDK | Android-клиент (`app/src/main/cpp/` — JNI-мост и мобильный поиск) |
-| [`tests/`](tests) | Python | Регрессионные тесты (`test_review_regressions.py`) |
+| [`tests/`](tests) | Python | Регрессионные и QAT-тесты (`test_review_regressions.py`, `test_qat.py`) |
 | [`assets/`](assets) | SVG / PNG / GIF | Графики Elo, скриншот GUI, GIF с примером партии |
 
 ---
@@ -195,19 +195,21 @@ cd ..
 python -c "import capablanca_engine; print('ok')"
 ```
 
-**Запуск самоигры и обучения (`8.0-T` Smolgen-128):**
+**Запуск самоигры и обучения (`Release 9.0`, 31.0M):**
 ```bash
 cd python_src
 python -u train.py \
-  --channels 384 --res-blocks 10 --transformer-blocks 10 --transformer-heads 12 --ffn-mult 4 \
+  --channels 384 --res-blocks 5 --transformer-blocks 5 --transformer-heads 12 --ffn-mult 4 \
   --swiglu --qk-norm --rmsnorm --no-qkv-bias --abs-pos-embed --wide-value --attn-policy --smolgen 128 \
-  --games 256 --mcts-batch 16 --selfplay-groups 2 --mcts-parallel-sims 8 \
-  --simulations 500 --fast-simulations 500 --fast-sim-fraction 0.0 --no-playout-cap --c-puct 1.745 \
+  --ray-scan --legal-policy-mask --attack-head --hl-gauss-value \
+  --optimistic-policy --policy-optimism 0.5 --value-error-head --mtp-head --no-future \
+  --games 128 --mcts-batch 16 --selfplay-groups 2 --mcts-parallel-sims 8 \
+  --simulations 600 --fast-simulations 600 --fast-sim-fraction 0.0 --no-playout-cap --c-puct 1.0 --policy-temp 1.3 \
   --temperature 0.9 --temperature-moves 12 --temperature-late 0.0 --no-entropy-temp-ctrl \
-  --opening-plies 2 --batch-size 256 --train-steps 80 \
-  --buffer-max 1000000 --buffer-min-to-train 120000 --lr 2e-5 --save-every 5 \
+  --opening-plies 2 --batch-size 256 --train-steps 90 --blunder-replay-alpha 0.5 \
+  --buffer-max 1000000 --buffer-min-to-train 120000 --lr 1e-5 --save-every 5 \
   --ema-start-iter 1 --ema-window-iters 10 --no-value-balance --value-q-weight 0.25 \
-  --mlh-loss-weight 0.02 --future-loss-weight 0.0 --park-tail --kld-min-sims-frac 0.75 \
+  --mlh-loss-weight 0.02 --park-tail --kld-min-sims-frac 0.75 \
   --resign-wdl-threshold 0.95 --resign-playthrough 0.05 --compile-inference default \
   --rust-eval-cache 131072 --checkpoint-dir checkpoints
 ```

@@ -112,8 +112,10 @@ def main():
     ap.add_argument("--policy-temp", type=float, default=1.3)
     ap.add_argument("--fsf-threads", type=int, default=4)
     ap.add_argument("--fsf-hash", type=int, default=256)
-    ap.add_argument("--archive-dir", default="",
-                    help="писать партию в архив")
+    ap.add_argument("--archive-dir",
+                    default=os.path.join(os.path.dirname(os.path.abspath(__file__)), "archive"),
+                    help="писать партию в архив "
+                         "(по умолчанию: python_src/archive; '' — отключить)")
     ap.add_argument("--pgn", default=None, help="куда записать партию (PGN)")
     a = ap.parse_args()
 

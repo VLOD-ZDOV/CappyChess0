@@ -161,7 +161,7 @@ def collect_checkpoints(paths: List[str], last: int = 0) -> List[str]:
 
 # ── Game ──────────────────────────────────────────────────────────────────────
 
-def load_openings(path: str) -> List[List[str]]:
+def load_openings(path: str, start_fen: Optional[str] = None) -> List[List[str]]:
     """Load and validate a UCI opening book (one space-separated line per opening).
 
     All openings must leave the same side to move so `play_batch` stays in lockstep.
@@ -174,7 +174,7 @@ def load_openings(path: str) -> List[List[str]]:
             if not line or line.startswith("#"):
                 continue
             tokens = line.split()
-            eng = CapablancaEngine()
+            eng = CapablancaEngine.from_fen(start_fen) if start_fen else CapablancaEngine()
             for uci in tokens:
                 legal_map = {move_to_uci(m): m for m in eng.get_legal_moves_int()}
                 mv = legal_map.get(uci)
@@ -227,6 +227,7 @@ def play_batch(
     value_err_power_black: float = 0.0,
     q_fpu_weight_white: float = 0.0,
     q_fpu_weight_black: float = 0.0,
+    start_fen: Optional[str] = None,
 ) -> Tuple[List[float], list]:
     """
     Plays num_games games: net_white as white, net_black as black.
@@ -257,7 +258,10 @@ def play_batch(
                             value_err_weight_power=value_err_power_black,
                             q_fpu_weight=q_fpu_weight_black)
 
-    engines = [CapablancaEngine() for _ in range(num_games)]
+    engines = [
+        (CapablancaEngine.from_fen(start_fen) if start_fen else CapablancaEngine())
+        for _ in range(num_games)
+    ]
     active  = list(range(num_games))
     results = [None] * num_games
     move_counts = [0] * num_games
@@ -487,6 +491,7 @@ def run_match(
     verr_b: float = 0.0,
     q_fpu_a: float = 0.0,
     q_fpu_b: float = 0.0,
+    start_fen: Optional[str] = None,
 ) -> Dict:
     """
     Plays `games` games between A and B (half with A as white, half with B as white).
@@ -521,7 +526,8 @@ def run_match(
                           adjudicate_q=adjudicate_q, adjudicate_plies=adjudicate_plies,
                           arch=arch, openings=op_slice,
                           value_err_power_white=verr_a, value_err_power_black=verr_b,
-                          q_fpu_weight_white=q_fpu_a, q_fpu_weight_black=q_fpu_b)
+                          q_fpu_weight_white=q_fpu_a, q_fpu_weight_black=q_fpu_b,
+                          start_fen=start_fen)
 
     def block_b_white(n, offset=0):
         op_slice = ([openings[(offset + i) % len(openings)] for i in range(n)]
@@ -544,7 +550,8 @@ def run_match(
                           adjudicate_q=adjudicate_q, adjudicate_plies=adjudicate_plies,
                           arch=arch, openings=op_slice,
                           value_err_power_white=verr_b, value_err_power_black=verr_a,
-                          q_fpu_weight_white=q_fpu_b, q_fpu_weight_black=q_fpu_a)
+                          q_fpu_weight_white=q_fpu_b, q_fpu_weight_black=q_fpu_a,
+                          start_fen=start_fen)
 
     # Without SPRT — one round for all games, as before. With SPRT — rounds of
     # mcts_batch games per colour (full batches), a check after each round.
@@ -829,8 +836,10 @@ def main():
                         help="parallel_sims для ВТОРОЙ модели. Позволяет столкнуть "
                              "одни и те же веса с разными настройками поиска — "
                              "измерить настройку поиска без переобучения.")
-    parser.add_argument("--archive-dir", type=str, default="",
-                        help="Писать партии матча в архив. Матчи обычно идут на "
+    parser.add_argument("--archive-dir", type=str,
+                        default=os.path.join(_THIS_DIR, "archive"),
+                        help="Писать партии матча в архив (по умолчанию: "
+                             "python_src/archive; '' — отключить). Матчи обычно идут на "
                              "800 симуляциях без сдачи, поэтому такие "
                              "партии чище самоигровых — но они OFF-POLICY: годятся "
                              "для засева новой линии, не для живого буфера")
@@ -847,6 +856,8 @@ def main():
                         help="Порог KLD early-exit: MCTS останавливается раньше, когда "
                              "распределение визитов стабилизировалось. 0 = выкл. "
                              "Типично 1e-4..3e-4 для заметного ускорения (default: 0)")
+    parser.add_argument("--start-fen", type=str, default=None,
+                        help="Стартовый FEN позиции (например, готические шахматы)")
     args = parser.parse_args()
 
     compile_mode = None if args.compile_inference == "none" else args.compile_inference
@@ -889,7 +900,10 @@ def main():
     print(f"   compile={compile_mode or 'none'} | "
           f"KLD early-exit={'off' if args.kld <= 0 else args.kld}")
 
-    openings = load_openings(args.openings) if args.openings else None
+    start_fen = args.start_fen.strip() if args.start_fen else None
+    if start_fen:
+        print(f"   Стартовый FEN: {start_fen}")
+    openings = load_openings(args.openings, start_fen=start_fen) if args.openings else None
     if openings:
         print(f"   Дебютная книга: {len(openings)} позиций ({args.openings})")
 
@@ -939,6 +953,7 @@ def main():
             sprt=(tuple(float(x) for x in args.sprt.split(",")) if args.sprt else None),
             sprt_alpha=args.sprt_alpha,
             openings=openings,
+            start_fen=start_fen,
         )
         match_results.append(result)
 

@@ -763,6 +763,7 @@ class Config:
     enable_optimistic_policy: bool = False
     enable_value_error_head: bool = False
     enable_mtp: bool = False
+    los_bias: bool = False
     policy_optimism: float = 0.0
     spectral_clip_every: int = 0
     spectral_max_ratio: float = 2.5
@@ -901,6 +902,7 @@ class Config:
     # iteration for the fresh weights (export + build — tens of seconds). In self-play
     # the result is −18% (project_trt_selfplay), hence off.
     trt_inference: bool = False
+    cuda_engine: bool = False
     # Search pessimism towards unvisited moves. None = the engine default (0.33).
     # IN PLAY a high value is proven by a match (15.09: 1.0 against 0.33 — 60.2%,
     # about +72 Elo). In SELF-PLAY this is NOT the same thing: the policy target is
@@ -1074,6 +1076,7 @@ class Config:
             "enable_optimistic_policy": self.enable_optimistic_policy,
             "enable_value_error_head": self.enable_value_error_head,
             "enable_mtp": self.enable_mtp,
+            "los_bias": self.los_bias,
         }
 
     def __post_init__(self):
@@ -1130,6 +1133,7 @@ def _make_mcts(net, cfg: Config, device: torch.device, batch_size: int,
         contempt=cfg.contempt,
         rep_search_perslot=cfg.rep_search_perslot,
         rust_c_puct=cfg.c_puct, trt_inference=cfg.trt_inference,
+        cuda_engine=cfg.cuda_engine,
         rust_fpu=cfg.fpu, policy_temp=cfg.policy_temp,
         dirichlet_eps=cfg.dirichlet_eps,
         disable_early_stop=(cfg.policy_target_mode == "gumbel"),
@@ -3197,7 +3201,10 @@ def train(cfg: Config = None):
     print(f"   MCTS batch:    {cfg.mcts_batch}  parallel_sims={cfg.mcts_parallel_sims}  групп={cfg.selfplay_groups}")
     print(f"   Train batch:   {cfg.batch_size} × до {cfg.train_steps} шагов (≤1 эпохи буфера)")
     print(f"   LR:            {cfg.learning_rate:.2e}  weight_decay={cfg.weight_decay}")
-    print(f"   Precision:     BF16 + TF32\n")
+    print(f"   Precision:     BF16 + TF32")
+    if cfg.cuda_engine:
+        print(f"   Inference:     cuda_engine (FP16 CUDA Graphs)")
+    print()
 
     net = CapablancaNet(**cfg.model_kwargs()).to(device)
     if getattr(net, "enable_optimistic_policy", False):
@@ -4028,6 +4035,8 @@ if __name__ == "__main__":
     parser.add_argument("--optimistic-policy", action="store_true")
     parser.add_argument("--value-error-head", action="store_true")
     parser.add_argument("--mtp-head", action="store_true")
+    parser.add_argument("--los-bias", action="store_true",
+                        help="Exact 4-channel LOS/X-ray geometry bias added to transformer attention")
     parser.add_argument("--mtp-loss-weight", type=float, default=0.20)
     parser.add_argument("--policy-optimism", type=float, default=0.0)
     parser.add_argument("--spectral-clip-every", type=int, default=0)
@@ -4205,9 +4214,11 @@ if __name__ == "__main__":
                              "обновлялся раз в итерацию вместо per-step).")
     parser.add_argument("--resign-threshold",      type=float, default=-0.95,
                         help="Финальный порог сдачи (default: -0.95)")
-    parser.add_argument("--archive-dir",           type=str,   default="",
+    parser.add_argument("--archive-dir",           type=str,
+                        default=os.path.join(_THIS_DIR, "archive"),
                         help="Каталог полного архива самоигры (все позиции, включая "
-                             "быстрые, + свойства партий для выборок). Пусто — не вести")
+                             "быстрые, + свойства партий для выборок). По умолчанию: "
+                             "python_src/archive; передайте '' чтобы отключить")
     parser.add_argument("--resign-playthrough",    type=float, default=0.10,
                         help="Доля игр без resign для калибровки (LC0-style). "
                              "0.10 = 10%% играем до конца. (default: 0.10)")
@@ -4294,6 +4305,8 @@ if __name__ == "__main__":
     parser.add_argument("--trt-inference", action="store_true",
                         help="инференс self-play через TensorRT FP16 + OnnxParserRefitter "
                              "(движок собирается один раз, веса обновляются за ~6 с)")
+    parser.add_argument("--cuda-engine", action="store_true",
+                        help="use native C++/CUDA FP16 engine with CUDA Graphs for self-play")
     parser.add_argument("--qat", action="store_true",
                         help="Включить INT8 QAT (fake-quant trunk) с экспортом в Q/DQ ONNX")
     parser.add_argument("--qat-calib-batches", type=int, default=16,
@@ -4436,6 +4449,7 @@ if __name__ == "__main__":
         enable_optimistic_policy=args.optimistic_policy,
         enable_value_error_head=args.value_error_head,
         enable_mtp=args.mtp_head,
+        los_bias=args.los_bias,
         mtp_loss_weight=args.mtp_loss_weight,
         policy_optimism=args.policy_optimism,
         spectral_clip_every=args.spectral_clip_every,
@@ -4490,6 +4504,7 @@ if __name__ == "__main__":
         fsf_noise_prob=args.fsf_random_prob,
         buffer_max=args.buffer_max,
         trt_inference=args.trt_inference,
+        cuda_engine=args.cuda_engine,
         fpu=args.fpu,
         value_err_weight_power=args.value_err_weight_power,
         q_fpu_weight=args.q_fpu_weight,

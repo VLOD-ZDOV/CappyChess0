@@ -1235,6 +1235,206 @@ class TrainingRegressions(unittest.TestCase):
         self.assertEqual(len(pols), 1)
         self.assertAlmostEqual(float(pols[0].sum()), 1.0, places=4)
 
+    def test_los_xray_encoder_matches_independent_ray_walk(self):
+        from capablanca_engine import CapablancaEngine
+        from model import LosXRayEncoder
+
+        def ref_los_xray(board_planes):
+            occ = (board_planes[:16] > 0.5).any(axis=0)  # (8, 10)
+            out = np.zeros((4, 80, 80), dtype=np.float32)
+            orth = ((1, 0), (-1, 0), (0, 1), (0, -1))
+            diag = ((1, 1), (1, -1), (-1, 1), (-1, -1))
+            for r in range(8):
+                for f in range(10):
+                    i = r * 10 + f
+                    for base_ch, dirs in ((0, orth), (1, diag)):
+                        for dr, df in dirs:
+                            nr, nf = r + dr, f + df
+                            blockers = 0
+                            while 0 <= nr < 8 and 0 <= nf < 10:
+                                j = nr * 10 + nf
+                                if blockers == 0:
+                                    out[base_ch, i, j] = 1.0
+                                elif blockers == 1:
+                                    out[base_ch + 2, i, j] = 1.0
+                                else:
+                                    break
+                                if occ[nr, nf]:
+                                    blockers += 1
+                                nr += dr
+                                nf += df
+            return out
+
+        rng = random.Random(2026)
+        boards = []
+        refs = []
+        eng = CapablancaEngine()
+        for _ in range(25):
+            if eng.is_game_over():
+                eng = CapablancaEngine()
+            t = np.asarray(eng.get_board_tensor(), dtype=np.float32).reshape(139, 8, 10)
+            boards.append(t)
+            refs.append(ref_los_xray(t))
+            eng.make_move_int(rng.choice(eng.get_legal_moves_int()))
+
+        enc = LosXRayEncoder(8, 10)
+        self.assertEqual(len(enc.state_dict()), 0)
+        got = enc(torch.from_numpy(np.stack(boards)), torch.float32).numpy()
+        np.testing.assert_array_equal(got, np.stack(refs))
+
+    def test_los_bias_warm_start_identity_grad_and_roundtrip(self):
+        from model import describe_arch
+
+        torch.manual_seed(7)
+        base = tiny_net(
+            num_channels=16, num_res_blocks=1, num_transformer_blocks=2,
+            transformer_heads=4, smolgen_dim=8, num_registers=2,
+        ).eval()
+        los = tiny_net(
+            num_channels=16, num_res_blocks=1, num_transformer_blocks=2,
+            transformer_heads=4, smolgen_dim=8, num_registers=2, los_bias=True,
+        ).eval()
+        los.load_state_dict(base.state_dict(), strict=False)
+
+        x = torch.zeros(2, 139, 8, 10)
+        x[:, 0, 1, :] = 1.0
+        x[:, 3, 0, 0] = 1.0
+        x[:, 15, 7, 5] = 1.0
+
+        with torch.no_grad():
+            p0, w0, _, _ = base(x)
+            p1, w1, _, _ = los(x)
+        self.assertLess(float((p0 - p1).abs().max()), 1e-5)
+        self.assertLess(float((w0 - w1).abs().max()), 1e-5)
+
+        los.train()
+        p, w, _, _ = los(x)
+        (p.square().mean() + w.square().mean()).backward()
+        for blk in los.transformer_blocks:
+            g = blk.attn.los_bias_weight.grad
+            self.assertIsNotNone(g)
+            self.assertTrue(torch.isfinite(g).all())
+            self.assertGreater(float(g.abs().max()), 0.0)
+
+        rebuilt, sd = build_net_from_state_dict(los.state_dict())
+        self.assertTrue(rebuilt.los_bias)
+        self.assertEqual(architecture_dict(rebuilt), architecture_dict(los))
+        self.assertEqual(architecture_hash(architecture_dict(rebuilt)),
+                         architecture_hash(architecture_dict(los)))
+        self.assertIn("los-bias", describe_arch(rebuilt))
+        res = rebuilt.load_state_dict(sd, strict=False)
+        self.assertEqual(res.missing_keys, [])
+        self.assertEqual(res.unexpected_keys, [])
+
+        # Config + Muon routing (los_bias_weight must stay in AdamW, not Muon)
+        cfg = train.Config(
+            num_channels=16, num_res_blocks=1, num_transformer_blocks=1,
+            transformer_heads=4, los_bias=True, optimizer="muon",
+        )
+        net_cfg = CapablancaNet(**cfg.model_kwargs())
+        self.assertTrue(net_cfg.los_bias)
+        opt = train.build_optimizer(net_cfg, cfg, torch.device("cpu"))
+        muon_ids = {id(p) for p in opt.opts[1].param_groups[0]["params"]}
+        self.assertNotIn(id(net_cfg.transformer_blocks[0].attn.los_bias_weight), muon_ids)
+
+    def test_los_bias_cuda_bf16_and_compile(self):
+        if not torch.cuda.is_available():
+            self.skipTest("CUDA required")
+        dev = torch.device("cuda")
+        net = tiny_net(
+            num_channels=32, num_res_blocks=1, num_transformer_blocks=2,
+            transformer_heads=4, smolgen_dim=8, ray_scan=True, los_bias=True,
+        ).to(dev)
+        x = torch.zeros(4, 139, 8, 10, device=dev)
+        x[:, 0, 1, :] = 1.0
+        x[:, 4, 0, 4] = 1.0
+        with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+            p, w, _, _ = net(x)
+            loss = p.square().mean() + w.square().mean()
+        loss.backward()
+        self.assertTrue(torch.isfinite(p).all() and torch.isfinite(w).all())
+        self.assertGreater(float(net.transformer_blocks[0].attn.los_bias_weight.grad.abs().max()), 0.0)
+
+        net.eval()
+        compiled = torch.compile(net, mode="default", fullgraph=True)
+        with torch.no_grad(), torch.amp.autocast("cuda", dtype=torch.bfloat16):
+            pc, wc, _, _ = compiled(x)
+        self.assertTrue(torch.isfinite(pc).all() and torch.isfinite(wc).all())
+
+    def test_android_opening_theory_moves_are_legal(self):
+        import re
+        from capablanca_engine import CapablancaEngine
+        from archive import move_to_uci
+
+        theory_path = os.path.join(
+            os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+            "mobile", "app", "src", "main", "java", "com", "capablanca",
+            "chess", "engine", "OpeningTheory.kt",
+        )
+        with open(theory_path, encoding="utf-8") as f:
+            txt = f.read()
+        blocks = re.findall(r"(?<!class )OpeningEntry\((.*?)\n\s*\)", txt, re.S)
+        self.assertGreaterEqual(len(blocks), 20)
+        fens = {
+            "CAPABLANCA": "rnabqkbcnr/pppppppppp/10/10/10/10/PPPPPPPPPP/RNABQKBCNR w KQkq - 0 1",
+            "GOTHIC": "rnbqckabnr/pppppppppp/10/10/10/10/PPPPPPPPPP/RNBQCKABNR w KQkq - 0 1",
+        }
+        seen_codes = set()
+        for blk in blocks:
+            code = re.search(r'code\s*=\s*"([^"]+)"', blk).group(1)
+            self.assertNotIn(code, seen_codes)
+            seen_codes.add(code)
+            variant = re.search(r"variant\s*=\s*Variant\.(\w+)", blk).group(1)
+            mvs_raw = re.search(r"movesUci\s*=\s*listOf\(([^)]+)\)", blk).group(1)
+            mvs = re.findall(r'"([a-j][1-8][a-j][1-8][qrbnac]?)"', mvs_raw)
+            key_ply = int(re.search(r"keyPly\s*=\s*(\d+)", blk).group(1))
+            self.assertGreaterEqual(len(mvs), 6, code)
+            self.assertTrue(1 <= key_ply <= len(mvs), code)
+            eng = CapablancaEngine.from_fen(fens[variant])
+            for ply, u in enumerate(mvs):
+                legal = {move_to_uci(m): m for m in eng.get_legal_moves_int()}
+                self.assertIn(u, legal, f"{code} ply {ply}: illegal move {u}")
+                eng.make_move_int(legal[u])
+
+    def test_desktop_opening_theory_matches_android(self):
+        import re
+
+        root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        kt_path = os.path.join(
+            root, "mobile", "app", "src", "main", "java", "com", "capablanca",
+            "chess", "engine", "OpeningTheory.kt",
+        )
+        cpp_path = os.path.join(root, "native", "src", "openingtheory.cpp")
+        with open(kt_path, encoding="utf-8") as f:
+            kt_txt = f.read()
+        with open(cpp_path, encoding="utf-8") as f:
+            cpp_txt = f.read()
+
+        kt_blocks = re.findall(r"(?<!class )OpeningEntry\((.*?)\n\s*\)", kt_txt, re.S)
+        kt_items = []
+        for blk in kt_blocks:
+            code = re.search(r'code\s*=\s*"([^"]+)"', blk).group(1)
+            gothic = re.search(r"variant\s*=\s*Variant\.(\w+)", blk).group(1) == "GOTHIC"
+            mvs = re.findall(r'"([a-j][1-8][a-j][1-8][qrbnac]?)"',
+                             re.search(r"movesUci\s*=\s*listOf\(([^)]+)\)", blk).group(1))
+            key_ply = int(re.search(r"keyPly\s*=\s*(\d+)", blk).group(1))
+            kt_items.append((code, gothic, mvs, key_ply))
+
+        cpp_blocks = re.findall(r"OpeningEntry\{(.*?)\n\s*\},", cpp_txt, re.S)
+        cpp_items = []
+        for blk in cpp_blocks:
+            head = re.search(r'QStringLiteral\("([^"]+)"\),\s*(true|false),\s*TheoryCategory::\w+', blk)
+            self.assertIsNotNone(head)
+            code = head.group(1)
+            gothic = head.group(2) == "true"
+            mvs = re.findall(r'QStringLiteral\("([a-j][1-8][a-j][1-8][qrbnac]?)"\)',
+                             re.search(r"QStringList\{([^}]+)\}", blk).group(1))
+            key_ply = int(re.search(r"QStringList\{[^}]+\},\s*QStringLiteral\(\"[^\"]*\"\),\s*(\d+),", blk).group(1))
+            cpp_items.append((code, gothic, mvs, key_ply))
+
+        self.assertEqual(len(cpp_items), 54)
+        self.assertEqual(cpp_items, kt_items)
+
 
 if __name__ == "__main__":
     unittest.main()

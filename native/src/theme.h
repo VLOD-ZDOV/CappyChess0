@@ -45,9 +45,11 @@ QPushButton { background: %3; border: 1px solid #484848; border-radius: 4px; pad
 QPushButton:hover { background: #404040; border-color: %7; }
 QPushButton:pressed { background: #4a4a4a; }
 QPushButton:checked { background: #34587d; border-color: %7; color: #ffffff; }
+QPushButton:disabled { background: #2b2b2b; border-color: #3a3a3a; color: #727272; }
 QPushButton#primary { background: #2f4b66; border-color: #41698f; font-weight: bold; color: #ffffff; }
 QPushButton#primary:hover { background: #36587a; }
 QPushButton#primary:checked { background: #7a3b30; border-color: #a0503f; color: #ffffff; }
+QPushButton#primary:disabled { background: #283440; border-color: #344454; color: #7a8b9c; }
 QComboBox, QSpinBox, QDoubleSpinBox, QLineEdit, QPlainTextEdit {
     background: %1; border: 1px solid #474747; border-radius: 4px; padding: 3px 6px; }
 QSpinBox, QComboBox { min-width: 60px; }

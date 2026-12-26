@@ -23,6 +23,7 @@ class BoardWidget;
 class EvalBar;
 class EvalGraph;
 class NetSync;
+class TheoryPanel;
 class TrainerTab;
 class QCheckBox;
 class QComboBox;
@@ -54,6 +55,8 @@ public:
     void set_mode(int index);
     void start_analysis();
     void test_move(const QString& uci);
+    void set_headless(bool on) { headless_ = on; }
+    void open_cuda_dialog_cli() { open_cuda_setup_dialog(false); }
 
 protected:
     void closeEvent(QCloseEvent*) override;
@@ -102,6 +105,7 @@ private:
     void start_archive_load(const QString& dir);
     void open_archive_dialog();
     void open_archive_game(int gid);
+    void open_theory_line(const QStringList& moves_uci, int seek_ply, const QString& title);
     void on_analysis_toggled(bool on);
     void on_variant_changed(int index);
     void on_escape();
@@ -114,6 +118,13 @@ private:
     void download_latest_net();
     void update_net_label();
 
+    std::vector<std::string> collect_extra_cuda_dirs() const;
+    QString preferred_cuda_provider_install_dir() const;
+    CudaDiagnostics run_cuda_probe(bool force_refresh);
+    void refresh_cuda_status(bool force_refresh);
+    void open_cuda_setup_dialog(bool allow_suppress);
+    void maybe_prompt_cuda_download();
+
     void load_settings();
     void save_settings();
 
@@ -125,6 +136,7 @@ private:
     QTabWidget* right_tabs_ = nullptr;
     BookPanel* book_ = nullptr;
     ArchivePanel* archive_ = nullptr;
+    TheoryPanel* theory_ = nullptr;
     ArchiveDialog* archive_dialog_ = nullptr;
     ArchiveLoadThread* archive_thread_ = nullptr;
     QLineEdit* archive_path_ = nullptr;
@@ -152,6 +164,8 @@ private:
     QLabel* status_ = nullptr;
     QLabel* hint_label_ = nullptr;
     QLineEdit* net_path_ = nullptr;
+    QLabel* cuda_status_label_ = nullptr;
+    QLineEdit* cuda_dir_edit_ = nullptr;
 
     QFrame* clock_top_frame_ = nullptr;
     QFrame* clock_bot_frame_ = nullptr;
@@ -180,6 +194,13 @@ private:
     bool pending_analysis_ = false;
     bool cli_net_set_ = false;
     bool cli_archive_set_ = false;
+    bool headless_ = false;
+    bool suppress_cuda_prompt_ = false;
+    bool cuda_prompted_this_run_ = false;
+    bool nvidia_smi_checked_ = false;
+    QString cached_nvidia_smi_gpu_;
+    QString cached_nvidia_smi_drv_;
+    QString cuda_custom_dir_;
     QString net_path_value_;
     QString archive_dir_;
     GameLog game_log_;

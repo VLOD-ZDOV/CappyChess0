@@ -7,9 +7,12 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
+#include <mutex>
 #include <stdexcept>
 #include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 
 #include <onnxruntime_cxx_api.h>
 
@@ -23,9 +26,21 @@
 #include <windows.h>
 #else
 #include <dlfcn.h>
+#include <unistd.h>
 #endif
 
 namespace {
+
+std::mutex g_cuda_dirs_mu;
+std::vector<std::string> g_cuda_search_dirs;
+
+std::mutex g_lib_cache_mu;
+std::unordered_map<std::string, bool> g_lib_cache;
+
+void clear_lib_probe_cache() {
+    std::lock_guard<std::mutex> lk(g_lib_cache_mu);
+    g_lib_cache.clear();
+}
 
 bool has_provider(const std::string& name) {
     try {
@@ -39,10 +54,14 @@ bool has_provider(const std::string& name) {
 
 // Execution providers live in separate shared libraries. Probe before loading so
 // we never claim hardware acceleration while silently falling back to CPU.
-bool shared_lib_loadable(const char* so_name) {
-    static std::unordered_map<std::string, bool> cache;
-    auto it = cache.find(so_name);
-    if (it != cache.end()) return it->second;
+bool shared_lib_loadable(const char* so_name, bool force_refresh = false) {
+    {
+        std::lock_guard<std::mutex> lk(g_lib_cache_mu);
+        if (!force_refresh) {
+            auto it = g_lib_cache.find(so_name);
+            if (it != g_lib_cache.end()) return it->second;
+        }
+    }
 #if defined(_WIN32)
     std::string dll_name(so_name);
     if (dll_name.rfind("lib", 0) == 0) dll_name.erase(0, 3);
@@ -59,9 +78,316 @@ bool shared_lib_loadable(const char* so_name) {
     void* h = dlopen(so_name, RTLD_NOW | RTLD_LOCAL);
     const bool ok = (h != nullptr);
 #endif
-    cache.emplace(so_name, ok);
+    {
+        std::lock_guard<std::mutex> lk(g_lib_cache_mu);
+        g_lib_cache[so_name] = ok;
+    }
     return ok;
 }
+
+std::filesystem::path current_exe_dir() {
+#if defined(_WIN32)
+    wchar_t mod_buf[MAX_PATH] = {};
+    DWORD mod_len = GetModuleFileNameW(nullptr, mod_buf, MAX_PATH);
+    if (mod_len > 0 && mod_len < MAX_PATH) {
+        return std::filesystem::path(mod_buf).parent_path();
+    }
+    return {};
+#else
+    std::error_code ec;
+    auto p = std::filesystem::read_symlink("/proc/self/exe", ec);
+    if (!ec && !p.empty()) return p.parent_path();
+    return {};
+#endif
+}
+
+std::filesystem::path detect_ort_dir() {
+#if defined(_WIN32)
+    HMODULE mod = nullptr;
+    if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                               GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                           reinterpret_cast<LPCWSTR>(&OrtGetApiBase), &mod) &&
+        mod) {
+        wchar_t buf[MAX_PATH] = {};
+        DWORD len = GetModuleFileNameW(mod, buf, MAX_PATH);
+        if (len > 0 && len < MAX_PATH) {
+            return std::filesystem::path(buf).parent_path();
+        }
+    }
+    return {};
+#else
+    Dl_info info{};
+    if (dladdr(reinterpret_cast<const void*>(&OrtGetApiBase), &info) != 0 && info.dli_fname) {
+        std::error_code ec;
+        auto p = std::filesystem::weakly_canonical(info.dli_fname, ec);
+        if (!ec && !p.empty()) return p.parent_path();
+        return std::filesystem::path(info.dli_fname).parent_path();
+    }
+    return {};
+#endif
+}
+
+std::string trim_copy(std::string s) {
+    auto not_space = [](unsigned char c) { return !std::isspace(c); };
+    s.erase(s.begin(), std::find_if(s.begin(), s.end(), not_space));
+    s.erase(std::find_if(s.rbegin(), s.rend(), not_space).base(), s.end());
+    return s;
+}
+
+std::vector<std::filesystem::path> collect_cuda_search_dirs(
+    const std::vector<std::string>& extra_dirs) {
+    std::vector<std::filesystem::path> out;
+    std::unordered_set<std::string> seen;
+
+    auto add_dir = [&](const std::filesystem::path& raw) {
+        if (raw.empty()) return;
+        std::error_code ec;
+        if (!std::filesystem::is_directory(raw, ec)) return;
+        auto canon = std::filesystem::weakly_canonical(raw, ec);
+        const std::filesystem::path p = ec ? raw : canon;
+        const std::string key = p.string();
+        if (seen.insert(key).second) out.push_back(p);
+    };
+
+    auto add_dir_and_subdirs = [&](const std::filesystem::path& base) {
+        if (base.empty()) return;
+        add_dir(base);
+#if defined(_WIN32)
+        add_dir(base / "bin");
+        add_dir(base / "lib");
+        add_dir(base / "lib" / "x64");
+        add_dir(base / "onnxruntime" / "capi");
+#else
+        add_dir(base / "lib");
+        add_dir(base / "lib64");
+        add_dir(base / "targets" / "x86_64-linux" / "lib");
+        add_dir(base / "onnxruntime" / "capi");
+#endif
+        // If this looks like a Python site-packages or nvidia root, include nvidia/*/{lib,bin}.
+        std::error_code ec;
+        const auto nv_root = (base.filename() == "nvidia") ? base : (base / "nvidia");
+        if (std::filesystem::is_directory(nv_root, ec)) {
+            for (auto it = std::filesystem::directory_iterator(nv_root, ec);
+                 !ec && it != std::filesystem::directory_iterator(); ++it) {
+                if (!it->is_directory(ec)) continue;
+                const std::string sub = it->path().filename().string();
+                if (sub == "cu13") continue;  // Prefer CUDA 12 packages over CUDA 13.
+#if defined(_WIN32)
+                add_dir(it->path() / "bin");
+#else
+                add_dir(it->path() / "lib");
+#endif
+            }
+        }
+    };
+
+    // 1. Caller-provided & app-configured dirs (custom folder, app cache, venv site-packages).
+    for (const auto& d : extra_dirs) add_dir_and_subdirs(std::filesystem::path(d));
+    {
+        std::lock_guard<std::mutex> lk(g_cuda_dirs_mu);
+        for (const auto& d : g_cuda_search_dirs) add_dir_and_subdirs(std::filesystem::path(d));
+    }
+
+    // 2. Active ORT library dir & executable dir.
+    const auto ort_dir = detect_ort_dir();
+    if (!ort_dir.empty()) add_dir(ort_dir);
+    const auto exe_dir = current_exe_dir();
+    if (!exe_dir.empty()) {
+        add_dir(exe_dir);
+        add_dir(exe_dir / "lib");
+    }
+
+    // 3. Environment variables.
+    const char* env_dirs[] = {
+        "CAPABLANCA_CUDA_DIR",
+        "CUDA_PATH",
+        "CUDA_HOME",
+        "CUDA_ROOT",
+        "CUDA_PATH_V12_9",
+        "CUDA_PATH_V12_8",
+        "CUDA_PATH_V12_6",
+        "CUDA_PATH_V12_5",
+        "CUDA_PATH_V12_4",
+        "CUDA_PATH_V12_3",
+        "CUDA_PATH_V12_2",
+        "CUDA_PATH_V12_1",
+        "CUDA_PATH_V12_0",
+        "CUDNN_PATH",
+        "CUDNN_HOME",
+    };
+    for (const char* var : env_dirs) {
+        if (const char* val = std::getenv(var)) {
+            if (*val) add_dir_and_subdirs(std::filesystem::path(val));
+        }
+    }
+
+    // 4. Entries from LD_LIBRARY_PATH (Linux) / PATH (Windows) that look CUDA-related.
+#if defined(_WIN32)
+    constexpr char kPathSep = ';';
+    const char* path_env = std::getenv("PATH");
+#else
+    constexpr char kPathSep = ':';
+    const char* path_env = std::getenv("LD_LIBRARY_PATH");
+#endif
+    if (path_env && *path_env) {
+        std::string all(path_env);
+        size_t pos = 0;
+        while (pos <= all.size()) {
+            size_t next = all.find(kPathSep, pos);
+            if (next == std::string::npos) next = all.size();
+            std::string entry = all.substr(pos, next - pos);
+            if (!entry.empty()) {
+                std::string low = entry;
+                std::transform(low.begin(), low.end(), low.begin(),
+                               [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+                if (low.find("cuda") != std::string::npos ||
+                    low.find("cudnn") != std::string::npos ||
+                    low.find("nvidia") != std::string::npos ||
+                    low.find("onnx") != std::string::npos) {
+                    add_dir(std::filesystem::path(entry));
+                }
+            }
+            if (next == all.size()) break;
+            pos = next + 1;
+        }
+    }
+
+    // 5. Standard OS CUDA 12 / cuDNN 9 installation locations.
+#if defined(_WIN32)
+    std::filesystem::path pf("C:\\Program Files");
+    if (const char* env_pf = std::getenv("ProgramFiles")) {
+        if (*env_pf) pf = env_pf;
+    }
+    auto scan_versioned = [&](const std::filesystem::path& root, const std::string& prefix,
+                              auto&& on_ver) {
+        std::error_code ec;
+        std::vector<std::filesystem::path> dirs;
+        for (auto it = std::filesystem::directory_iterator(root, ec);
+             !ec && it != std::filesystem::directory_iterator(); ++it) {
+            if (!it->is_directory(ec)) continue;
+            const std::string name = it->path().filename().string();
+            if (name.rfind(prefix, 0) == 0) dirs.push_back(it->path());
+        }
+        std::sort(dirs.begin(), dirs.end(), [](const auto& a, const auto& b) {
+            return a.filename().string() > b.filename().string();
+        });
+        for (const auto& d : dirs) on_ver(d);
+    };
+    scan_versioned(pf / "NVIDIA GPU Computing Toolkit" / "CUDA", "v12.", [&](const auto& d) {
+        add_dir(d / "bin");
+    });
+    scan_versioned(pf / "NVIDIA" / "CUDNN", "v9.", [&](const auto& d) {
+        std::error_code ec;
+        const auto bin = d / "bin";
+        if (std::filesystem::is_directory(bin, ec)) {
+            std::vector<std::filesystem::path> cu12_bins;
+            for (auto it = std::filesystem::directory_iterator(bin, ec);
+                 !ec && it != std::filesystem::directory_iterator(); ++it) {
+                if (!it->is_directory(ec)) continue;
+                const std::string nm = it->path().filename().string();
+                if (nm.rfind("12.", 0) == 0) cu12_bins.push_back(it->path());
+            }
+            std::sort(cu12_bins.begin(), cu12_bins.end(), [](const auto& a, const auto& b) {
+                return a.filename().string() > b.filename().string();
+            });
+            for (const auto& sub : cu12_bins) {
+                add_dir(sub / "x64");
+                add_dir(sub);
+            }
+            add_dir(bin / "x64");
+            add_dir(bin);
+        }
+    });
+    if (const char* la = std::getenv("LOCALAPPDATA")) {
+        if (*la) add_dir(std::filesystem::path(la) / "Capablanca" / "CapablancaGUI" / "cuda" / "lib");
+    }
+#else
+    auto scan_linux_cuda = [&](const std::filesystem::path& root, const std::string& prefix) {
+        std::error_code ec;
+        std::vector<std::filesystem::path> dirs;
+        for (auto it = std::filesystem::directory_iterator(root, ec);
+             !ec && it != std::filesystem::directory_iterator(); ++it) {
+            if (!it->is_directory(ec)) continue;
+            const std::string name = it->path().filename().string();
+            if (name.rfind(prefix, 0) == 0) dirs.push_back(it->path());
+        }
+        std::sort(dirs.begin(), dirs.end(), [](const auto& a, const auto& b) {
+            return a.filename().string() > b.filename().string();
+        });
+        for (const auto& d : dirs) {
+            add_dir(d / "lib64");
+            add_dir(d / "targets" / "x86_64-linux" / "lib");
+            add_dir(d / "lib");
+        }
+    };
+    scan_linux_cuda("/usr/local", "cuda-12");
+    scan_linux_cuda("/opt", "cuda-12");
+    add_dir("/usr/local/cuda/lib64");
+    add_dir("/usr/local/cuda/targets/x86_64-linux/lib");
+    add_dir("/opt/cuda/lib64");
+    add_dir("/opt/cuda/targets/x86_64-linux/lib");
+    add_dir("/usr/local/lib/ollama/cuda_v12");
+    add_dir("/usr/lib");
+    add_dir("/usr/lib64");
+    add_dir("/usr/lib/x86_64-linux-gnu");
+    add_dir("/usr/local/lib");
+    if (const char* xdg = std::getenv("XDG_DATA_HOME"); xdg && *xdg) {
+        add_dir(std::filesystem::path(xdg) / "Capablanca" / "CapablancaGUI" / "cuda" / "lib");
+    } else if (const char* home = std::getenv("HOME"); home && *home) {
+        add_dir(std::filesystem::path(home) / ".local" / "share" / "Capablanca" /
+                "CapablancaGUI" / "cuda" / "lib");
+    }
+#endif
+
+    return out;
+}
+
+std::filesystem::path find_lib_in_dirs(const std::vector<std::filesystem::path>& dirs,
+                                       const std::string& filename) {
+    std::error_code ec;
+    for (const auto& d : dirs) {
+        const auto p = d / filename;
+        if (std::filesystem::is_regular_file(p, ec)) return p;
+    }
+    return {};
+}
+
+#if !defined(_WIN32)
+void probe_linux_proc_nvidia(CudaDiagnostics& diag) {
+    std::error_code ec;
+    const std::filesystem::path gpus_dir("/proc/driver/nvidia/gpus");
+    if (std::filesystem::is_directory(gpus_dir, ec)) {
+        for (auto it = std::filesystem::directory_iterator(gpus_dir, ec);
+             !ec && it != std::filesystem::directory_iterator(); ++it) {
+            std::ifstream f(it->path() / "information");
+            std::string line;
+            while (std::getline(f, line)) {
+                if (line.rfind("Model:", 0) == 0) {
+                    diag.gpu_name = trim_copy(line.substr(6));
+                    diag.has_nvidia_gpu = true;
+                    break;
+                }
+            }
+            if (!diag.gpu_name.empty()) break;
+        }
+    }
+    std::ifstream vf("/proc/driver/nvidia/version");
+    std::string vline;
+    if (std::getline(vf, vline)) {
+        // Format: "NVRM version: NVIDIA UNIX x86_64 Kernel Module  560.35.03  ..."
+        const size_t pos = vline.find("Kernel Module");
+        if (pos != std::string::npos) {
+            std::string rest = trim_copy(vline.substr(pos + 13));
+            const size_t sp = rest.find_first_of(" \t");
+            if (sp != std::string::npos) rest.resize(sp);
+            if (!rest.empty() && std::isdigit(static_cast<unsigned char>(rest[0]))) {
+                diag.driver_version = rest;
+                diag.has_nvidia_gpu = true;
+            }
+        }
+    }
+}
+#endif
 
 int npu_batch_size() {
     if (const char* env = std::getenv("CAPABLANCA_NPU_BATCH")) {
@@ -310,6 +636,255 @@ bool try_plugin_ep(Ort::Env& env,
 
 }  // namespace
 
+void Net::set_cuda_search_dirs(const std::vector<std::string>& dirs) {
+    std::lock_guard<std::mutex> lk(g_cuda_dirs_mu);
+    g_cuda_search_dirs = dirs;
+}
+
+std::vector<std::string> Net::cuda_search_dirs() {
+    std::lock_guard<std::mutex> lk(g_cuda_dirs_mu);
+    return g_cuda_search_dirs;
+}
+
+std::string Net::ort_library_dir() {
+    return detect_ort_dir().string();
+}
+
+CudaDiagnostics Net::probe_cuda(const std::vector<std::string>& extra_dirs, bool force_refresh) {
+    if (force_refresh) clear_lib_probe_cache();
+
+    CudaDiagnostics diag;
+    const auto dirs = collect_cuda_search_dirs(extra_dirs);
+    diag.searched_dirs.reserve(dirs.size());
+    for (const auto& d : dirs) diag.searched_dirs.push_back(d.string());
+
+#if defined(_WIN32)
+    diag.has_nvidia_driver = shared_lib_loadable("nvcuda.dll", force_refresh);
+    diag.has_nvidia_gpu = diag.has_nvidia_driver;
+    const std::vector<std::string> req_cuda12 = {
+        "cudart64_12.dll",
+        "cublasLt64_12.dll",
+        "cublas64_12.dll",
+        "cufft64_11.dll",
+        "curand64_10.dll",
+    };
+    const std::string cudart13_name = "cudart64_13.dll";
+    const std::string cudnn9_name = "cudnn64_9.dll";
+    const std::vector<std::string> cudnn9_companions = {
+        "cudnn_ops64_9.dll",
+        "cudnn_graph64_9.dll",
+        "cudnn_cnn64_9.dll",
+        "cudnn_adv64_9.dll",
+        "cudnn_heuristic64_9.dll",
+        "cudnn_engines_precompiled64_9.dll",
+        "cudnn_engines_runtime_compiled64_9.dll",
+    };
+    const std::string ort_cuda_name = "onnxruntime_providers_cuda.dll";
+    const std::string ort_shared_name = "onnxruntime_providers_shared.dll";
+#else
+    probe_linux_proc_nvidia(diag);
+    diag.has_nvidia_driver = shared_lib_loadable("libcuda.so.1", force_refresh);
+    if (diag.has_nvidia_driver) diag.has_nvidia_gpu = true;
+    const std::vector<std::string> req_cuda12 = {
+        "libcudart.so.12",
+        "libcublasLt.so.12",
+        "libcublas.so.12",
+        "libcufft.so.11",
+        "libcurand.so.10",
+    };
+    const std::string cudart13_name = "libcudart.so.13";
+    const std::string cudnn9_name = "libcudnn.so.9";
+    const std::vector<std::string> cudnn9_companions = {
+        "libcudnn_ops.so.9",
+        "libcudnn_graph.so.9",
+        "libcudnn_cnn.so.9",
+        "libcudnn_adv.so.9",
+        "libcudnn_heuristic.so.9",
+        "libcudnn_engines_precompiled.so.9",
+        "libcudnn_engines_runtime_compiled.so.9",
+        "libcudnn_ext.so.9",
+    };
+    const std::string ort_cuda_name = "libonnxruntime_providers_cuda.so";
+    const std::string ort_shared_name = "libonnxruntime_providers_shared.so";
+#endif
+
+    // Check every required CUDA 12 library.
+    for (const auto& lib : req_cuda12) {
+        auto found = find_lib_in_dirs(dirs, lib);
+        if (!found.empty()) {
+            diag.cuda12_lib_paths.push_back(found.string());
+            if (diag.cuda12_dir.empty()) diag.cuda12_dir = found.parent_path().string();
+        } else if (shared_lib_loadable(lib.c_str(), force_refresh)) {
+            diag.cuda12_lib_paths.push_back(lib);
+        } else {
+            diag.missing_cuda12_libs.push_back(lib);
+        }
+    }
+    diag.has_cuda12_runtime = diag.missing_cuda12_libs.empty();
+    if (!diag.has_cuda12_runtime) {
+        diag.has_cuda13_only = !find_lib_in_dirs(dirs, cudart13_name).empty() ||
+                               shared_lib_loadable(cudart13_name.c_str(), force_refresh);
+    }
+
+    // Check cuDNN 9.
+    auto cudnn_found = find_lib_in_dirs(dirs, cudnn9_name);
+    if (!cudnn_found.empty()) {
+        diag.has_cudnn9 = true;
+        diag.cudnn9_path = cudnn_found.string();
+        const auto cdir = cudnn_found.parent_path();
+        std::error_code ec;
+        for (const auto& comp : cudnn9_companions) {
+            const auto cp = cdir / comp;
+            if (std::filesystem::is_regular_file(cp, ec)) {
+                diag.cudnn9_companion_paths.push_back(cp.string());
+            }
+        }
+    } else if (shared_lib_loadable(cudnn9_name.c_str(), force_refresh)) {
+        diag.has_cudnn9 = true;
+        diag.cudnn9_path = cudnn9_name;
+    }
+
+    // Check ONNX Runtime CUDA provider library.
+    auto ort_cuda = find_lib_in_dirs(dirs, ort_cuda_name);
+    if (!ort_cuda.empty()) {
+        diag.has_ort_cuda_provider = true;
+        diag.ort_cuda_path = ort_cuda.string();
+    } else if (shared_lib_loadable(ort_cuda_name.c_str(), force_refresh)) {
+        diag.has_ort_cuda_provider = true;
+        diag.ort_cuda_path = ort_cuda_name;
+    }
+    auto ort_shared = find_lib_in_dirs(dirs, ort_shared_name);
+    if (!ort_shared.empty()) {
+        diag.ort_shared_path = ort_shared.string();
+    }
+
+    return diag;
+}
+
+bool Net::prepare_cuda_runtime(const CudaDiagnostics& diag, std::string* error) {
+    if (!diag.ready()) {
+        if (error) {
+            std::string msg = "CUDA недоступна:";
+            if (!diag.has_nvidia_driver) msg += " не найден драйвер NVIDIA;";
+            if (!diag.has_cuda12_runtime) {
+                msg += diag.has_cuda13_only
+                           ? " установлена только CUDA 13, а ONNX Runtime требует CUDA 12.x;"
+                           : " не найдены библиотеки CUDA 12.x;";
+            }
+            if (!diag.has_cudnn9) msg += " не найдена cuDNN 9.x;";
+            if (!diag.has_ort_cuda_provider) msg += " не найден ORT CUDA-провайдер;";
+            *error = msg;
+        }
+        return false;
+    }
+
+#if defined(_WIN32)
+    static bool dll_dirs_initialized = false;
+    if (!dll_dirs_initialized) {
+        SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_DEFAULT_DIRS | LOAD_LIBRARY_SEARCH_USER_DIRS);
+        dll_dirs_initialized = true;
+    }
+    std::unordered_set<std::wstring> added_dirs;
+    auto register_parent = [&](const std::string& path_str) {
+        std::filesystem::path p(path_str);
+        if (p.has_parent_path()) {
+            const std::wstring dir_w = p.parent_path().wstring();
+            if (!dir_w.empty() && added_dirs.insert(dir_w).second) {
+                AddDllDirectory(dir_w.c_str());
+            }
+        }
+    };
+    for (const auto& p : diag.cuda12_lib_paths) register_parent(p);
+    register_parent(diag.cudnn9_path);
+    register_parent(diag.ort_shared_path);
+    register_parent(diag.ort_cuda_path);
+
+    DWORD old_mode = 0;
+    SetThreadErrorMode(SEM_FAILCRITICALERRORS | SEM_NOOPENFILEERRORBOX, &old_mode);
+    auto preload_dll = [](const std::string& p) {
+        if (p.empty()) return true;
+        std::filesystem::path fp(p);
+        HMODULE h = LoadLibraryExW(
+            fp.c_str(), nullptr,
+            fp.is_absolute() ? LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS |
+                                   LOAD_LIBRARY_SEARCH_USER_DIRS
+                             : LOAD_LIBRARY_SEARCH_DEFAULT_DIRS | LOAD_LIBRARY_SEARCH_USER_DIRS);
+        return h != nullptr;
+    };
+    for (const auto& p : diag.cuda12_lib_paths) preload_dll(p);
+    preload_dll(diag.cudnn9_path);
+    for (const auto& p : diag.cudnn9_companion_paths) preload_dll(p);
+    if (!diag.ort_shared_path.empty()) preload_dll(diag.ort_shared_path);
+    const bool prov_ok = preload_dll(diag.ort_cuda_path);
+    SetThreadErrorMode(old_mode, nullptr);
+    if (!prov_ok) {
+        if (error) *error = "Не удалось загрузить onnxruntime_providers_cuda.dll (проверьте CUDA 12 и cuDNN 9)";
+        return false;
+    }
+    return true;
+#else
+    auto preload_so = [](const std::string& path, std::string* dl_err = nullptr) -> bool {
+        if (path.empty()) return true;
+        void* h = dlopen(path.c_str(), RTLD_NOW | RTLD_GLOBAL);
+        if (!h && dl_err) {
+            const char* e = dlerror();
+            *dl_err = e ? e : "dlopen failed";
+        }
+        return h != nullptr;
+    };
+
+    // Preload CUDA 12 + cuDNN 9 libraries globally so ORT's provider dlopen finds
+    // their SONAMEs even when they live outside the default ld.so search path.
+    for (const auto& p : diag.cuda12_lib_paths) {
+        std::string dl_err;
+        if (!preload_so(p, &dl_err)) {
+            if (error) *error = "Не удалось загрузить " + p + ": " + dl_err;
+            return false;
+        }
+    }
+    {
+        std::string dl_err;
+        if (!preload_so(diag.cudnn9_path, &dl_err)) {
+            if (error) *error = "Не удалось загрузить " + diag.cudnn9_path + ": " + dl_err;
+            return false;
+        }
+    }
+    for (const auto& p : diag.cudnn9_companion_paths) {
+        preload_so(p);
+    }
+    if (!diag.ort_shared_path.empty()) {
+        preload_so(diag.ort_shared_path);
+    }
+
+    // Verify provider itself loads cleanly.
+    std::string prov_err;
+    if (!preload_so(diag.ort_cuda_path, &prov_err)) {
+        if (error) *error = "Не удалось загрузить ORT CUDA-провайдер: " + prov_err;
+        return false;
+    }
+
+    // ORT loads libonnxruntime_providers_cuda.so relative to libonnxruntime.so ($ORIGIN).
+    // If we found the provider in another location (e.g. app data cache or Python venv),
+    // symlink it next to libonnxruntime.so when writable so AppendExecutionProvider_CUDA succeeds.
+    const auto ort_dir = detect_ort_dir();
+    if (!ort_dir.empty() && !diag.ort_cuda_path.empty()) {
+        std::error_code ec;
+        const std::filesystem::path src(diag.ort_cuda_path);
+        const std::filesystem::path dst = ort_dir / "libonnxruntime_providers_cuda.so";
+        if (src.is_absolute()) {
+            const bool exists = std::filesystem::exists(dst, ec);
+            if (!exists) {
+                if (std::filesystem::is_symlink(dst, ec)) {
+                    std::filesystem::remove(dst, ec);
+                }
+                std::filesystem::create_symlink(src, dst, ec);
+            }
+        }
+    }
+    return true;
+#endif
+}
+
 Net::Net() {}
 
 Net::~Net() = default;
@@ -349,14 +924,14 @@ bool Net::load(const std::string& path, const std::string& device, std::string* 
         auto try_backend = [&](Backend b, std::string* err_out) -> bool {
             try {
                 if (b == Backend::Cuda) {
-#if defined(_WIN32)
-                    const bool has_nv_driver = shared_lib_loadable("nvcuda.dll");
-#else
-                    const bool has_nv_driver = shared_lib_loadable("libcuda.so.1");
-#endif
-                    if (!has_nv_driver || !shared_lib_loadable("libonnxruntime_providers_cuda.so")) {
-                        if (err_out)
-                            *err_out = "CUDA-провайдер не загрузился (нужны драйвер NVIDIA, CUDA 12.x и cuDNN 9.x, либо выберите другой режим)";
+                    const CudaDiagnostics diag = probe_cuda({}, false);
+                    std::string prep_err;
+                    if (!prepare_cuda_runtime(diag, &prep_err)) {
+                        if (err_out) {
+                            *err_out = prep_err.empty()
+                                           ? "CUDA-провайдер не загрузился (нужны драйвер NVIDIA, CUDA 12.x и cuDNN 9.x)"
+                                           : prep_err;
+                        }
                         return false;
                     }
                     Ort::SessionOptions opts = base_opts();

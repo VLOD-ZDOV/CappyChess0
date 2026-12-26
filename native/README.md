@@ -10,13 +10,16 @@ search is a port of `gui.py:SearchThread`, so analysis results match.
 | File | Purpose |
 | --- | --- |
 | `src/main.cpp` | entry point, theme, headless `--shot` mode |
-| `src/mainwindow.*` | tabs, search control, play modes, settings |
+| `src/mainwindow.*` | tabs, search control, play modes, settings, CUDA status |
 | `src/boardwidget.*` | 10x8 board, vector piece glyphs, arrows, clicks |
 | `src/analysispanel.*` | ranked move list, eval bar |
+| `src/archive.*`, `src/archivepanel.*` | self-play archive loader, opening book, game browser |
+| `src/openingtheory.*`, `src/theorypanel.*` | 54-entry Capablanca & Gothic opening theory tab with category filters and live detection |
+| `src/cudadialog.*` | CUDA discovery diagnostics, 1-click ORT CUDA provider download, official CUDA 12 / cuDNN 9 links |
 | `src/search.*` | MCTS: transposition merging, tree reuse, virtual loss |
-| `src/net.*` | ONNX Runtime session, batched inference |
+| `src/net.*` | ONNX Runtime session, CUDA/NPU discovery & preloading, batched inference |
 | `src/engine.*` | RAII wrapper over `include/capablanca.h` |
-| `src/netsync.*` | newest release `.onnx` from GitHub + SHA256 check |
+| `src/netsync.*` | GitHub Releases `.onnx` / app updater and ONNX Runtime CUDA provider downloader |
 | `src/trainertab.*` | training dashboard: presets, live log, loss chart |
 | `include/capablanca.h` | C ABI, mirrored by `rust_engine/src/capi.rs` |
 | `install.sh`, `install.ps1` | one-line installers (release bundle) |
@@ -53,10 +56,7 @@ QT_QPA_PLATFORM=offscreen CB_SHOT_DELAY=8000 ./capablanca-gui --shot /tmp/shot.p
 QT_QPA_PLATFORM=offscreen ./capablanca-gui --tab training --shot /tmp/train.png
 ```
 
-`--tab analysis|training|settings` selects the tab, `CB_SHOT_DELAY` waits that
-many milliseconds (needed when the first search has to run), and the process
-exits after saving the window. `--download-net` and `--train-run` trigger the
-two long-running actions without a click.
+`--tab analysis|training|settings` selects the main tab, `--rtab analysis|book|archive|theory` selects the right-hand panel tab, `--cuda-dialog` opens the CUDA setup dialog, `CB_SHOT_DELAY` waits that many milliseconds (needed when the first search has to run), and the process exits after saving the window. `--download-net` and `--train-run` trigger the two long-running actions without a click.
 
 ## Packaging
 
@@ -74,6 +74,13 @@ not written yet) has to run `windeployqt` and ship the DLLs.
 - The CUDA provider requires a matching ONNX Runtime + CUDA pair; when CUDA is selected explicitly without a working provider, net loading fails and reports the error instead of silently falling back to CPU.
 - The first CUDA search on a new GPU compiles kernels for up to a minute; the
   status bar says so instead of pretending the app froze.
+
+## CUDA discovery and setup
+
+The GUI automatically searches for NVIDIA drivers, CUDA 12 runtime libraries, cuDNN 9, and the ONNX Runtime CUDA provider across standard OS directories, `CUDA_PATH` / `CUDNN_PATH`, local app cache, an optional custom folder, and any Python `venv` configured on the Training tab.
+
+- If an NVIDIA GPU is detected while CUDA components are missing (for example, when only CUDA 13 is installed system-wide or the Linux release bundle omits `libonnxruntime_providers_cuda.so`), the app shows a setup dialog in **Settings** (and once on startup unless dismissed).
+- The dialog can download and extract the matching ONNX Runtime `1.24.4` CUDA provider automatically and links directly to the official NVIDIA CUDA 12 and cuDNN 9 downloads.
 
 ## NPU (Intel Core Ultra / AMD Ryzen AI)
 
