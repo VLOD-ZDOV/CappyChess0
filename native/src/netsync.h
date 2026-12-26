@@ -3,12 +3,12 @@
 
 #pragma once
 
+#include <QNetworkReply>
 #include <QObject>
 #include <QPointer>
 #include <QString>
 
 class QNetworkAccessManager;
-class QNetworkReply;
 
 class NetSync : public QObject {
     Q_OBJECT
@@ -25,7 +25,7 @@ public:
     // extracts the provider shared library into `target_dir`.
     void fetch_cuda_provider(const QString& target_dir);
     void cancel_cuda_download();
-    bool cuda_download_active() const { return cuda_reply_ != nullptr; }
+    bool cuda_download_active() const;
 
     // A net placed next to the executable wins over the downloaded one.
     static QString bundled_net();

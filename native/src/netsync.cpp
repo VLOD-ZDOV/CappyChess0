@@ -100,6 +100,10 @@ void NetSync::cancel_cuda_download() {
     }
 }
 
+bool NetSync::cuda_download_active() const {
+    return !cuda_reply_.isNull();
+}
+
 void NetSync::fetch_cuda_provider(const QString& target_dir) {
     if (cuda_reply_) return;
     QDir().mkpath(target_dir);
