@@ -1,6 +1,7 @@
 package com.capablanca.chess.ui
 
 import android.content.Context
+import android.graphics.Bitmap
 import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.RectF
@@ -27,6 +28,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
@@ -47,13 +49,22 @@ import androidx.compose.ui.window.Dialog
 import com.capablanca.chess.engine.MoveStat
 import com.capablanca.chess.engine.NativeEngine
 import com.capablanca.chess.engine.PieceOnBoard
+import com.caverock.androidsvg.SVG
 import kotlin.math.atan2
 import kotlin.math.cos
 import kotlin.math.floor
 import kotlin.math.hypot
+import kotlin.math.roundToInt
 import kotlin.math.sin
 
-class PieceRenderer(context: Context) {
+enum class PieceStyle(val label: String) {
+    MERIDA("Merida (PyChess SVG)"),
+    UNICODE("Классические (Unicode)")
+}
+
+val LocalPieceStyle = staticCompositionLocalOf { PieceStyle.MERIDA }
+
+class PieceRenderer(private val context: Context) {
     private val typeface: Typeface = try {
         Typeface.createFromAsset(context.assets, "DejaVuSans.ttf")
     } catch (_: Throwable) {
@@ -65,6 +76,8 @@ class PieceRenderer(context: Context) {
         textSize = 200f
     }
 
+    private val bitmapPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+
     private val unitScale: Float = run {
         val r = RectF()
         val p = Path()
@@ -74,6 +87,54 @@ class PieceRenderer(context: Context) {
     }
 
     private val cache = HashMap<Int, List<Pair<Path, RectF>>>()
+    private val svgCache = HashMap<String, SVG?>()
+    private val bmpCache = HashMap<Long, Bitmap>()
+
+    private fun pieceAssetName(ptype: Int, isWhite: Boolean): String {
+        val c = if (isWhite) "w" else "b"
+        val l = when (ptype) {
+            0 -> "P"
+            1 -> "N"
+            2 -> "B"
+            3 -> "R"
+            4 -> "Q"
+            5 -> "A"
+            6 -> "C"
+            7 -> "K"
+            else -> "P"
+        }
+        return "pieces/merida/$c$l.svg"
+    }
+
+    private fun loadSvg(ptype: Int, isWhite: Boolean): SVG? {
+        val path = pieceAssetName(ptype, isWhite)
+        return svgCache.getOrPut(path) {
+            try {
+                SVG.getFromAsset(context.assets, path)
+            } catch (_: Throwable) {
+                null
+            }
+        }
+    }
+
+    private fun meridaBitmap(ptype: Int, isWhite: Boolean, pxSize: Int): Bitmap? {
+        val clamped = pxSize.coerceIn(24, 384)
+        val idx = (if (isWhite) 0 else 8) + ptype.coerceIn(0, 7)
+        val key = (clamped.toLong() shl 8) or idx.toLong()
+        bmpCache[key]?.let { return it }
+        val svg = loadSvg(ptype, isWhite) ?: return null
+        if (bmpCache.size > 96) {
+            bmpCache.values.forEach { if (!it.isRecycled) it.recycle() }
+            bmpCache.clear()
+        }
+        val bmp = Bitmap.createBitmap(clamped, clamped, Bitmap.Config.ARGB_8888)
+        val c = android.graphics.Canvas(bmp)
+        svg.documentWidth = clamped.toFloat()
+        svg.documentHeight = clamped.toFloat()
+        svg.renderToCanvas(c)
+        bmpCache[key] = bmp
+        return bmp
+    }
 
     private fun glyphFor(ptype: Int): String = when (ptype) {
         0 -> "\u265F"
@@ -99,8 +160,19 @@ class PieceRenderer(context: Context) {
         isWhite: Boolean,
         cx: Float,
         cy: Float,
-        cellSize: Float
+        cellSize: Float,
+        pieceStyle: PieceStyle = PieceStyle.MERIDA
     ) {
+        if (pieceStyle == PieceStyle.MERIDA) {
+            val sz = cellSize * 0.94f
+            val bmp = meridaBitmap(ptype, isWhite, sz.roundToInt())
+            if (bmp != null) {
+                val half = sz * 0.5f
+                val dst = RectF(cx - half, cy - half, cx + half, cy + half)
+                canvas.drawBitmap(bmp, null, dst, bitmapPaint)
+                return
+            }
+        }
         val layers = when (ptype) {
             5 -> listOf(
                 Triple("\u265E", 0.78f, Offset(-0.15f, 0.30f)),
@@ -171,6 +243,7 @@ fun CapablancaBoardView(
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
+    val pieceStyle = LocalPieceStyle.current
     val renderer = remember(context) { PieceRenderer(context) }
 
     var selectedSq by remember(pieces, sideToMove) { mutableStateOf<Int?>(null) }
@@ -407,7 +480,8 @@ fun CapablancaBoardView(
                         p.color == 0,
                         x + cell * 0.5f,
                         y + cell * 0.5f,
-                        cell
+                        cell,
+                        pieceStyle
                     )
                 }
             }
@@ -426,12 +500,17 @@ fun CapablancaBoardView(
                     val (tx, ty) = sqRect(NativeEngine.moveTo(st.move), cell)
                     val p0 = Offset(fx + cell * 0.5f, fy + cell * 0.5f)
                     val p1 = Offset(tx + cell * 0.5f, ty + cell * 0.5f)
+                    val badgeText = when {
+                        st.isUci && st.mateIn != 0 -> if (st.mateIn > 0) "#${st.mateIn}" else "-#${-st.mateIn}"
+                        st.isUci && st.hasCp -> String.format("%+.1f", st.cp / 100f)
+                        else -> "${((st.w + 0.5f * st.d) * 100f).toInt()}%"
+                    }
                     drawArrowWithBadge(
                         from = p0,
                         to = p1,
                         cell = cell,
                         color = color,
-                        badge = "${((st.w + 0.5f * st.d) * 100f).toInt()}%",
+                        badge = badgeText,
                         showBadge = realIdx < 3
                     )
                 }
@@ -449,7 +528,8 @@ fun CapablancaBoardView(
                             p.color == 0,
                             dPos.x,
                             dPos.y - cell * 0.15f,
-                            cell * 1.18f
+                            cell * 1.18f,
+                            pieceStyle
                         )
                     }
                 }
@@ -463,6 +543,7 @@ fun CapablancaBoardView(
             choices = promoChoices,
             isWhite = sideToMove == 0,
             renderer = renderer,
+            pieceStyle = pieceStyle,
             onPick = { mv ->
                 pendingPromo = null
                 onMoveSelected(mv)
@@ -538,6 +619,7 @@ private fun PromotionPickerDialog(
     choices: List<Int>,
     isWhite: Boolean,
     renderer: PieceRenderer,
+    pieceStyle: PieceStyle,
     onPick: (Int) -> Unit,
     onDismiss: () -> Unit
 ) {
@@ -581,7 +663,8 @@ private fun PromotionPickerDialog(
                                         isWhite,
                                         size.width / 2f,
                                         size.height / 2f,
-                                        size.width
+                                        size.width,
+                                        pieceStyle
                                     )
                                 }
                             }

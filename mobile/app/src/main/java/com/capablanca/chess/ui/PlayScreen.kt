@@ -65,6 +65,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
+import com.capablanca.chess.ActiveEngine
 import com.capablanca.chess.AppController
 import com.capablanca.chess.AppSection
 import com.capablanca.chess.PlayMode
@@ -382,7 +383,7 @@ fun PlayScreen(controller: AppController) {
                             horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Text("Настройки сети", color = CbColors.TextPrimary, fontWeight = FontWeight.Bold, fontSize = 14.sp)
+                            Text("Движок и сила игры", color = CbColors.TextPrimary, fontWeight = FontWeight.Bold, fontSize = 14.sp)
                             TextButton(
                                 onClick = { controller.navigateTo(AppSection.SETTINGS) },
                                 contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
@@ -390,54 +391,109 @@ fun PlayScreen(controller: AppController) {
                                 Text("Все настройки", fontSize = 11.sp)
                             }
                         }
-                        Text(
-                            "Движок: ${controller.activeBackendText}",
-                            color = if (controller.netReady) CbColors.Good else CbColors.Warn,
-                            fontSize = 11.sp
-                        )
-                        Row(
-                            modifier = Modifier.horizontalScroll(rememberScrollState()),
-                            horizontalArrangement = Arrangement.spacedBy(6.dp)
-                        ) {
-                            val presets = listOf(
-                                Triple("Новичок", 1, 1.15f),
-                                Triple("Любитель", 10, 0.6f),
-                                Triple("Сильный", 100, 0f),
-                                Triple("Макс", 400, 0f)
-                            )
-                            for ((label, nodes, temp) in presets) {
-                                val selected = controller.playNodes == nodes &&
-                                    abs(controller.playTemp - temp) < 0.05f
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            for (eng in ActiveEngine.entries) {
+                                val label = if (eng == ActiveEngine.STOCKFISH) {
+                                    if (controller.fsfNnueInstalled) "Stockfish (NNUE)" else "Stockfish (HCE)"
+                                } else {
+                                    "Нейросеть"
+                                }
                                 FilterChip(
-                                    selected = selected,
-                                    onClick = {
-                                        controller.playNodes = nodes
-                                        controller.playTemp = temp
-                                    },
-                                    label = { Text(label, fontSize = 12.sp) }
+                                    selected = controller.activeEngine == eng,
+                                    enabled = eng == ActiveEngine.NEURAL_NET || controller.fsfAvailable,
+                                    onClick = { controller.selectActiveEngine(eng) },
+                                    label = { Text(label, fontSize = 12.sp) },
+                                    colors = FilterChipDefaults.filterChipColors(
+                                        selectedContainerColor = CbColors.Good,
+                                        selectedLabelColor = Color.Black
+                                    )
                                 )
                             }
                         }
                         Text(
-                            "Сила игры: ${controller.playNodes} узл./ход" +
-                                if (controller.playTemp > 0.05f) " · мягкий режим" else "",
-                            color = CbColors.TextPrimary,
-                            fontSize = 12.sp
-                        )
-                        Slider(
-                            value = controller.playNodes.toFloat(),
-                            onValueChange = { controller.playNodes = AppController.snapPlayNodes(it) },
-                            valueRange = 1f..1600f
-                        )
-                        Text(
-                            if (chosenTc.isTimed) {
-                                "В режиме на время сеть сама распределяет время на ход по остатку на часах."
-                            } else {
-                                "Новичок (1 узел + мягкий выбор) — для ~1000 Эло · 50 — уже очень сильно · 200–800 — максимум."
-                            },
-                            color = CbColors.TextMuted,
+                            "Активно: ${controller.activeEngineSummary()}",
+                            color = if (controller.activeEngineReady) CbColors.Good else CbColors.Warn,
                             fontSize = 11.sp
                         )
+                        if (controller.activeEngine == ActiveEngine.STOCKFISH) {
+                            Text(
+                                if (controller.fsfLimitElo) "Ограничение силы: ${controller.fsfElo} Elo"
+                                else "Skill Level: ${controller.fsfSkillLevel} (20 = полная сила)",
+                                color = CbColors.TextPrimary,
+                                fontSize = 12.sp
+                            )
+                            Slider(
+                                value = controller.fsfSkillLevel.toFloat(),
+                                onValueChange = {
+                                    controller.fsfLimitElo = false
+                                    controller.fsfSkillLevel = it.roundToInt()
+                                },
+                                onValueChangeFinished = { controller.saveFsfPrefs() },
+                                valueRange = -20f..20f
+                            )
+                            Text(
+                                "Время хода: ${controller.fsfMoveTimeMs} мс",
+                                color = CbColors.TextPrimary,
+                                fontSize = 12.sp
+                            )
+                            Slider(
+                                value = controller.fsfMoveTimeMs.toFloat(),
+                                onValueChange = { controller.fsfMoveTimeMs = (it / 100f).roundToInt() * 100 },
+                                onValueChangeFinished = { controller.saveFsfPrefs() },
+                                valueRange = 100f..3000f
+                            )
+                            if (!controller.fsfNnueInstalled) {
+                                Text(
+                                    "NNUE ещё не скачана (используется HCE). Скачать NNUE (97 МБ) можно в Настройках.",
+                                    color = CbColors.Warn,
+                                    fontSize = 11.sp
+                                )
+                            }
+                        } else {
+                            Row(
+                                modifier = Modifier.horizontalScroll(rememberScrollState()),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                val presets = listOf(
+                                    Triple("Новичок", 1, 1.15f),
+                                    Triple("Любитель", 10, 0.6f),
+                                    Triple("Сильный", 100, 0f),
+                                    Triple("Макс", 400, 0f)
+                                )
+                                for ((label, nodes, temp) in presets) {
+                                    val selected = controller.playNodes == nodes &&
+                                        abs(controller.playTemp - temp) < 0.05f
+                                    FilterChip(
+                                        selected = selected,
+                                        onClick = {
+                                            controller.playNodes = nodes
+                                            controller.playTemp = temp
+                                        },
+                                        label = { Text(label, fontSize = 12.sp) }
+                                    )
+                                }
+                            }
+                            Text(
+                                "Сила игры: ${controller.playNodes} узл./ход" +
+                                    if (controller.playTemp > 0.05f) " · мягкий режим" else "",
+                                color = CbColors.TextPrimary,
+                                fontSize = 12.sp
+                            )
+                            Slider(
+                                value = controller.playNodes.toFloat(),
+                                onValueChange = { controller.playNodes = AppController.snapPlayNodes(it) },
+                                valueRange = 1f..1600f
+                            )
+                            Text(
+                                if (chosenTc.isTimed) {
+                                    "В режиме на время сеть сама распределяет время на ход по остатку на часах."
+                                } else {
+                                    "Новичок (1 узел + мягкий выбор) — для ~1000 Эло · 50 — уже очень сильно · 200–800 — максимум."
+                                },
+                                color = CbColors.TextMuted,
+                                fontSize = 11.sp
+                            )
+                        }
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
                             modifier = Modifier
@@ -468,7 +524,7 @@ fun PlayScreen(controller: AppController) {
                             }
                             controller.startPlayVsAi(asWhite = asWhite, v = chosenVariant, tc = chosenTc)
                         },
-                        enabled = controller.netReady,
+                        enabled = controller.activeEngineReady,
                         colors = ButtonDefaults.buttonColors(containerColor = CbColors.Good),
                         modifier = Modifier
                             .fillMaxWidth()
@@ -476,7 +532,7 @@ fun PlayScreen(controller: AppController) {
                     ) {
                         Icon(Icons.Default.PlayArrow, contentDescription = null, tint = Color.Black)
                         Text(
-                            if (controller.netReady) "Начать партию" else "Загрузка сети…",
+                            if (controller.activeEngineReady) "Начать партию" else "Загрузка движка…",
                             color = Color.Black,
                             fontWeight = FontWeight.Bold,
                             fontSize = 15.sp

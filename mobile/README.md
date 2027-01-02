@@ -4,7 +4,8 @@ Native Android application for 10x8 Capablanca Chess and Gothic Chess built with
 
 ## Features
 
-- **Play & analysis:** offline MCTS evaluation and play against downloaded `.onnx` neural networks (Release 9.0 compatible).
+- **Play & analysis:** offline MCTS evaluation and play against downloaded `.onnx` neural networks (Release 9.0 compatible), plus built-in **Fairy-Stockfish 14 LB** with optional 1-click Capablanca/Gothic **NNUE** download.
+- **Pieces:** Merida (PyChess) vector SVG piece set by default (including dedicated Archbishop & Chancellor glyphs), with an option to switch back to classic Unicode glyphs in Settings.
 - **Opening Explorer & Theory:** 10-ply opening book tree plus 54 verified opening theory lines (38 Capablanca + 16 Gothic) filtered by `Main / Attack / Defense / Traps`, with live opening detection.
 - **Board Editor:** interactive 10x8 position editor with FEN import/export and validation.
 - **Game Review & Archive:** move-by-move accuracy graph, blunder/best-move annotations, and local game archive browsing.
@@ -35,7 +36,7 @@ Requires JDK 17, Android SDK (API 35), Android NDK, Gradle 8.14+, and the Rust `
      --no-default-features --features capi \
      --manifest-path rust_engine/Cargo.toml
    ```
-2. Build `libcapablanca_jni.so` via CMake with the Android NDK toolchain and place it under `/tmp/cb-android-libs/arm64-v8a/` (configured in `app/build.gradle.kts`):
+2. Build `libcapablanca_jni.so` via CMake with the Android NDK toolchain and cross-compile Fairy-Stockfish 14 LB (`libfairy_stockfish.so`), placing both under `/tmp/cb-android-libs/arm64-v8a/` (configured in `app/build.gradle.kts`):
    ```bash
    cmake -S mobile/app/src/main/cpp -B /tmp/cb-android-jni \
      -DCMAKE_TOOLCHAIN_FILE="$ANDROID_NDK_HOME/build/cmake/android.toolchain.cmake" \
@@ -45,6 +46,13 @@ Requires JDK 17, Android SDK (API 35), Android NDK, Gradle 8.14+, and the Rust `
    cmake --build /tmp/cb-android-jni -j 8
    mkdir -p /tmp/cb-android-libs/arm64-v8a
    cp /tmp/cb-android-jni/libcapablanca_jni.so /tmp/cb-android-libs/arm64-v8a/
+
+   # Fairy-Stockfish 14 LB (arm64-v8a, NNUE loaded at runtime via EvalFile)
+   git clone --depth 1 --branch fairy_sf_14 https://github.com/fairy-stockfish/Fairy-Stockfish.git /tmp/fsf-src
+   sed -i 's/-fexperimental-new-pass-manager//g' /tmp/fsf-src/src/Makefile
+   PATH="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin:$PATH" \
+     make -C /tmp/fsf-src/src build ARCH=armv8 COMP=ndk largeboards=yes nnue=no STRIP=llvm-strip -j 8
+   cp /tmp/fsf-src/src/stockfish /tmp/cb-android-libs/arm64-v8a/libfairy_stockfish.so
    ```
 3. Build the APK with Gradle:
    ```bash

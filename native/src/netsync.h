@@ -27,11 +27,20 @@ public:
     void cancel_cuda_download();
     bool cuda_download_active() const;
 
+    // Fairy-Stockfish 14 Largeboard binary & Capablanca/Gothic NNUE (97 MB).
+    void fetch_fsf_binary();
+    void fetch_fsf_nnue();
+    void cancel_fsf_download();
+    bool fsf_download_active() const;
+
     // A net placed next to the executable wins over the downloaded one.
     static QString bundled_net();
 
     // Local writable cache directory for downloaded CUDA libraries.
     static QString cuda_cache_dir();
+
+    // Local writable cache directory for Fairy-Stockfish binary & NNUE.
+    static QString fsf_cache_dir();
 
 signals:
     void status(const QString& text);
@@ -42,6 +51,11 @@ signals:
     void cuda_progress(qint64 got, qint64 total, const QString& text);
     void cuda_provider_ready(const QString& install_dir);
     void cuda_failed(const QString& text);
+
+    void fsf_progress(qint64 got, qint64 total, const QString& text);
+    void fsf_binary_ready(const QString& path);
+    void fsf_nnue_ready(const QString& path);
+    void fsf_failed(const QString& text);
 
 private:
     enum class Mode { Net, App };
@@ -57,4 +71,5 @@ private:
     QString sums_;
     QString pending_name_;
     QPointer<QNetworkReply> cuda_reply_;
+    QPointer<QNetworkReply> fsf_reply_;
 };

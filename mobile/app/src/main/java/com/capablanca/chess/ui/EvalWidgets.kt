@@ -170,6 +170,9 @@ fun EvalGraphView(
 }
 
 fun formatMateLabelOrNull(stat: MoveStat): String? {
+    if (stat.isUci && stat.mateIn != 0) {
+        return if (stat.mateIn > 0) "#${stat.mateIn}" else "-#${-stat.mateIn}"
+    }
     val tokens = stat.pv.trim().split(Regex("\\s+")).filter { it.isNotEmpty() }
     val winPct = (stat.w + 0.5f * stat.d) * 100f
     if (tokens.isNotEmpty() && tokens.last().endsWith("#")) {
@@ -186,8 +189,11 @@ fun formatMateLabelOrNull(stat: MoveStat): String? {
 }
 
 fun formatMoveEvalLabel(stat: MoveStat): String {
-    return formatMateLabelOrNull(stat)
-        ?: String.format("%.1f%%", (stat.w + 0.5f * stat.d) * 100f)
+    formatMateLabelOrNull(stat)?.let { return it }
+    if (stat.isUci && stat.hasCp) {
+        return String.format("%+.2f", stat.cp / 100f)
+    }
+    return String.format("%.1f%%", (stat.w + 0.5f * stat.d) * 100f)
 }
 
 @Composable
@@ -238,8 +244,23 @@ fun AnalysisMoveCard(
                     fontSize = 14.sp
                 )
             }
+            val statsText = if (stat.isUci) {
+                val nStr = when {
+                    stat.nodes >= 1_000_000L -> String.format("%.2fM", stat.nodes / 1_000_000.0)
+                    stat.nodes >= 1_000L -> "${stat.nodes / 1_000L}k"
+                    else -> "${stat.nodes}"
+                }
+                val npsStr = when {
+                    stat.nps >= 1_000_000L -> String.format("%.2fM", stat.nps / 1_000_000.0)
+                    stat.nps >= 1_000L -> "${stat.nps / 1_000L}k"
+                    else -> "${stat.nps}"
+                }
+                "D ${stat.depth}/${stat.seldepth} · N $nStr · $npsStr nps · W ${(stat.w * 100f).toInt()}% D ${(stat.d * 100f).toInt()}% L ${(stat.l * 100f).toInt()}%"
+            } else {
+                "N ${stat.visits} (${(stat.frac * 100f).toInt()}%) · P ${(stat.prior * 100f).toInt()}% · Q ${String.format("%+.2f", stat.q)} · D ${(stat.d * 100f).toInt()}%"
+            }
             Text(
-                text = "N ${stat.visits} (${(stat.frac * 100f).toInt()}%) · P ${(stat.prior * 100f).toInt()}% · Q ${String.format("%+.2f", stat.q)} · D ${(stat.d * 100f).toInt()}%",
+                text = statsText,
                 color = CbColors.TextMuted,
                 fontSize = 11.sp,
                 maxLines = 1,

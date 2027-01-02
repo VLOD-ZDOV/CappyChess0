@@ -11,8 +11,9 @@ search is a port of `gui.py:SearchThread`, so analysis results match.
 | --- | --- |
 | `src/main.cpp` | entry point, theme, headless `--shot` mode |
 | `src/mainwindow.*` | tabs, search control, play modes, settings, CUDA status |
-| `src/boardwidget.*` | 10x8 board, vector piece glyphs, arrows, clicks |
-| `src/analysispanel.*` | ranked move list, eval bar |
+| `src/boardwidget.*` | 10x8 board, Merida (PyChess) SVG & Unicode piece styles, arrows, clicks |
+| `src/fsf_engine.*` | persistent UCI driver for Fairy-Stockfish 14 LB + NNUE (Capablanca & Gothic) |
+| `src/analysispanel.*` | ranked move list (MCTS & Stockfish MultiPV/cp/WDL), eval bar |
 | `src/archive.*`, `src/archivepanel.*` | self-play archive loader, opening book, game browser |
 | `src/openingtheory.*`, `src/theorypanel.*` | 54-entry Capablanca & Gothic opening theory tab with category filters and live detection |
 | `src/cudadialog.*` | CUDA discovery diagnostics, 1-click ORT CUDA provider download, official CUDA 12 / cuDNN 9 links |
@@ -27,7 +28,7 @@ search is a port of `gui.py:SearchThread`, so analysis results match.
 
 ## Build (Linux)
 
-Qt6 (6.5+), CMake 3.21+, a Rust toolchain and ONNX Runtime headers/library.
+Qt6 (6.5+, `Widgets`, `Network`, `Svg`), CMake 3.21+, a Rust toolchain and ONNX Runtime headers/library.
 
 ```bash
 # ONNX Runtime: the NuGet package ships headers + libs

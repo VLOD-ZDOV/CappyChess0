@@ -63,7 +63,7 @@ Capablanca GUI (native Qt6 frontend)
 
 Запуск:   ./capablanca-gui
 Сеть:     вкладка «Настройки» → «Скачать последнюю с GitHub»
-Требуется: Qt6 (qt6-base), драйвер NVIDIA — по желанию
+Требуется: Qt6 (qt6-base, qt6-svg), драйвер NVIDIA — по желанию
 
 Обучение (вкладка «Тренировка») требует отдельного окружения с PyTorch
 и каталога python_src из репозитория.

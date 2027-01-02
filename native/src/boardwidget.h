@@ -14,6 +14,8 @@
 class BoardWidget : public QWidget {
     Q_OBJECT
 public:
+    enum class PieceStyle { Merida = 0, Unicode = 1 };
+
     explicit BoardWidget(QWidget* parent = nullptr);
 
     void set_pieces(const std::vector<int>& triples);
@@ -23,6 +25,8 @@ public:
     void set_arrows(const QVector<MoveStat>& moves);
     void set_preview(const QVector<uint32_t>& pv);
     void set_flipped(bool flipped);
+    void set_piece_style(PieceStyle style);
+    PieceStyle piece_style() const { return piece_style_; }
     void set_interactive(bool on) { v_.interactive = on; }
     void clear_selection();
     bool cancel_promotion();
@@ -85,4 +89,5 @@ private:
 
     std::vector<PromoChoice> promo_;
     int promo_hover_ = -1;
+    PieceStyle piece_style_ = PieceStyle::Merida;
 };

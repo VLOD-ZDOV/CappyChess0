@@ -50,6 +50,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.capablanca.chess.ActiveEngine
 import com.capablanca.chess.AppController
 import com.capablanca.chess.engine.Variant
 
@@ -91,7 +92,7 @@ fun AnalysisScreen(controller: AppController) {
             Spacer(Modifier.weight(1f))
             Button(
                 onClick = { controller.toggleAnalysis() },
-                enabled = controller.netReady && !controller.reviewRunning,
+                enabled = controller.activeEngineReady && !controller.reviewRunning,
                 colors = ButtonDefaults.buttonColors(
                     containerColor = if (controller.analyzing) CbColors.Danger else CbColors.Accent
                 ),
@@ -105,6 +106,31 @@ fun AnalysisScreen(controller: AppController) {
                 )
                 Spacer(Modifier.width(4.dp))
                 Text(if (controller.analyzing) "Стоп" else "Анализ", fontSize = 12.sp)
+            }
+        }
+
+        // Engine selector strip: Neural Net vs Fairy-Stockfish (+ NNUE)
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            for (eng in ActiveEngine.entries) {
+                val label = if (eng == ActiveEngine.STOCKFISH) {
+                    if (controller.fsfNnueInstalled) "Stockfish (NNUE)" else "Stockfish (HCE)"
+                } else {
+                    eng.label
+                }
+                FilterChip(
+                    selected = controller.activeEngine == eng,
+                    enabled = eng == ActiveEngine.NEURAL_NET || controller.fsfAvailable,
+                    onClick = { controller.selectActiveEngine(eng) },
+                    label = { Text(label, fontSize = 11.sp) },
+                    colors = FilterChipDefaults.filterChipColors(
+                        selectedContainerColor = CbColors.Good,
+                        selectedLabelColor = Color.Black
+                    )
+                )
             }
         }
 
@@ -166,8 +192,15 @@ fun AnalysisScreen(controller: AppController) {
             onSeekPly = { ply -> controller.seekPly(ply) }
         )
 
+        val statusInfo = if (controller.currentSnapshot.isUci) {
+            val snap = controller.currentSnapshot
+            val nStr = if (snap.nodes >= 1000L) "${snap.nodes / 1000L}k" else "${snap.nodes}"
+            "${controller.activeEngineSummary()} · D ${snap.depth}/${snap.seldepth} · $nStr узл. · ${snap.nps} nps"
+        } else {
+            "${controller.activeEngineSummary()} · ${controller.currentSnapshot.sims} узл. · ${controller.currentSnapshot.nps} nps"
+        }
         Text(
-            text = "${controller.activeBackendText} · ${controller.currentSnapshot.sims} узл. · ${controller.currentSnapshot.nps} nps",
+            text = statusInfo,
             color = CbColors.TextMuted,
             fontSize = 10.sp,
             maxLines = 1,
@@ -197,7 +230,7 @@ fun AnalysisScreen(controller: AppController) {
                     val lines = controller.currentSnapshot.moves
                     if (lines.isEmpty()) {
                         Text(
-                            text = if (!controller.netReady) controller.activeBackendText
+                            text = if (!controller.activeEngineReady) controller.activeEngineSummary()
                             else "Нажмите «Анализ», чтобы запустить расчёт позиции",
                             color = CbColors.TextMuted,
                             fontSize = 12.sp,

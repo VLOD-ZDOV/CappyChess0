@@ -12,8 +12,8 @@ android {
         applicationId = "com.capablanca.chess"
         minSdk = 26
         targetSdk = 35
-        versionCode = 6
-        versionName = "9.0.2"
+        versionCode = 7
+        versionName = "9.0.3"
 
         ndk {
             abiFilters += listOf("arm64-v8a")
@@ -93,4 +93,5 @@ dependencies {
     implementation("androidx.compose.material:material-icons-extended")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
     implementation("com.microsoft.onnxruntime:onnxruntime-android:1.29.0")
+    implementation("com.caverock:androidsvg-aar:1.4")
 }

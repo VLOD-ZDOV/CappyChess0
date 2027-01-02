@@ -35,14 +35,30 @@ EvalBar::EvalBar(QWidget* parent) : QWidget(parent) {
     setToolTip("Нет оценки");
 }
 
-void EvalBar::set_eval(double winrate_white, int mate_in, bool known) {
+void EvalBar::set_eval(double winrate_white, int mate_in, bool known, bool has_cp, int cp_white) {
     wr_ = std::clamp(winrate_white, 0.0, 1.0);
     mate_in_ = mate_in;
+    has_cp_ = has_cp;
+    cp_white_ = cp_white;
     known_ = known;
-    setToolTip(known ? QString("Ожидаемый счёт — белые %1%, чёрные %2%")
-                           .arg(wr_ * 100.0, 0, 'f', 1)
-                           .arg((1.0 - wr_) * 100.0, 0, 'f', 1)
-                     : QStringLiteral("Нет оценки"));
+    if (!known) {
+        setToolTip(QStringLiteral("Нет оценки"));
+    } else if (mate_in != 0) {
+        setToolTip(QString("Мат в %1 (%2)")
+                       .arg(std::abs(mate_in))
+                       .arg(mate_in > 0 ? "белые" : "чёрные"));
+    } else if (has_cp) {
+        const double pawns = cp_white / 100.0;
+        setToolTip(QString("Оценка %1%2 (белые %3%, чёрные %4%)")
+                       .arg(pawns >= 0.0 ? "+" : "")
+                       .arg(pawns, 0, 'f', 2)
+                       .arg(wr_ * 100.0, 0, 'f', 1)
+                       .arg((1.0 - wr_) * 100.0, 0, 'f', 1));
+    } else {
+        setToolTip(QString("Ожидаемый счёт — белые %1%, чёрные %2%")
+                       .arg(wr_ * 100.0, 0, 'f', 1)
+                       .arg((1.0 - wr_) * 100.0, 0, 'f', 1));
+    }
     update();
 }
 
@@ -78,6 +94,10 @@ void EvalBar::paintEvent(QPaintEvent*) {
     if (mate_in_ != 0) {
         label = QString("#%1").arg(std::abs(mate_in_));
         white_leads = mate_in_ > 0;
+    } else if (has_cp_) {
+        white_leads = cp_white_ >= 0;
+        const double ap = std::abs(cp_white_) / 100.0;
+        label = (ap >= 10.0) ? QString::number(ap, 'f', 0) : QString::number(ap, 'f', 1);
     } else {
         const double lead = white_leads ? wr_ : (1.0 - wr_);
         label = QString::number(lead * 100.0, 'f', 0);
@@ -183,19 +203,48 @@ void InfoBox::paintEvent(QPaintEvent*) {
 
         p.setFont(f_score);
         p.setPen(i < 5 ? color.lighter(125) : QColor(theme::FG_DIM));
-        const QString score =
-            d.mate ? QStringLiteral("мат") : QString("%1%").arg((d.q + 1.0) * 50.0, 0, 'f', 1);
+        QString score;
+        if (d.is_uci) {
+            if (d.mate_in != 0) {
+                score = (d.mate_in > 0) ? QString("#%1").arg(d.mate_in)
+                                        : QString("-#%1").arg(-d.mate_in);
+            } else if (d.has_cp) {
+                const double pawns = d.cp / 100.0;
+                score = QString("%1%2").arg(pawns >= 0.0 ? "+" : "").arg(pawns, 0, 'f', 2);
+            } else {
+                score = QString("%1%").arg((d.q + 1.0) * 50.0, 0, 'f', 1);
+            }
+        } else {
+            score = d.mate ? QStringLiteral("мат")
+                           : QString("%1%").arg((d.q + 1.0) * 50.0, 0, 'f', 1);
+        }
         p.drawText(QRect(w - 110, y + 3, 100, 22), Qt::AlignVCenter | Qt::AlignRight, score);
 
         p.setPen(QColor(theme::FG_DIM));
         p.setFont(f_stats);
-        const QString q_str = QString("%1%2").arg(d.q >= 0 ? "+" : "").arg(d.q, 0, 'f', 3);
-        const QString stats = QString("N %1 (%2%)   P %3%   Q %4   D %5%")
-                                  .arg(loc.toString(d.visits))
-                                  .arg(d.frac * 100.0, 0, 'f', 0)
-                                  .arg(d.prior * 100.0, 0, 'f', 1)
-                                  .arg(q_str)
-                                  .arg(d.d * 100.0, 0, 'f', 0);
+        QString stats;
+        if (d.is_uci) {
+            const QString nps_s =
+                d.nps >= 1'000'000 ? QString("%1M").arg(d.nps / 1'000'000.0, 0, 'f', 2)
+                                   : (d.nps >= 1000 ? QString("%1k").arg(d.nps / 1000)
+                                                    : QString::number(d.nps));
+            stats = QString("D %1/%2   N %3   %4 nps   W %5% D %6% L %7%")
+                        .arg(d.depth)
+                        .arg(d.seldepth)
+                        .arg(loc.toString(static_cast<qlonglong>(d.nodes)))
+                        .arg(nps_s)
+                        .arg(d.w * 100.0, 0, 'f', 0)
+                        .arg(d.d * 100.0, 0, 'f', 0)
+                        .arg(d.l * 100.0, 0, 'f', 0);
+        } else {
+            const QString q_str = QString("%1%2").arg(d.q >= 0 ? "+" : "").arg(d.q, 0, 'f', 3);
+            stats = QString("N %1 (%2%)   P %3%   Q %4   D %5%")
+                        .arg(loc.toString(d.visits))
+                        .arg(d.frac * 100.0, 0, 'f', 0)
+                        .arg(d.prior * 100.0, 0, 'f', 1)
+                        .arg(q_str)
+                        .arg(d.d * 100.0, 0, 'f', 0);
+        }
         p.drawText(QRect(14, y + 23, w - 24, 14), Qt::AlignVCenter | Qt::AlignLeft, stats);
 
         if (!d.pv.isEmpty()) {

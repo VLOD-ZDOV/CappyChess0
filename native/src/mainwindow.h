@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "engine.h"
+#include "fsf_engine.h"
 #include "gamelog.h"
 #include "net.h"
 #include "search.h"
@@ -46,6 +47,8 @@ public:
     void select_tab(int index);
     void select_right_tab(int index);
     void set_variant(int index);
+    void set_engine_by_name(const QString& name);
+    void set_pieces_by_name(const QString& name);
     void set_device_by_name(const QString& dev);
     void open_net_cli(const QString& path);
     void open_archive_cli(const QString& dir);
@@ -63,6 +66,15 @@ protected:
 
 private:
     enum class Purpose { Analysis, Hint, Compare, Engine };
+    enum class EngineKind { NeuralNet = 0, Stockfish = 1 };
+
+    bool use_fsf() const { return engine_kind_ == EngineKind::Stockfish; }
+    bool active_engine_ready() const;
+    void on_engine_changed(int index);
+    bool ensure_fsf_started(bool show_error = false);
+    void apply_fsf_settings(bool restart_if_needed);
+    void refresh_fsf_status();
+    FsfConfig current_fsf_config() const;
 
     QWidget* build_analysis_tab();
     QWidget* build_settings_tab();
@@ -144,10 +156,12 @@ private:
     QTabWidget* tabs_ = nullptr;
 
     QComboBox* variant_ = nullptr;
+    QComboBox* engine_combo_ = nullptr;
     QComboBox* mode_ = nullptr;
     QComboBox* time_control_ = nullptr;
     QComboBox* device_ = nullptr;
     QComboBox* device_big_ = nullptr;
+    QComboBox* piece_style_combo_ = nullptr;
     QCheckBox* chk_hints_ = nullptr;
     QPushButton* analyze_btn_ = nullptr;
     QPushButton* btn_new_ = nullptr;
@@ -167,6 +181,21 @@ private:
     QLabel* cuda_status_label_ = nullptr;
     QLineEdit* cuda_dir_edit_ = nullptr;
 
+    // Fairy-Stockfish + NNUE settings widgets
+    QLabel* fsf_status_label_ = nullptr;
+    QLineEdit* fsf_bin_edit_ = nullptr;
+    QLineEdit* fsf_nnue_edit_ = nullptr;
+    QPushButton* btn_dl_fsf_bin_ = nullptr;
+    QPushButton* btn_dl_fsf_nnue_ = nullptr;
+    QPushButton* btn_cancel_fsf_dl_ = nullptr;
+    QSpinBox* spin_fsf_threads_ = nullptr;
+    QSpinBox* spin_fsf_hash_ = nullptr;
+    QSpinBox* spin_fsf_multipv_ = nullptr;
+    QSpinBox* spin_fsf_movetime_ = nullptr;
+    QSpinBox* spin_fsf_skill_ = nullptr;
+    QCheckBox* chk_fsf_limit_elo_ = nullptr;
+    QSpinBox* spin_fsf_elo_ = nullptr;
+
     QFrame* clock_top_frame_ = nullptr;
     QFrame* clock_bot_frame_ = nullptr;
     QLabel* clock_top_side_ = nullptr;
@@ -179,6 +208,18 @@ private:
     Tree tree_;
     Search* search_ = nullptr;
     std::vector<Search*> retired_;
+    FsfEngine* fsf_ = nullptr;
+    EngineKind engine_kind_ = EngineKind::NeuralNet;
+    QString fsf_bin_path_;
+    QString fsf_nnue_path_;
+    int fsf_threads_ = 4;
+    int fsf_hash_mb_ = 128;
+    int fsf_multipv_ = 5;
+    int fsf_movetime_ms_ = 800;
+    int fsf_skill_ = 20;
+    bool fsf_limit_elo_ = false;
+    int fsf_elo_ = 2000;
+    int piece_style_index_ = 0;  // 0 = Merida (PyChess), 1 = Unicode
     std::chrono::steady_clock::time_point search_started_;
     NetSync* sync_ = nullptr;
     Purpose purpose_ = Purpose::Analysis;

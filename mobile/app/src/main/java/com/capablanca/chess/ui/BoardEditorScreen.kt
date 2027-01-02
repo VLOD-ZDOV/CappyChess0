@@ -64,6 +64,7 @@ fun BoardEditorScreen(controller: AppController) {
     val context = LocalContext.current
     val focusManager = LocalFocusManager.current
     val clipboard = LocalClipboardManager.current
+    val pieceStyle = LocalPieceStyle.current
     val renderer = remember(context) { PieceRenderer(context) }
 
     val boardMap = remember {
@@ -235,7 +236,7 @@ fun BoardEditorScreen(controller: AppController) {
                     } else {
                         Canvas(modifier = Modifier.size(34.dp)) {
                             drawIntoCanvas { c ->
-                                renderer.drawPiece(c.nativeCanvas, t.ptype, t.color == 0, size.width / 2f, size.height / 2f, size.width)
+                                renderer.drawPiece(c.nativeCanvas, t.ptype, t.color == 0, size.width / 2f, size.height / 2f, size.width, pieceStyle)
                             }
                         }
                     }

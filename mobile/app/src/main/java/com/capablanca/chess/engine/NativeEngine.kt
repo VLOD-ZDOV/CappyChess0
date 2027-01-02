@@ -37,7 +37,15 @@ data class MoveStat(
     val l: Float,
     val mate: Boolean,
     val mark: String,
-    val pv: String
+    val pv: String,
+    val isUci: Boolean = false,
+    val hasCp: Boolean = false,
+    val cp: Int = 0,
+    val mateIn: Int = 0,
+    val depth: Int = 0,
+    val seldepth: Int = 0,
+    val nodes: Long = 0L,
+    val nps: Long = 0L
 )
 
 data class SearchSnapshot(
@@ -51,7 +59,14 @@ data class SearchSnapshot(
     val merges: Int = 0,
     val finished: Boolean = true,
     val moves: List<MoveStat> = emptyList(),
-    val nps: Int = 0
+    val nps: Int = 0,
+    val isUci: Boolean = false,
+    val hasCp: Boolean = false,
+    val rootCp: Int = 0,
+    val rootMateIn: Int = 0,
+    val depth: Int = 0,
+    val seldepth: Int = 0,
+    val nodes: Long = 0L
 )
 
 data class BookMove(

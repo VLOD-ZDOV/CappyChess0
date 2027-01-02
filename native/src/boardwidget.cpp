@@ -2,15 +2,20 @@
 
 #include <QFontDatabase>
 #include <QFontMetrics>
+#include <QHash>
 #include <QMouseEvent>
 #include <QPainter>
 #include <QPainterPath>
+#include <QPixmap>
 #include <QPolygonF>
+#include <QSvgRenderer>
 #include <QWheelEvent>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <map>
+#include <memory>
 #include <unordered_set>
 #include <utility>
 
@@ -138,6 +143,68 @@ double unit_scale_for(const QString& family) {
     return h > 0 ? KING_H / h : 1.0 / 400.0;
 }
 
+const char* piece_letter(int ptype) {
+    switch (ptype) {
+        case 0: return "P";
+        case 1: return "N";
+        case 2: return "B";
+        case 3: return "R";
+        case 4: return "Q";
+        case 5: return "A";
+        case 6: return "C";
+        case 7: return "K";
+        default: return "P";
+    }
+}
+
+QSvgRenderer* merida_renderer(int colour, int ptype) {
+    static std::array<std::unique_ptr<QSvgRenderer>, 16> renderers;
+    const int idx = ((colour == 0) ? 0 : 8) + std::clamp(ptype, 0, 7);
+    if (!renderers[static_cast<size_t>(idx)]) {
+        const QString path = QString(":/pieces/merida/%1%2.svg")
+                                 .arg(colour == 0 ? "w" : "b")
+                                 .arg(piece_letter(ptype));
+        auto r = std::make_unique<QSvgRenderer>(path);
+        renderers[static_cast<size_t>(idx)] = std::move(r);
+    }
+    return renderers[static_cast<size_t>(idx)].get();
+}
+
+const QPixmap& merida_pixmap(int colour, int ptype, int px_size) {
+    static QHash<uint64_t, QPixmap> cache;
+    const int clamped = std::clamp(px_size, 16, 512);
+    const uint64_t key = (static_cast<uint64_t>(clamped) << 8) |
+                         (static_cast<uint64_t>(colour == 0 ? 0 : 8) + std::clamp(ptype, 0, 7));
+    auto it = cache.find(key);
+    if (it != cache.end()) return it.value();
+    if (cache.size() > 160) cache.clear();
+
+    QPixmap pm(clamped, clamped);
+    pm.fill(Qt::transparent);
+    if (QSvgRenderer* r = merida_renderer(colour, ptype); r && r->isValid()) {
+        QPainter rp(&pm);
+        rp.setRenderHint(QPainter::Antialiasing, true);
+        rp.setRenderHint(QPainter::SmoothPixmapTransform, true);
+        r->render(&rp, QRectF(0, 0, clamped, clamped));
+    }
+    return cache.insert(key, pm).value();
+}
+
+QString format_badge_label(const MoveStat& s) {
+    if (s.is_uci) {
+        if (s.mate_in != 0) {
+            return (s.mate_in > 0) ? QString("#%1").arg(s.mate_in)
+                                   : QString("-#%1").arg(-s.mate_in);
+        }
+        if (s.has_cp) {
+            const double pawns = s.cp / 100.0;
+            return QString("%1%2").arg(pawns >= 0.0 ? "+" : "").arg(pawns, 0, 'f', 1);
+        }
+    }
+    return s.mate ? QStringLiteral("мат")
+                  : QString("%1%").arg((s.q + 1.0) * 50.0, 0, 'f', 0);
+}
+
 }  // namespace
 
 BoardWidget::BoardWidget(QWidget* parent) : QWidget(parent) {
@@ -207,6 +274,12 @@ void BoardWidget::set_preview(const QVector<uint32_t>& pv) {
 
 void BoardWidget::set_flipped(bool flipped) {
     v_.flipped = flipped;
+    update();
+}
+
+void BoardWidget::set_piece_style(PieceStyle style) {
+    if (piece_style_ == style) return;
+    piece_style_ = style;
     update();
 }
 
@@ -363,6 +436,22 @@ void BoardWidget::wheelEvent(QWheelEvent* ev) {
 
 void BoardWidget::draw_piece(QPainter& p, const QPointF& center, double scale_cell,
                              int colour, int type, double opacity) const {
+    if (piece_style_ == PieceStyle::Merida) {
+        if (QSvgRenderer* r = merida_renderer(colour, type); r && r->isValid()) {
+            const double sz = scale_cell * 0.94;
+            const double dpr = devicePixelRatioF();
+            const int px = static_cast<int>(std::lround(sz * dpr));
+            const QPixmap& pm = merida_pixmap(colour, type, px);
+            p.save();
+            p.setOpacity(opacity);
+            p.setRenderHint(QPainter::SmoothPixmapTransform, true);
+            p.drawPixmap(QRectF(center.x() - sz * 0.5, center.y() - sz * 0.5, sz, sz), pm,
+                         QRectF(0, 0, pm.width(), pm.height()));
+            p.restore();
+            return;
+        }
+    }
+
     static const QString family = pick_font_family();
     static const double unit_scale = unit_scale_for(family);
 
@@ -582,7 +671,7 @@ void BoardWidget::paintEvent(QPaintEvent*) {
         std::vector<RankedMove> shown;
         for (int g = 0; g < v_.arrows.size(); ++g) {
             const MoveStat& s = v_.arrows[g];
-            if (s.visits <= 0) continue;
+            if (!s.is_uci && s.visits <= 0) continue;
             if (v_.selected >= 0) {
                 if (static_cast<int>(move_from(s.move)) == v_.selected)
                     shown.push_back(RankedMove{g, &s});
@@ -601,10 +690,7 @@ void BoardWidget::paintEvent(QPaintEvent*) {
             const int t = static_cast<int>(move_to(rm.stat->move));
             if (!badge_targets.insert(t).second) continue;
             const QColor col = rm.rank < 5 ? theme::RANK_COLORS[rm.rank] : QColor("#7a7a7a");
-            const QString label = rm.stat->mate
-                                      ? QStringLiteral("мат")
-                                      : QString("%1%").arg((rm.stat->q + 1.0) * 50.0, 0, 'f', 0);
-            draw_badge(p, square_center(t), label, col, rm.rank == 0);
+            draw_badge(p, square_center(t), format_badge_label(*rm.stat), col, rm.rank == 0);
         }
     }
 

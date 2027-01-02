@@ -13,7 +13,8 @@ class EvalBar : public QWidget {
     Q_OBJECT
 public:
     explicit EvalBar(QWidget* parent = nullptr);
-    void set_eval(double winrate_white, int mate_in = 0, bool known = true);
+    void set_eval(double winrate_white, int mate_in = 0, bool known = true,
+                  bool has_cp = false, int cp_white = 0);
     void set_flipped(bool flipped);
 
 protected:
@@ -22,6 +23,8 @@ protected:
 private:
     double wr_ = 0.5;
     int mate_in_ = 0;  // 0 = none, >0 = white mates, <0 = black mates
+    bool has_cp_ = false;
+    int cp_white_ = 0;
     bool flipped_ = false;
     bool known_ = false;
 };

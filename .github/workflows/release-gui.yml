@@ -70,7 +70,7 @@ jobs:
       - name: Install Qt6 & packaging tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y qt6-base-dev patchelf zstd cmake ninja-build
+          sudo apt-get install -y qt6-base-dev qt6-svg-dev patchelf zstd cmake ninja-build
 
       - name: Download ONNX Runtime (Linux x64)
         run: |

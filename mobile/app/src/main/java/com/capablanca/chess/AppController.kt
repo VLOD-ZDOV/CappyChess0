@@ -16,6 +16,8 @@ import com.capablanca.chess.archive.GameArchiveRepository
 import com.capablanca.chess.archive.SavedGame
 import com.capablanca.chess.engine.BookMove
 import com.capablanca.chess.engine.ComputeBackend
+import com.capablanca.chess.engine.FairyStockfishEngine
+import com.capablanca.chess.engine.FsfOptions
 import com.capablanca.chess.engine.MctsController
 import com.capablanca.chess.engine.NativeEngine
 import com.capablanca.chess.engine.OnnxEvaluator
@@ -25,6 +27,7 @@ import com.capablanca.chess.engine.PlyReview
 import com.capablanca.chess.engine.PositionState
 import com.capablanca.chess.engine.SearchSnapshot
 import com.capablanca.chess.engine.Variant
+import com.capablanca.chess.ui.PieceStyle
 import com.capablanca.chess.multiplayer.BluetoothTransport
 import com.capablanca.chess.multiplayer.ConnectionState
 import com.capablanca.chess.multiplayer.NetMessage
@@ -61,6 +64,11 @@ enum class PlayMode(val label: String) {
     FRIEND("С другом")
 }
 
+enum class ActiveEngine(val label: String) {
+    NEURAL_NET("Нейросеть"),
+    STOCKFISH("Stockfish")
+}
+
 enum class TransportKind(val label: String) {
     WIFI("Wi-Fi / Точка"),
     BLUETOOTH("Bluetooth")
@@ -95,6 +103,8 @@ class AppController(private val context: Context) {
     val bookManager = OpeningBookManager(context)
     val archiveRepo = GameArchiveRepository(context)
     val mcts = MctsController(evaluator, scope)
+    val fsf = FairyStockfishEngine(context, scope)
+    private val prefs = context.getSharedPreferences("cb_prefs", Context.MODE_PRIVATE)
 
     val wifiTransport = WifiLanTransport(
         context = context,
@@ -143,6 +153,30 @@ class AppController(private val context: Context) {
         private set
 
     // Engine settings
+    var activeEngine by mutableStateOf(ActiveEngine.NEURAL_NET)
+        private set
+    var pieceStyle by mutableStateOf(PieceStyle.MERIDA)
+        private set
+    var fsfAvailable by mutableStateOf(false)
+        private set
+    var fsfNnueInstalled by mutableStateOf(false)
+        private set
+    var fsfThreads by mutableIntStateOf(2)
+    var fsfHashMb by mutableIntStateOf(64)
+    var fsfMultiPv by mutableIntStateOf(4)
+    var fsfMoveTimeMs by mutableIntStateOf(600)
+    var fsfSkillLevel by mutableIntStateOf(20)
+    var fsfLimitElo by mutableStateOf(false)
+    var fsfElo by mutableIntStateOf(2000)
+    var fsfReviewTimeMs by mutableIntStateOf(200)
+    var fsfDownloading by mutableStateOf(false)
+        private set
+    var fsfDownloadStatus by mutableStateOf("")
+        private set
+
+    val activeEngineReady: Boolean
+        get() = if (activeEngine == ActiveEngine.STOCKFISH) fsfAvailable else netReady
+
     var selectedBackend by mutableStateOf(ComputeBackend.AUTO)
         private set
     var activeBackendText by mutableStateOf("загрузка сети…")
@@ -252,6 +286,9 @@ class AppController(private val context: Context) {
         get() = customStartFen.ifBlank { variant.startFen }
 
     init {
+        loadPrefs()
+        fsfAvailable = fsf.binaryAvailable()
+        fsfNnueInstalled = fsf.hasNnue()
         refreshPosition()
         loadNetwork(selectedBackend, cpuThreads)
         scope.launch {
@@ -260,6 +297,124 @@ class AppController(private val context: Context) {
                 savedGames = archiveRepo.loadAll()
             }
             refreshBookOnly()
+        }
+    }
+
+    private fun loadPrefs() {
+        val engIdx = prefs.getInt("active_engine", 0)
+        activeEngine = if (engIdx == 1 && fsf.binaryAvailable()) ActiveEngine.STOCKFISH else ActiveEngine.NEURAL_NET
+        pieceStyle = if (prefs.getInt("piece_style", 0) == 1) PieceStyle.UNICODE else PieceStyle.MERIDA
+        fsfThreads = prefs.getInt("fsf_threads", 2).coerceIn(1, 6)
+        fsfHashMb = prefs.getInt("fsf_hash", 64).coerceIn(16, 256)
+        fsfMultiPv = prefs.getInt("fsf_multipv", 4).coerceIn(1, 6)
+        fsfMoveTimeMs = prefs.getInt("fsf_movetime", 600).coerceIn(100, 5000)
+        fsfSkillLevel = prefs.getInt("fsf_skill", 20).coerceIn(-20, 20)
+        fsfLimitElo = prefs.getBoolean("fsf_limit_elo", false)
+        fsfElo = prefs.getInt("fsf_elo", 2000).coerceIn(500, 2850)
+        fsfReviewTimeMs = prefs.getInt("fsf_review_ms", 200).coerceIn(80, 1500)
+    }
+
+    fun saveFsfPrefs() {
+        prefs.edit()
+            .putInt("active_engine", if (activeEngine == ActiveEngine.STOCKFISH) 1 else 0)
+            .putInt("piece_style", if (pieceStyle == PieceStyle.UNICODE) 1 else 0)
+            .putInt("fsf_threads", fsfThreads)
+            .putInt("fsf_hash", fsfHashMb)
+            .putInt("fsf_multipv", fsfMultiPv)
+            .putInt("fsf_movetime", fsfMoveTimeMs)
+            .putInt("fsf_skill", fsfSkillLevel)
+            .putBoolean("fsf_limit_elo", fsfLimitElo)
+            .putInt("fsf_elo", fsfElo)
+            .putInt("fsf_review_ms", fsfReviewTimeMs)
+            .apply()
+    }
+
+    fun selectActiveEngine(eng: ActiveEngine) {
+        if (eng == ActiveEngine.STOCKFISH && !fsfAvailable) {
+            statusMessage = "Fairy-Stockfish недоступен в сборке"
+            return
+        }
+        if (activeEngine == eng) return
+        val wasAnalyzing = analyzing
+        stopAllSearch()
+        activeEngine = eng
+        currentSnapshot = SearchSnapshot()
+        saveFsfPrefs()
+        statusMessage = if (eng == ActiveEngine.STOCKFISH) {
+            if (fsfNnueInstalled) "Движок: Fairy-Stockfish 14 LB + NNUE"
+            else "Движок: Fairy-Stockfish 14 LB (HCE — скачайте NNUE в Настройках)"
+        } else {
+            "Движок: Нейросеть ($activeBackendText)"
+        }
+        if (wasAnalyzing && currentSection == AppSection.ANALYSIS) startAnalysis()
+    }
+
+    fun selectPieceStyle(style: PieceStyle) {
+        if (pieceStyle == style) return
+        pieceStyle = style
+        saveFsfPrefs()
+    }
+
+    fun currentFsfOptions(): FsfOptions = FsfOptions(
+        threads = fsfThreads,
+        hashMb = fsfHashMb,
+        multipv = fsfMultiPv,
+        skillLevel = fsfSkillLevel,
+        limitStrength = fsfLimitElo,
+        uciElo = fsfElo
+    )
+
+    fun downloadFsfNnue() {
+        if (fsfDownloading) return
+        fsfDownloading = true
+        fsfDownloadStatus = "Подготовка загрузки NNUE…"
+        scope.launch {
+            val res = fsf.downloadNnue { msg ->
+                scope.launch { fsfDownloadStatus = msg }
+            }
+            fsfDownloading = false
+            res.onSuccess {
+                fsfNnueInstalled = fsf.hasNnue()
+                fsfDownloadStatus = "✓ NNUE установлена (${it.length() / 1048576} МБ)"
+                statusMessage = "Fairy-Stockfish NNUE готова!"
+            }.onFailure { err ->
+                fsfDownloadStatus = "Ошибка: ${err.message ?: "не удалось скачать"}"
+            }
+        }
+    }
+
+    fun importFsfNnue(uri: Uri) {
+        if (fsfDownloading) return
+        fsfDownloading = true
+        fsfDownloadStatus = "Импортирую NNUE…"
+        scope.launch {
+            val res = fsf.importNnueFromUri(uri) { msg ->
+                scope.launch { fsfDownloadStatus = msg }
+            }
+            fsfDownloading = false
+            res.onSuccess {
+                fsfNnueInstalled = fsf.hasNnue()
+                fsfDownloadStatus = "✓ NNUE импортирована (${it.length() / 1048576} МБ)"
+                statusMessage = "Fairy-Stockfish NNUE готова!"
+            }.onFailure { err ->
+                fsfDownloadStatus = "Ошибка: ${err.message ?: "не удалось импортировать"}"
+            }
+        }
+    }
+
+    fun removeFsfNnue() {
+        if (fsfDownloading) return
+        fsf.deleteNnue()
+        fsfNnueInstalled = fsf.hasNnue()
+        fsfDownloadStatus = "Файл NNUE удалён (FSF использует HCE)"
+    }
+
+    fun activeEngineSummary(): String {
+        return if (activeEngine == ActiveEngine.STOCKFISH) {
+            val nn = if (fsfNnueInstalled) "NNUE" else "HCE"
+            "Stockfish ($nn)"
+        } else {
+            activeBackendText
         }
     }
 
@@ -719,12 +874,40 @@ class AppController(private val context: Context) {
     }
 
     fun startAnalysis() {
-        if (!netReady || reviewRunning) return
+        if (!activeEngineReady || reviewRunning) return
         stopAllSearch()
         analyzing = true
         val prefix = movesInt.take(cursorPly).toIntArray()
         val fen = effectiveStartFen
         val targetPly = cursorPly
+        if (activeEngine == ActiveEngine.STOCKFISH) {
+            val isGothic = customStartFen.isBlank() && variant == Variant.GOTHIC
+            fsf.startAnalysis(
+                moves = prefix,
+                startFen = fen,
+                isGothic = isGothic,
+                opts = currentFsfOptions(),
+                maxTimeMs = 0L,
+                onSnapshot = { snap ->
+                    scope.launch {
+                        if (cursorPly == targetPly) {
+                            currentSnapshot = snap
+                            if (snap.nodes > 0L || snap.gameOver) {
+                                evalsByPly[targetPly] = MctsController.snapshotWhitePct(snap)
+                            }
+                            if (snap.finished) analyzing = false
+                        }
+                    }
+                },
+                onError = { err ->
+                    scope.launch {
+                        analyzing = false
+                        statusMessage = "Ошибка Stockfish: $err"
+                    }
+                }
+            )
+            return
+        }
         mcts.startSearch(
             moves = prefix,
             startFen = fen,
@@ -754,6 +937,7 @@ class AppController(private val context: Context) {
 
     fun stopAllSearch() {
         mcts.stop()
+        fsf.stop()
         analyzing = false
         engineThinking = false
         aiThinkSims = 0
@@ -875,7 +1059,7 @@ class AppController(private val context: Context) {
                 if (timeControl.isTimed && (movesInt.isNotEmpty() || posState.side == aiSide)) {
                     startClockFor(posState.side)
                 }
-                if (cursorPly == movesInt.size && posState.side == aiSide && netReady) {
+                if (cursorPly == movesInt.size && posState.side == aiSide && activeEngineReady) {
                     requestAiMove()
                 }
             }
@@ -889,13 +1073,62 @@ class AppController(private val context: Context) {
     }
 
     private fun requestAiMove() {
-        if (!netReady || engineThinking) return
+        if (!activeEngineReady || engineThinking) return
         engineThinking = true
         aiThinkSims = 0
         aiThinkNps = 0
         val timed = timeControl.isTimed
         val aiRemMs = if (posState.side == 0) whiteRemainingBaseMs else blackRemainingBaseMs
         val maxTimeMs = if (timed) engineTimeBudgetMs(aiRemMs, timeControl.incMs, movesInt.size) else 0L
+        val prefix = movesInt.toIntArray()
+        val fen = effectiveStartFen
+
+        if (activeEngine == ActiveEngine.STOCKFISH) {
+            val isGothic = customStartFen.isBlank() && variant == Variant.GOTHIC
+            val budgetMs = if (timed) maxTimeMs else fsfMoveTimeMs.toLong()
+            statusMessage = "Stockfish думает…"
+            scope.launch {
+                try {
+                    val snap = fsf.searchOnce(
+                        moves = prefix,
+                        startFen = fen,
+                        isGothic = isGothic,
+                        opts = currentFsfOptions(),
+                        multipv = 1,
+                        maxTimeMs = budgetMs,
+                        applyStrength = true,
+                        onProgress = { s ->
+                            scope.launch {
+                                if (engineThinking) {
+                                    aiThinkSims = s.sims
+                                    aiThinkNps = s.nps
+                                    statusMessage = "Stockfish думает: D ${s.depth} · ${s.nodes} узл. · ${s.nps} узл/с"
+                                }
+                            }
+                        }
+                    )
+                    engineThinking = false
+                    aiThinkSims = 0
+                    aiThinkNps = 0
+                    if (gameOutcomePgn != null) return@launch
+                    if (playMode != PlayMode.PLAY_WHITE && playMode != PlayMode.PLAY_BLACK) return@launch
+                    evalsByPly[prefix.size] = MctsController.snapshotWhitePct(snap)
+                    if (showHintsWhenPlaying) currentSnapshot = snap
+                    val best = snap.moves.firstOrNull()?.move ?: legalMoves.firstOrNull()
+                    if (best != null && cursorPly == prefix.size) {
+                        playMove(best)
+                        statusMessage = "Ход Stockfish: ${NativeEngine.moveUci(best)} (D ${snap.depth}, ${snap.nps} узл/с)"
+                    }
+                } catch (t: Throwable) {
+                    engineThinking = false
+                    aiThinkSims = 0
+                    aiThinkNps = 0
+                    statusMessage = "Ошибка Stockfish: ${t.message}"
+                }
+            }
+            return
+        }
+
         val targetSims = if (timed) 0 else playNodes
         val batchSize = when {
             timed && maxTimeMs < 1200L -> 2
@@ -908,8 +1141,6 @@ class AppController(private val context: Context) {
             playNodes > 1 -> "Сеть думает: 0 / $playNodes узл.…"
             else -> "Сеть думает…"
         }
-        val prefix = movesInt.toIntArray()
-        val fen = effectiveStartFen
         scope.launch {
             try {
                 val snap = mcts.searchOnce(
@@ -984,7 +1215,7 @@ class AppController(private val context: Context) {
         playMode = PlayMode.ANALYZE
         seekPly(ply)
         currentSection = AppSection.ANALYSIS
-        if (netReady) startAnalysis()
+        if (activeEngineReady) startAnalysis()
     }
 
     fun openGameReviewAndAnalyze() {
@@ -992,13 +1223,13 @@ class AppController(private val context: Context) {
         stopAllSearch()
         playMode = PlayMode.ANALYZE
         currentSection = AppSection.GAME_REVIEW
-        if (netReady && movesInt.isNotEmpty() && reviewsByPly.isEmpty()) {
+        if (activeEngineReady && movesInt.isNotEmpty() && reviewsByPly.isEmpty()) {
             startFullGameReview()
         }
     }
 
     fun startFullGameReview() {
-        if (!netReady || movesInt.isEmpty() || reviewRunning) return
+        if (!activeEngineReady || movesInt.isEmpty() || reviewRunning) return
         stopAllSearch()
         playMode = PlayMode.ANALYZE
         reviewRunning = true
@@ -1006,16 +1237,33 @@ class AppController(private val context: Context) {
         reviewProgressText = "Подготовка разбора…"
         val gameMoves = movesInt.toIntArray()
         val fen = effectiveStartFen
+        val useFsf = activeEngine == ActiveEngine.STOCKFISH
+        val isGothic = customStartFen.isBlank() && variant == Variant.GOTHIC
         reviewJob = scope.launch {
             try {
-                val res = mcts.reviewFullGame(
-                    moves = gameMoves,
-                    startFen = fen,
-                    simsPerPly = reviewNodesPerPly
-                ) { done, total, ply, whitePct, _ ->
-                    scope.launch {
-                        evalsByPly[ply] = whitePct
-                        reviewProgressText = "Разбор: $done / $total поз."
+                val res = if (useFsf) {
+                    fsf.reviewFullGame(
+                        moves = gameMoves,
+                        startFen = fen,
+                        isGothic = isGothic,
+                        opts = currentFsfOptions(),
+                        timeMsPerPly = fsfReviewTimeMs.toLong()
+                    ) { done, total, ply, whitePct ->
+                        scope.launch {
+                            evalsByPly[ply] = whitePct
+                            reviewProgressText = "Разбор FSF: $done / $total поз."
+                        }
+                    }
+                } else {
+                    mcts.reviewFullGame(
+                        moves = gameMoves,
+                        startFen = fen,
+                        simsPerPly = reviewNodesPerPly
+                    ) { done, total, ply, whitePct, _ ->
+                        scope.launch {
+                            evalsByPly[ply] = whitePct
+                            reviewProgressText = "Разбор: $done / $total поз."
+                        }
                     }
                 }
                 reviewsByPly.putAll(res)
@@ -1051,9 +1299,14 @@ class AppController(private val context: Context) {
         if (movesInt.isEmpty()) return
         val id = currentGameSavedId ?: UUID.randomUUID().toString()
         currentGameSavedId = id
+        val aiName = if (activeEngine == ActiveEngine.STOCKFISH) {
+            if (fsfNnueInstalled) "Fairy-Stockfish NNUE" else "Fairy-Stockfish"
+        } else {
+            "CapablancaNet"
+        }
         val (wName, bName, src) = when (playMode) {
-            PlayMode.PLAY_WHITE -> Triple("Игрок", "CapablancaNet", "vs_ai")
-            PlayMode.PLAY_BLACK -> Triple("CapablancaNet", "Игрок", "vs_ai")
+            PlayMode.PLAY_WHITE -> Triple("Игрок", aiName, "vs_ai")
+            PlayMode.PLAY_BLACK -> Triple(aiName, "Игрок", "vs_ai")
             PlayMode.FRIEND -> {
                 val me = Build.MODEL.take(18)
                 val tp = if (activeNetTransport == TransportKind.BLUETOOTH) "vs_friend_bt" else "vs_friend_wifi"
@@ -1318,6 +1571,15 @@ class AppController(private val context: Context) {
             }
         }
         val pct = currentEvalWhitePct()
+        if (currentSnapshot.isUci) {
+            if (currentSnapshot.rootMateIn != 0) {
+                val m = currentSnapshot.rootMateIn
+                return if (m > 0) "Мат #$m" else "-Мат #${-m}"
+            }
+            if (currentSnapshot.hasCp) {
+                return "${String.format("%+.2f", currentSnapshot.rootCp / 100f)} (${pct.toInt()}%)"
+            }
+        }
         return if (currentSnapshot.sims > 0) {
             val qWhite = if (currentSnapshot.stm == 0) currentSnapshot.rootQ else -currentSnapshot.rootQ
             "${pct.toInt()}% (${String.format("%+.2f", qWhite)})"
@@ -1353,6 +1615,7 @@ class AppController(private val context: Context) {
         stopAllSearch()
         stopClocks()
         disconnectFriend()
+        fsf.shutdown()
         mcts.release()
         bookManager.close()
         evaluator.close()

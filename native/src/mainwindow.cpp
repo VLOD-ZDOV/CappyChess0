@@ -23,6 +23,7 @@
 #include <QProcess>
 #include <QPushButton>
 #include <QRegularExpression>
+#include <QScrollArea>
 #include <QSettings>
 #include <QShortcut>
 #include <QSignalBlocker>
@@ -31,6 +32,7 @@
 #include <QStandardPaths>
 #include <QStatusBar>
 #include <QTableWidget>
+#include <QThread>
 #include <QTimer>
 #include <QVBoxLayout>
 
@@ -159,6 +161,43 @@ MainWindow::MainWindow() {
         status_->setText("Обновление: " + t);
         QMessageBox::warning(this, "Обновление", t);
     });
+    connect(sync_, &NetSync::fsf_progress, this, [this](qint64, qint64, const QString& text) {
+        status_->setText(text);
+        if (btn_cancel_fsf_dl_) btn_cancel_fsf_dl_->setVisible(true);
+    });
+    connect(sync_, &NetSync::fsf_binary_ready, this, [this](const QString& path) {
+        if (btn_cancel_fsf_dl_) btn_cancel_fsf_dl_->setVisible(false);
+        fsf_bin_path_ = path;
+        if (fsf_bin_edit_) fsf_bin_edit_->setText(path);
+        save_settings();
+        apply_fsf_settings(true);
+    });
+    connect(sync_, &NetSync::fsf_nnue_ready, this, [this](const QString& path) {
+        if (btn_cancel_fsf_dl_) btn_cancel_fsf_dl_->setVisible(false);
+        fsf_nnue_path_ = path;
+        if (fsf_nnue_edit_) fsf_nnue_edit_->setText(path);
+        save_settings();
+        apply_fsf_settings(true);
+    });
+    connect(sync_, &NetSync::fsf_failed, this, [this](const QString& t) {
+        if (btn_cancel_fsf_dl_) btn_cancel_fsf_dl_->setVisible(false);
+        status_->setText("Fairy-Stockfish: " + t);
+        QMessageBox::warning(this, "Fairy-Stockfish", t);
+    });
+
+    fsf_ = new FsfEngine(this);
+    connect(fsf_, &FsfEngine::snapshot, this, &MainWindow::on_snapshot);
+    connect(fsf_, &FsfEngine::status_changed, this, [this] {
+        refresh_fsf_status();
+        update_net_label();
+    });
+    connect(fsf_, &FsfEngine::engine_error, this, [this](const QString& msg) {
+        status_->setText(msg);
+        refresh_fsf_status();
+        update_net_label();
+    });
+
+    fsf_threads_ = std::clamp(QThread::idealThreadCount() / 2, 1, 8);
 
     tabs_ = new QTabWidget();
     tabs_->addTab(build_analysis_tab(), "Анализ");
@@ -184,11 +223,34 @@ MainWindow::MainWindow() {
         variant_->setCurrentIndex(start_fen_.empty() ? 0 : 1);
     }
     if (theory_) theory_->set_variant(!start_fen_.empty());
+    if (board_) {
+        board_->set_piece_style(piece_style_index_ == 1 ? BoardWidget::PieceStyle::Unicode
+                                                        : BoardWidget::PieceStyle::Merida);
+    }
+    if (fsf_bin_path_.isEmpty() || !QFileInfo::exists(fsf_bin_path_)) {
+        fsf_bin_path_ = FsfEngine::detect_binary();
+        if (fsf_bin_edit_) fsf_bin_edit_->setText(fsf_bin_path_);
+    }
+    if (fsf_nnue_path_.isEmpty() || !QFileInfo::exists(fsf_nnue_path_)) {
+        fsf_nnue_path_ = FsfEngine::detect_nnue();
+        if (fsf_nnue_edit_) fsf_nnue_edit_->setText(fsf_nnue_path_);
+    }
+    refresh_fsf_status();
     refresh_cuda_status(false);
     new_game();
 
     // Load network and archive after the first paint unless overridden by CLI.
     QTimer::singleShot(50, this, [this] {
+        if (use_fsf()) {
+            ensure_fsf_started(false);
+            update_net_label();
+            if (pending_analysis_ && !in_game() && active_engine_ready()) {
+                pending_analysis_ = false;
+                analyze_btn_->setChecked(true);
+                analyze_btn_->setText("⏸ Стоп");
+                refresh_position();
+            }
+        }
         if (cli_net_set_) return;
         const QString bundled = NetSync::bundled_net();
         if (!bundled.isEmpty()) {
@@ -199,8 +261,10 @@ MainWindow::MainWindow() {
             set_net(net_path_value_);
             return;
         }
-        status_->setText("Сеть не загружена — кнопка «Сеть…» или вкладка «Настройки»");
-        QTimer::singleShot(450, this, &MainWindow::maybe_prompt_cuda_download);
+        if (!use_fsf()) {
+            status_->setText("Сеть не загружена — кнопка «Сеть…», вкладка «Настройки» или выберите Stockfish");
+            QTimer::singleShot(450, this, &MainWindow::maybe_prompt_cuda_download);
+        }
     });
 
     QTimer::singleShot(350, this, [this] {
@@ -227,6 +291,7 @@ MainWindow::MainWindow() {
 MainWindow::~MainWindow() {
     stop_search();
     join_retired();
+    if (fsf_) fsf_->shutdown();
 }
 
 void MainWindow::select_tab(int index) {
@@ -240,6 +305,24 @@ void MainWindow::select_right_tab(int index) {
 
 void MainWindow::set_variant(int index) {
     if (variant_) variant_->setCurrentIndex(index);
+}
+
+void MainWindow::set_engine_by_name(const QString& name) {
+    const int idx = (name == "stockfish" || name == "fsf" || name == "sf") ? 1 : 0;
+    if (engine_combo_) engine_combo_->setCurrentIndex(idx);
+}
+
+void MainWindow::set_pieces_by_name(const QString& name) {
+    const int idx = (name == "unicode" || name == "classic") ? 1 : 0;
+    piece_style_index_ = idx;
+    if (piece_style_combo_) {
+        QSignalBlocker b(piece_style_combo_);
+        piece_style_combo_->setCurrentIndex(idx);
+    }
+    if (board_) {
+        board_->set_piece_style(idx == 1 ? BoardWidget::PieceStyle::Unicode
+                                         : BoardWidget::PieceStyle::Merida);
+    }
 }
 
 void MainWindow::set_device_by_name(const QString& dev) {
@@ -271,7 +354,11 @@ void MainWindow::test_move(const QString& uci) {
 
 void MainWindow::start_analysis() {
     analyze_btn_->setChecked(true);
-    if (!net_.loaded()) {
+    if (!active_engine_ready()) {
+        if (use_fsf() && ensure_fsf_started(false)) {
+            on_analysis_toggled(true);
+            return;
+        }
         pending_analysis_ = true;
         return;
     }
@@ -286,6 +373,7 @@ void MainWindow::start_training() {
 void MainWindow::closeEvent(QCloseEvent* ev) {
     stop_search();
     join_retired();
+    if (fsf_) fsf_->shutdown();
     if (archive_thread_) {
         archive_thread_->disconnect();
         delete archive_thread_;
@@ -319,6 +407,12 @@ QWidget* MainWindow::build_analysis_tab() {
     variant_->setToolTip("Вариант: стартовая расстановка и архив партий");
     variant_->setFocusPolicy(Qt::NoFocus);
     row->addWidget(variant_);
+
+    engine_combo_ = new QComboBox();
+    engine_combo_->addItems({"Нейросеть (ONNX)", "Stockfish (NNUE)"});
+    engine_combo_->setToolTip("Движок для анализа и игры: своя нейросеть ONNX или Fairy-Stockfish 14 LB + NNUE");
+    engine_combo_->setFocusPolicy(Qt::NoFocus);
+    row->addWidget(engine_combo_);
     row->addWidget(make_vline());
 
     auto* btn_net = make_button("Сеть…", "Загрузить сеть: .onnx или чекпоинт .pth (Ctrl+L)");
@@ -560,6 +654,7 @@ QWidget* MainWindow::build_analysis_tab() {
     connect(analyze_btn_, &QPushButton::clicked, this,
             [this](bool on) { on_analysis_toggled(on); });
     connect(variant_, &QComboBox::currentIndexChanged, this, &MainWindow::on_variant_changed);
+    connect(engine_combo_, &QComboBox::currentIndexChanged, this, &MainWindow::on_engine_changed);
     connect(mode_, &QComboBox::currentIndexChanged, this, [this](int idx) {
         mode_index_ = idx;
         stop_search();
@@ -605,12 +700,16 @@ QWidget* MainWindow::build_analysis_tab() {
 }
 
 QWidget* MainWindow::build_settings_tab() {
+    auto* outer = new QScrollArea();
+    outer->setWidgetResizable(true);
+    outer->setFrameShape(QFrame::NoFrame);
+
     auto* page = new QWidget();
     auto* lay = new QVBoxLayout(page);
     lay->setContentsMargins(10, 10, 10, 10);
     lay->setSpacing(10);
 
-    auto* net_box = new QGroupBox("Сеть");
+    auto* net_box = new QGroupBox("Нейросеть (ONNX / PyTorch)");
     auto* fl = new QFormLayout(net_box);
     net_path_ = new QLineEdit();
     net_path_->setPlaceholderText("путь к .onnx или .pth");
@@ -636,6 +735,115 @@ QWidget* MainWindow::build_settings_tab() {
     gl->addStretch();
     fl->addRow("GitHub", github_row);
     lay->addWidget(net_box);
+
+    // Fairy-Stockfish + NNUE
+    auto* fsf_box = new QGroupBox("Fairy-Stockfish 14 LB + NNUE");
+    auto* fsf_fl = new QFormLayout(fsf_box);
+
+    fsf_status_label_ = new QLabel("проверяю Fairy-Stockfish…");
+    fsf_status_label_->setWordWrap(true);
+    fsf_status_label_->setTextFormat(Qt::RichText);
+    fsf_fl->addRow("Статус", fsf_status_label_);
+
+    auto* fsf_bin_row = new QWidget();
+    auto* fsf_bin_lay = new QHBoxLayout(fsf_bin_row);
+    fsf_bin_lay->setContentsMargins(0, 0, 0, 0);
+    fsf_bin_lay->setSpacing(6);
+    fsf_bin_edit_ = new QLineEdit();
+    fsf_bin_edit_->setPlaceholderText("путь к fairy-stockfish-largeboard");
+    auto* btn_fsf_bin_browse = make_button("Обзор…");
+    auto* btn_fsf_bin_load = make_button("Применить");
+    btn_dl_fsf_bin_ = make_button("Скачать FSF 14 LB");
+    btn_dl_fsf_bin_->setObjectName("primary");
+    fsf_bin_lay->addWidget(fsf_bin_edit_, 1);
+    fsf_bin_lay->addWidget(btn_fsf_bin_browse);
+    fsf_bin_lay->addWidget(btn_fsf_bin_load);
+    fsf_bin_lay->addWidget(btn_dl_fsf_bin_);
+    fsf_fl->addRow("Бинарник FSF", fsf_bin_row);
+
+    auto* fsf_nnue_row = new QWidget();
+    auto* fsf_nnue_lay = new QHBoxLayout(fsf_nnue_row);
+    fsf_nnue_lay->setContentsMargins(0, 0, 0, 0);
+    fsf_nnue_lay->setSpacing(6);
+    fsf_nnue_edit_ = new QLineEdit();
+    fsf_nnue_edit_->setPlaceholderText("путь к capablanca-bb644ef32758.nnue (работает и для Готических)");
+    auto* btn_fsf_nnue_browse = make_button("Обзор…");
+    auto* btn_fsf_nnue_clear = make_button("Сброс");
+    btn_dl_fsf_nnue_ = make_button("Скачать NNUE (97 МБ)");
+    btn_dl_fsf_nnue_->setObjectName("primary");
+    btn_cancel_fsf_dl_ = make_button("Отмена");
+    btn_cancel_fsf_dl_->setVisible(false);
+    fsf_nnue_lay->addWidget(fsf_nnue_edit_, 1);
+    fsf_nnue_lay->addWidget(btn_fsf_nnue_browse);
+    fsf_nnue_lay->addWidget(btn_fsf_nnue_clear);
+    fsf_nnue_lay->addWidget(btn_dl_fsf_nnue_);
+    fsf_nnue_lay->addWidget(btn_cancel_fsf_dl_);
+    fsf_fl->addRow("Сеть NNUE", fsf_nnue_row);
+
+    auto* fsf_opts_row = new QWidget();
+    auto* fsf_opts_lay = new QHBoxLayout(fsf_opts_row);
+    fsf_opts_lay->setContentsMargins(0, 0, 0, 0);
+    fsf_opts_lay->setSpacing(8);
+
+    spin_fsf_threads_ = new QSpinBox();
+    spin_fsf_threads_->setRange(1, 64);
+    spin_fsf_threads_->setValue(fsf_threads_);
+    spin_fsf_hash_ = new QSpinBox();
+    spin_fsf_hash_->setRange(16, 4096);
+    spin_fsf_hash_->setSingleStep(32);
+    spin_fsf_hash_->setSuffix(" МБ");
+    spin_fsf_hash_->setValue(fsf_hash_mb_);
+    spin_fsf_multipv_ = new QSpinBox();
+    spin_fsf_multipv_->setRange(1, 10);
+    spin_fsf_multipv_->setValue(fsf_multipv_);
+    spin_fsf_movetime_ = new QSpinBox();
+    spin_fsf_movetime_->setRange(50, 30000);
+    spin_fsf_movetime_->setSingleStep(100);
+    spin_fsf_movetime_->setSuffix(" мс");
+    spin_fsf_movetime_->setValue(fsf_movetime_ms_);
+
+    fsf_opts_lay->addWidget(new QLabel("Потоки:"));
+    fsf_opts_lay->addWidget(spin_fsf_threads_);
+    fsf_opts_lay->addWidget(new QLabel("Hash:"));
+    fsf_opts_lay->addWidget(spin_fsf_hash_);
+    fsf_opts_lay->addWidget(new QLabel("Линий (MultiPV):"));
+    fsf_opts_lay->addWidget(spin_fsf_multipv_);
+    fsf_opts_lay->addWidget(new QLabel("Время хода в игре:"));
+    fsf_opts_lay->addWidget(spin_fsf_movetime_);
+    fsf_opts_lay->addStretch();
+    fsf_fl->addRow("Параметры", fsf_opts_row);
+
+    auto* fsf_str_row = new QWidget();
+    auto* fsf_str_lay = new QHBoxLayout(fsf_str_row);
+    fsf_str_lay->setContentsMargins(0, 0, 0, 0);
+    fsf_str_lay->setSpacing(8);
+    spin_fsf_skill_ = new QSpinBox();
+    spin_fsf_skill_->setRange(-20, 20);
+    spin_fsf_skill_->setValue(fsf_skill_);
+    spin_fsf_skill_->setToolTip("Skill Level (-20..20, 20 = полная сила; действует в режимах игры)");
+    chk_fsf_limit_elo_ = new QCheckBox("Ограничить Elo:");
+    chk_fsf_limit_elo_->setChecked(fsf_limit_elo_);
+    spin_fsf_elo_ = new QSpinBox();
+    spin_fsf_elo_->setRange(500, 2850);
+    spin_fsf_elo_->setSingleStep(50);
+    spin_fsf_elo_->setValue(fsf_elo_);
+    spin_fsf_elo_->setEnabled(fsf_limit_elo_);
+    fsf_str_lay->addWidget(new QLabel("Skill Level:"));
+    fsf_str_lay->addWidget(spin_fsf_skill_);
+    fsf_str_lay->addWidget(chk_fsf_limit_elo_);
+    fsf_str_lay->addWidget(spin_fsf_elo_);
+    fsf_str_lay->addStretch();
+    fsf_fl->addRow("Сила в игре", fsf_str_row);
+    lay->addWidget(fsf_box);
+
+    // Appearance / Piece Set
+    auto* ui_box = new QGroupBox("Доска и фигуры");
+    auto* ui_fl = new QFormLayout(ui_box);
+    piece_style_combo_ = new QComboBox();
+    piece_style_combo_->addItems({"Merida (PyChess SVG)", "Классические (Unicode)"});
+    piece_style_combo_->setToolTip("Стиль фигур на доске (включая Архиепископа и Канцлера)");
+    ui_fl->addRow("Стиль фигур", piece_style_combo_);
+    lay->addWidget(ui_box);
 
     auto* ar_box = new QGroupBox("Архив самоигры");
     auto* ar_lay = new QHBoxLayout(ar_box);
@@ -765,7 +973,72 @@ QWidget* MainWindow::build_settings_tab() {
     connect(ar_load, &QPushButton::clicked, this, [this] {
         start_archive_load(archive_path_->text().trimmed());
     });
-    return page;
+
+    connect(btn_fsf_bin_browse, &QPushButton::clicked, this, [this] {
+        const QString path = QFileDialog::getOpenFileName(this, "Выберите бинарник Fairy-Stockfish");
+        if (!path.isEmpty()) {
+            fsf_bin_edit_->setText(path);
+            fsf_bin_path_ = path;
+            save_settings();
+            apply_fsf_settings(true);
+        }
+    });
+    connect(btn_fsf_bin_load, &QPushButton::clicked, this, [this] {
+        fsf_bin_path_ = fsf_bin_edit_->text().trimmed();
+        fsf_nnue_path_ = fsf_nnue_edit_->text().trimmed();
+        save_settings();
+        apply_fsf_settings(true);
+    });
+    connect(btn_dl_fsf_bin_, &QPushButton::clicked, this, [this] { sync_->fetch_fsf_binary(); });
+    connect(btn_fsf_nnue_browse, &QPushButton::clicked, this, [this] {
+        const QString path = QFileDialog::getOpenFileName(
+            this, "Выберите файл NNUE", QString(), "NNUE (*.nnue);;Все файлы (*)");
+        if (!path.isEmpty()) {
+            fsf_nnue_edit_->setText(path);
+            fsf_nnue_path_ = path;
+            save_settings();
+            apply_fsf_settings(true);
+        }
+    });
+    connect(btn_fsf_nnue_clear, &QPushButton::clicked, this, [this] {
+        fsf_nnue_edit_->clear();
+        fsf_nnue_path_.clear();
+        save_settings();
+        apply_fsf_settings(true);
+    });
+    connect(btn_dl_fsf_nnue_, &QPushButton::clicked, this, [this] { sync_->fetch_fsf_nnue(); });
+    connect(btn_cancel_fsf_dl_, &QPushButton::clicked, this, [this] { sync_->cancel_fsf_download(); });
+    auto sync_fsf_knobs = [this] {
+        fsf_threads_ = spin_fsf_threads_->value();
+        fsf_hash_mb_ = spin_fsf_hash_->value();
+        fsf_multipv_ = spin_fsf_multipv_->value();
+        fsf_movetime_ms_ = spin_fsf_movetime_->value();
+        fsf_skill_ = spin_fsf_skill_->value();
+        fsf_limit_elo_ = chk_fsf_limit_elo_->isChecked();
+        fsf_elo_ = spin_fsf_elo_->value();
+        spin_fsf_elo_->setEnabled(fsf_limit_elo_);
+        spin_fsf_skill_->setEnabled(!fsf_limit_elo_);
+        save_settings();
+        apply_fsf_settings(false);
+    };
+    connect(spin_fsf_threads_, &QSpinBox::valueChanged, this, [sync_fsf_knobs](int) { sync_fsf_knobs(); });
+    connect(spin_fsf_hash_, &QSpinBox::valueChanged, this, [sync_fsf_knobs](int) { sync_fsf_knobs(); });
+    connect(spin_fsf_multipv_, &QSpinBox::valueChanged, this, [sync_fsf_knobs](int) { sync_fsf_knobs(); });
+    connect(spin_fsf_movetime_, &QSpinBox::valueChanged, this, [sync_fsf_knobs](int) { sync_fsf_knobs(); });
+    connect(spin_fsf_skill_, &QSpinBox::valueChanged, this, [sync_fsf_knobs](int) { sync_fsf_knobs(); });
+    connect(chk_fsf_limit_elo_, &QCheckBox::toggled, this, [sync_fsf_knobs](bool) { sync_fsf_knobs(); });
+    connect(spin_fsf_elo_, &QSpinBox::valueChanged, this, [sync_fsf_knobs](int) { sync_fsf_knobs(); });
+    connect(piece_style_combo_, &QComboBox::currentIndexChanged, this, [this](int idx) {
+        piece_style_index_ = idx;
+        if (board_) {
+            board_->set_piece_style(idx == 1 ? BoardWidget::PieceStyle::Unicode
+                                             : BoardWidget::PieceStyle::Merida);
+        }
+        save_settings();
+    });
+
+    outer->setWidget(page);
+    return outer;
 }
 
 void MainWindow::build_shortcuts() {
@@ -1011,9 +1284,10 @@ void MainWindow::refresh_position() {
     }
 
     // Show saved snapshot or ttable cache immediately if available.
+    const bool eng_ready = active_engine_ready();
     if (snapshots_.contains(cursor_)) {
         apply_payload(snapshots_[cursor_], false);
-    } else if (net_.loaded()) {
+    } else if (!use_fsf() && net_.loaded()) {
         const Node* cached = tree_.find(eng_.hash());
         if (cached && cached->visits > 0 && cached->expanded) {
             apply_payload(Search::collect(cached, eng_, eng_.side(), cached->visits, 0, 0, true),
@@ -1026,16 +1300,28 @@ void MainWindow::refresh_position() {
                 eval_bar_->set_eval(0.5, 0, false);
             }
         }
+    } else if (eng_ready) {
+        panel_->clear();
+        if (evals_.contains(cursor_)) {
+            eval_bar_->set_eval(evals_[cursor_], 0, true);
+        } else {
+            eval_bar_->set_eval(0.5, 0, false);
+        }
     } else {
-        panel_->set_message("Сеть не загружена", "кнопка «Сеть…» или Ctrl+L");
+        if (use_fsf()) {
+            panel_->set_message("Fairy-Stockfish не настроен",
+                                "Откройте «Настройки» → «Скачать FSF 14 LB»");
+        } else {
+            panel_->set_message("Сеть не загружена", "кнопка «Сеть…» или Ctrl+L");
+        }
         eval_bar_->set_eval(0.5, 0, false);
     }
 
     if (!in_game()) {
         board_->set_interactive(true);
-        if (analyze_btn_->isChecked() && net_.loaded()) {
+        if (analyze_btn_->isChecked() && eng_ready) {
             start_search(Purpose::Analysis, spin_analysis_->value());
-        } else if (net_.loaded() && !snapshots_.contains(cursor_)) {
+        } else if (eng_ready && !snapshots_.contains(cursor_)) {
             status_->setText(
                 QString("Полуход %1 · анализ остановлен — Пробел, чтобы запустить").arg(cursor_));
         }
@@ -1047,13 +1333,13 @@ void MainWindow::refresh_position() {
         board_->set_interactive(false);
         panel_->set_thinking(true);
         hint_label_->clear();
-        if (is_timed() && net_.loaded()) {
+        if (is_timed() && eng_ready) {
             const int64_t rem = (eng_.side() == 0) ? white_ms_ : black_ms_;
             const int budget = engine_time_budget_ms(rem, tc_inc_ms(), static_cast<int>(history_.size()));
             start_search(Purpose::Engine, 0, budget);
-        } else if (has_hint_ && net_.loaded()) {
+        } else if (has_hint_ && eng_ready) {
             start_search(Purpose::Compare, spin_shallow_->value());
-        } else if (net_.loaded()) {
+        } else if (eng_ready) {
             start_search(Purpose::Engine, spin_play_->value());
         }
     } else {
@@ -1062,8 +1348,8 @@ void MainWindow::refresh_position() {
             panel_->set_message("Твой ход", "подсказки скрыты");
             board_->set_arrows({});
             eval_bar_->set_eval(0.5, 0, false);
-            if (net_.loaded() && !is_timed()) start_search(Purpose::Hint, spin_shallow_->value());
-        } else if (net_.loaded()) {
+            if (eng_ready && !is_timed()) start_search(Purpose::Hint, spin_shallow_->value());
+        } else if (eng_ready) {
             const int budget =
                 spin_analysis_->value() > 0 ? spin_analysis_->value() : spin_play_->value();
             start_search(Purpose::Hint, budget);
@@ -1075,7 +1361,55 @@ void MainWindow::refresh_position() {
 }
 
 void MainWindow::start_search(Purpose purpose, int max_sims, int max_time_ms) {
-    if (!net_.loaded() || eng_.is_over()) return;
+    if (eng_.is_over()) return;
+
+    if (use_fsf()) {
+        if (!ensure_fsf_started(false)) return;
+        stop_search();
+
+        std::vector<uint32_t> view(history_.begin(), history_.begin() + cursor_);
+        purpose_ = purpose;
+        ++token_;
+        search_started_ = std::chrono::steady_clock::now();
+
+        FsfSearchRequest req;
+        req.history = std::move(view);
+        req.start_fen = start_fen_;
+        req.is_gothic = !start_fen_.empty();
+        req.token = token_;
+        switch (purpose) {
+            case Purpose::Analysis:
+                req.multipv = fsf_multipv_;
+                req.max_nodes = (max_sims > 0) ? static_cast<int64_t>(max_sims) : 0;
+                req.apply_strength_limit = false;
+                break;
+            case Purpose::Hint:
+                req.multipv = hints_hidden() ? 1 : fsf_multipv_;
+                if (hints_hidden()) {
+                    req.max_time_ms = 220;
+                } else {
+                    req.max_nodes = (spin_analysis_->value() > 0)
+                                        ? static_cast<int64_t>(spin_analysis_->value())
+                                        : 0;
+                }
+                req.apply_strength_limit = false;
+                break;
+            case Purpose::Compare:
+                req.multipv = 1;
+                req.max_time_ms = 220;
+                req.apply_strength_limit = false;
+                break;
+            case Purpose::Engine:
+                req.multipv = 1;
+                req.max_time_ms = (max_time_ms > 0) ? max_time_ms : fsf_movetime_ms_;
+                req.apply_strength_limit = true;
+                break;
+        }
+        fsf_->start_search(req);
+        return;
+    }
+
+    if (!net_.loaded()) return;
     stop_search();
 
     std::vector<uint32_t> view(history_.begin(), history_.begin() + cursor_);
@@ -1093,6 +1427,7 @@ void MainWindow::start_search(Purpose purpose, int max_sims, int max_time_ms) {
 }
 
 void MainWindow::stop_search() {
+    if (fsf_) fsf_->stop_search();
     // Prune finished background threads.
     for (auto it = retired_.begin(); it != retired_.end();) {
         if (!(*it)->isRunning()) {
@@ -1140,11 +1475,18 @@ void MainWindow::on_variant_changed(int index) {
 }
 
 void MainWindow::on_analysis_toggled(bool on) {
-    if (on && !net_.loaded()) {
-        analyze_btn_->setChecked(false);
-        analyze_btn_->setText("▶ Анализ");
-        status_->setText("Сначала загрузите сеть: кнопка «Сеть…» (Ctrl+L)");
-        return;
+    if (on && !active_engine_ready()) {
+        if (use_fsf() && ensure_fsf_started(true)) {
+            // Started successfully; continue below.
+        } else {
+            analyze_btn_->setChecked(false);
+            analyze_btn_->setText("▶ Анализ");
+            status_->setText(
+                use_fsf()
+                    ? "Сначала настройте Fairy-Stockfish во вкладке «Настройки»"
+                    : "Сначала загрузите сеть: кнопка «Сеть…» (Ctrl+L)");
+            return;
+        }
     }
     analyze_btn_->setText(on ? "⏸ Стоп" : "▶ Анализ");
     if (on) {
@@ -1256,16 +1598,58 @@ void MainWindow::apply_payload(const SearchResult& r, bool live) {
 
     double wr_stm = (r.root_q + 1.0) / 2.0;
     int mate_in = 0;
-    if (!r.moves.isEmpty() && r.moves.front().mate) {
+    if (r.is_uci) {
+        mate_in = r.root_mate_in;
+    } else if (!r.moves.isEmpty() && r.moves.front().mate) {
         wr_stm = 1.0;
         mate_in = (r.stm == 0) ? 1 : -1;
     }
     const double wr_white = (r.stm == 0) ? wr_stm : (1.0 - wr_stm);
-    if (!hide) eval_bar_->set_eval(wr_white, mate_in, true);
+    if (!hide) eval_bar_->set_eval(wr_white, mate_in, true, r.is_uci && r.has_cp, r.root_cp);
     evals_[cursor_] = wr_white;
 
     const QLocale loc = QLocale::c();
     const QString side = (r.stm == 0) ? "белые" : "чёрные";
+    if (r.is_uci) {
+        QString ev;
+        if (!hide) {
+            if (mate_in != 0) {
+                ev = QString("  ·  #%1 (%2)")
+                         .arg(std::abs(mate_in))
+                         .arg(mate_in > 0 ? "белые" : "чёрные");
+            } else if (r.has_cp) {
+                const double p = r.root_cp / 100.0;
+                ev = QString("  ·  %1%2 (белые %3%)")
+                         .arg(p >= 0.0 ? "+" : "")
+                         .arg(p, 0, 'f', 2)
+                         .arg(wr_white * 100.0, 0, 'f', 1);
+            } else {
+                ev = QString("  ·  белые %1%").arg(wr_white * 100.0, 0, 'f', 1);
+            }
+        }
+        const QString nnue_tag = (fsf_ && fsf_->nnue_active()) ? "NNUE" : "HCE";
+        if (live) {
+            const QString nps_s =
+                r.nps >= 1'000'000 ? QString("%1M").arg(r.nps / 1'000'000.0, 0, 'f', 2)
+                                   : (r.nps >= 1000 ? QString("%1k").arg(r.nps / 1000)
+                                                    : QString::number(r.nps));
+            const QString state = r.finished ? QStringLiteral("готово") : (nps_s + " узл/с");
+            status_->setText(QString("Stockfish (%1)  ·  ходят %2  ·  D %3/%4  ·  узлов %5  ·  %6%7")
+                                 .arg(nnue_tag, side)
+                                 .arg(r.depth)
+                                 .arg(r.seldepth)
+                                 .arg(loc.toString(static_cast<qlonglong>(r.nodes)))
+                                 .arg(state, ev));
+        } else {
+            status_->setText(QString("Полуход %1  ·  Stockfish D %2, %3 узлов%4")
+                                 .arg(cursor_)
+                                 .arg(r.depth)
+                                 .arg(loc.toString(static_cast<qlonglong>(r.nodes)))
+                                 .arg(ev));
+        }
+        return;
+    }
+
     const QString ev = hide ? QString() : QString("  ·  белые %1%").arg(wr_white * 100.0, 0, 'f', 1);
     if (live) {
         const double elapsed =
@@ -1362,7 +1746,17 @@ void MainWindow::on_snapshot(const SearchResult& r) {
             const int fresh = std::max(0, r.sims - r.reused);
             const int nps = static_cast<int>(fresh / elapsed);
             if (!r.finished) {
-                if (is_timed()) {
+                if (r.is_uci) {
+                    const QString nps_s =
+                        r.nps >= 1'000'000 ? QString("%1M").arg(r.nps / 1'000'000.0, 0, 'f', 2)
+                                           : (r.nps >= 1000 ? QString("%1k").arg(r.nps / 1000)
+                                                            : QString::number(r.nps));
+                    status_->setText(QString("Stockfish думает: D %1/%2 · %3 узл. · %4 узл/с")
+                                         .arg(r.depth)
+                                         .arg(r.seldepth)
+                                         .arg(loc.toString(static_cast<qlonglong>(r.nodes)))
+                                         .arg(nps_s));
+                } else if (is_timed()) {
                     status_->setText(QString("Сеть думает: %1 узл. · %2 узл/с")
                                          .arg(loc.toString(r.sims), loc.toString(nps)));
                 } else if (spin_play_->value() > 1) {
@@ -1872,6 +2266,32 @@ void MainWindow::set_net(const QString& raw_path) {
 }
 
 void MainWindow::update_net_label() {
+    if (use_fsf()) {
+        if (fsf_ && fsf_->running()) {
+            const QString eval_tag = fsf_->nnue_active()
+                                         ? ("NNUE · " + fsf_->nnue_loaded_file())
+                                         : QStringLiteral("HCE (без NNUE)");
+            net_label_->setText(QString("%1 · %2").arg(fsf_->engine_name(), eval_tag));
+        } else {
+            net_label_->setText("Stockfish не запущен");
+        }
+        if (backend_label_) {
+            const bool nn = fsf_ && fsf_->nnue_active();
+            backend_label_->setText(nn ? "→ FSF NNUE" : "→ FSF CPU");
+            backend_label_->setStyleSheet(
+                QString("color: %1;").arg(nn ? theme::FG : theme::FG_DIM));
+        }
+        return;
+    }
+
+    if (!net_.loaded()) {
+        net_label_->setText("сеть не загружена");
+        if (backend_label_) {
+            backend_label_->setText("—");
+            backend_label_->setStyleSheet(QString("color: %1;").arg(theme::FG_DIM));
+        }
+        return;
+    }
     const QString desc = QString::fromStdString(net_.description());
     net_label_->setText(QString("%1 · %2").arg(QFileInfo(net_path_value_).fileName(), desc));
     if (backend_label_) {
@@ -1880,6 +2300,127 @@ void MainWindow::update_net_label() {
         backend_label_->setStyleSheet(
             QString("color: %1;").arg(accel ? theme::FG : theme::FG_DIM));
     }
+}
+
+bool MainWindow::active_engine_ready() const {
+    return use_fsf() ? (fsf_ && fsf_->running()) : net_.loaded();
+}
+
+FsfConfig MainWindow::current_fsf_config() const {
+    FsfConfig cfg;
+    cfg.binary_path = fsf_bin_path_;
+    cfg.nnue_path = fsf_nnue_path_;
+    cfg.threads = fsf_threads_;
+    cfg.hash_mb = fsf_hash_mb_;
+    cfg.multipv = fsf_multipv_;
+    cfg.skill_level = fsf_skill_;
+    cfg.limit_strength = fsf_limit_elo_;
+    cfg.uci_elo = fsf_elo_;
+    return cfg;
+}
+
+bool MainWindow::ensure_fsf_started(bool show_error) {
+    if (!fsf_) return false;
+    if (fsf_->running()) return true;
+    if (fsf_bin_path_.isEmpty() || !QFileInfo::exists(fsf_bin_path_)) {
+        fsf_bin_path_ = FsfEngine::detect_binary();
+        if (fsf_bin_edit_) fsf_bin_edit_->setText(fsf_bin_path_);
+    }
+    if (fsf_nnue_path_.isEmpty() || !QFileInfo::exists(fsf_nnue_path_)) {
+        fsf_nnue_path_ = FsfEngine::detect_nnue();
+        if (fsf_nnue_edit_) fsf_nnue_edit_->setText(fsf_nnue_path_);
+    }
+    QString err;
+    const bool ok = fsf_->start(current_fsf_config(), &err);
+    refresh_fsf_status();
+    update_net_label();
+    if (!ok && show_error && !headless_) {
+        QMessageBox::warning(
+            this, "Fairy-Stockfish",
+            (err.isEmpty() ? QStringLiteral("Fairy-Stockfish не найден.") : err) +
+                "\n\nОткройте вкладку «Настройки» → «Скачать FSF 14 LB» и «Скачать NNUE».");
+    }
+    return ok;
+}
+
+void MainWindow::apply_fsf_settings(bool restart_if_needed) {
+    if (!fsf_) return;
+    const FsfConfig cfg = current_fsf_config();
+    if (restart_if_needed && !cfg.binary_path.isEmpty() && QFileInfo::exists(cfg.binary_path)) {
+        QString err;
+        fsf_->start(cfg, &err);
+        if (!err.isEmpty()) status_->setText(err);
+    } else if (fsf_->running()) {
+        fsf_->update_config(cfg);
+    }
+    refresh_fsf_status();
+    update_net_label();
+    if (use_fsf()) {
+        snapshots_.clear();
+        refresh_position();
+    }
+}
+
+void MainWindow::refresh_fsf_status() {
+    if (!fsf_status_label_) return;
+    const bool has_bin = !fsf_bin_path_.isEmpty() && QFileInfo::exists(fsf_bin_path_);
+    const bool has_nnue = !fsf_nnue_path_.isEmpty() && QFileInfo::exists(fsf_nnue_path_);
+    if (!has_bin) {
+        fsf_status_label_->setText(
+            "<span style='color:#e0932b; font-weight:bold;'>⚠ Не установлен</span> — "
+            "нажмите «Скачать FSF 14 LB» или укажите путь к бинарнику");
+        return;
+    }
+    if (fsf_ && fsf_->running()) {
+        if (fsf_->nnue_active()) {
+            fsf_status_label_->setText(
+                QString("<span style='color:#4cc96d; font-weight:bold;'>✓ Готов (NNUE)</span> — %1 · %2")
+                    .arg(fsf_->engine_name().toHtmlEscaped(),
+                         fsf_->nnue_loaded_file().toHtmlEscaped()));
+        } else if (has_nnue) {
+            fsf_status_label_->setText(
+                QString("<span style='color:#4cc96d; font-weight:bold;'>✓ Запущен</span> — %1 · NNUE подключена (%2)")
+                    .arg(fsf_->engine_name().toHtmlEscaped(),
+                         QFileInfo(fsf_nnue_path_).fileName().toHtmlEscaped()));
+        } else {
+            fsf_status_label_->setText(
+                QString("<span style='color:#e0932b; font-weight:bold;'>✓ Запущен (HCE, без NNUE)</span> — %1. "
+                        "Скачайте NNUE для максимальной силы.")
+                    .arg(fsf_->engine_name().toHtmlEscaped()));
+        }
+    } else if (has_nnue) {
+        fsf_status_label_->setText(
+            QString("<span style='color:#4cc96d; font-weight:bold;'>✓ Найден + NNUE</span> — %1 · %2")
+                .arg(QFileInfo(fsf_bin_path_).fileName().toHtmlEscaped(),
+                     QFileInfo(fsf_nnue_path_).fileName().toHtmlEscaped()));
+    } else {
+        fsf_status_label_->setText(
+            QString("<span style='color:#e0932b; font-weight:bold;'>✓ Бинарник найден (без NNUE)</span> — %1")
+                .arg(QFileInfo(fsf_bin_path_).fileName().toHtmlEscaped()));
+    }
+}
+
+void MainWindow::on_engine_changed(int index) {
+    engine_kind_ = (index == 1) ? EngineKind::Stockfish : EngineKind::NeuralNet;
+    stop_search();
+    snapshots_.clear();
+    has_hint_ = false;
+    if (use_fsf()) {
+        ensure_fsf_started(!headless_);
+        if (fsf_ && fsf_->running()) {
+            const QString eval_tag = fsf_->nnue_active() ? "NNUE" : "HCE";
+            setWindowTitle(QString("Capablanca AI — %1 (%2)").arg(fsf_->engine_name(), eval_tag));
+        } else {
+            setWindowTitle("Capablanca AI — Stockfish");
+        }
+    } else {
+        setWindowTitle(net_.loaded()
+                           ? QString("Capablanca AI — %1").arg(QFileInfo(net_path_value_).fileName())
+                           : QStringLiteral("Capablanca AI — анализатор"));
+    }
+    update_net_label();
+    save_settings();
+    refresh_position();
 }
 
 void MainWindow::download_latest_net() {
@@ -2113,6 +2654,45 @@ void MainWindow::load_settings() {
     cuda_custom_dir_ = s.value("cuda_custom_dir", "").toString();
     if (cuda_dir_edit_) cuda_dir_edit_->setText(cuda_custom_dir_);
     suppress_cuda_prompt_ = s.value("suppress_cuda_prompt", false).toBool();
+
+    const int eng_idx = std::clamp(s.value("engine_kind", 0).toInt(), 0, 1);
+    engine_kind_ = (eng_idx == 1) ? EngineKind::Stockfish : EngineKind::NeuralNet;
+    if (engine_combo_) {
+        QSignalBlocker b(engine_combo_);
+        engine_combo_->setCurrentIndex(eng_idx);
+    }
+    fsf_bin_path_ = s.value("fsf_bin", "").toString();
+    if (fsf_bin_edit_) fsf_bin_edit_->setText(fsf_bin_path_);
+    fsf_nnue_path_ = s.value("fsf_nnue", "").toString();
+    if (fsf_nnue_edit_) fsf_nnue_edit_->setText(fsf_nnue_path_);
+    fsf_threads_ = std::clamp(s.value("fsf_threads", fsf_threads_).toInt(), 1, 64);
+    fsf_hash_mb_ = std::clamp(s.value("fsf_hash", 128).toInt(), 16, 4096);
+    fsf_multipv_ = std::clamp(s.value("fsf_multipv", 5).toInt(), 1, 10);
+    fsf_movetime_ms_ = std::clamp(s.value("fsf_movetime", 800).toInt(), 50, 30000);
+    fsf_skill_ = std::clamp(s.value("fsf_skill", 20).toInt(), -20, 20);
+    fsf_limit_elo_ = s.value("fsf_limit_elo", false).toBool();
+    fsf_elo_ = std::clamp(s.value("fsf_elo", 2000).toInt(), 500, 2850);
+    if (spin_fsf_threads_) { QSignalBlocker b(spin_fsf_threads_); spin_fsf_threads_->setValue(fsf_threads_); }
+    if (spin_fsf_hash_) { QSignalBlocker b(spin_fsf_hash_); spin_fsf_hash_->setValue(fsf_hash_mb_); }
+    if (spin_fsf_multipv_) { QSignalBlocker b(spin_fsf_multipv_); spin_fsf_multipv_->setValue(fsf_multipv_); }
+    if (spin_fsf_movetime_) { QSignalBlocker b(spin_fsf_movetime_); spin_fsf_movetime_->setValue(fsf_movetime_ms_); }
+    if (spin_fsf_skill_) {
+        QSignalBlocker b(spin_fsf_skill_);
+        spin_fsf_skill_->setValue(fsf_skill_);
+        spin_fsf_skill_->setEnabled(!fsf_limit_elo_);
+    }
+    if (chk_fsf_limit_elo_) { QSignalBlocker b(chk_fsf_limit_elo_); chk_fsf_limit_elo_->setChecked(fsf_limit_elo_); }
+    if (spin_fsf_elo_) {
+        QSignalBlocker b(spin_fsf_elo_);
+        spin_fsf_elo_->setValue(fsf_elo_);
+        spin_fsf_elo_->setEnabled(fsf_limit_elo_);
+    }
+
+    piece_style_index_ = std::clamp(s.value("piece_style", 0).toInt(), 0, 1);
+    if (piece_style_combo_) {
+        QSignalBlocker b(piece_style_combo_);
+        piece_style_combo_->setCurrentIndex(piece_style_index_);
+    }
     s.endGroup();
 }
 
@@ -2133,5 +2713,16 @@ void MainWindow::save_settings() {
     s.setValue("variant", variant_ ? variant_->currentIndex() : 0);
     s.setValue("cuda_custom_dir", cuda_custom_dir_);
     s.setValue("suppress_cuda_prompt", suppress_cuda_prompt_);
+    s.setValue("engine_kind", engine_kind_ == EngineKind::Stockfish ? 1 : 0);
+    s.setValue("fsf_bin", fsf_bin_path_);
+    s.setValue("fsf_nnue", fsf_nnue_path_);
+    s.setValue("fsf_threads", fsf_threads_);
+    s.setValue("fsf_hash", fsf_hash_mb_);
+    s.setValue("fsf_multipv", fsf_multipv_);
+    s.setValue("fsf_movetime", fsf_movetime_ms_);
+    s.setValue("fsf_skill", fsf_skill_);
+    s.setValue("fsf_limit_elo", fsf_limit_elo_);
+    s.setValue("fsf_elo", fsf_elo_);
+    s.setValue("piece_style", piece_style_index_);
     s.endGroup();
 }

@@ -1,0 +1,20 @@
+<RCC>
+  <qresource prefix="/pieces/merida">
+    <file alias="wP.svg">pieces/merida/wP.svg</file>
+    <file alias="wN.svg">pieces/merida/wN.svg</file>
+    <file alias="wB.svg">pieces/merida/wB.svg</file>
+    <file alias="wR.svg">pieces/merida/wR.svg</file>
+    <file alias="wQ.svg">pieces/merida/wQ.svg</file>
+    <file alias="wA.svg">pieces/merida/wA.svg</file>
+    <file alias="wC.svg">pieces/merida/wC.svg</file>
+    <file alias="wK.svg">pieces/merida/wK.svg</file>
+    <file alias="bP.svg">pieces/merida/bP.svg</file>
+    <file alias="bN.svg">pieces/merida/bN.svg</file>
+    <file alias="bB.svg">pieces/merida/bB.svg</file>
+    <file alias="bR.svg">pieces/merida/bR.svg</file>
+    <file alias="bQ.svg">pieces/merida/bQ.svg</file>
+    <file alias="bA.svg">pieces/merida/bA.svg</file>
+    <file alias="bC.svg">pieces/merida/bC.svg</file>
+    <file alias="bK.svg">pieces/merida/bK.svg</file>
+  </qresource>
+</RCC>

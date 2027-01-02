@@ -56,6 +56,7 @@ import com.capablanca.chess.ui.BoardEditorScreen
 import com.capablanca.chess.ui.CapablancaTheme
 import com.capablanca.chess.ui.CbColors
 import com.capablanca.chess.ui.GameReviewScreen
+import com.capablanca.chess.ui.LocalPieceStyle
 import com.capablanca.chess.ui.OpeningsScreen
 import com.capablanca.chess.ui.PlayScreen
 import com.capablanca.chess.ui.SettingsScreen
@@ -111,7 +112,10 @@ class MainActivity : ComponentActivity() {
         setContent {
             val baseClipboard = LocalClipboardManager.current
             val safeClipboard = remember(baseClipboard) { SafeClipboardManager(baseClipboard) }
-            CompositionLocalProvider(LocalClipboardManager provides safeClipboard) {
+            CompositionLocalProvider(
+                LocalClipboardManager provides safeClipboard,
+                LocalPieceStyle provides controller.pieceStyle
+            ) {
             CapablancaTheme {
                 val drawerState = rememberDrawerState(DrawerValue.Closed)
                 val uiScope = rememberCoroutineScope()
@@ -164,7 +168,7 @@ class MainActivity : ComponentActivity() {
                                 modifier = Modifier.padding(horizontal = 20.dp, vertical = 6.dp)
                             )
                             Text(
-                                text = controller.activeBackendText,
+                                text = controller.activeEngineSummary(),
                                 color = CbColors.TextMuted,
                                 fontSize = 11.sp,
                                 modifier = Modifier.padding(horizontal = 20.dp, vertical = 2.dp)

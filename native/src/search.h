@@ -69,6 +69,14 @@ struct MoveStat {
     double w = 0.0;
     double l = 0.0;
     bool mate = false;
+    bool is_uci = false;
+    bool has_cp = false;
+    int cp = 0;
+    int mate_in = 0;  // signed from side-to-move POV: >0 mates in N, <0 mated in N
+    int depth = 0;
+    int seldepth = 0;
+    int64_t nodes = 0;
+    int64_t nps = 0;
     QString move_mark;
     QString pv;
     QVector<uint32_t> pv_moves;
@@ -81,6 +89,14 @@ struct SearchResult {
     int sims = 0;
     double root_q = 0.0;
     double root_d = 0.0;
+    bool is_uci = false;
+    bool has_cp = false;
+    int root_cp = 0;       // White POV centipawns
+    int root_mate_in = 0;  // White POV mate in N (>0 white mates, <0 black mates)
+    int depth = 0;
+    int seldepth = 0;
+    int64_t nodes = 0;
+    int64_t nps = 0;
     QVector<MoveStat> moves;
     quint64 token = 0;
     int merges = 0;

@@ -1,5 +1,7 @@
 package com.capablanca.chess.ui
 
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -30,6 +32,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.capablanca.chess.ActiveEngine
 import com.capablanca.chess.AppController
 import com.capablanca.chess.AppUpdater
 import com.capablanca.chess.engine.ComputeBackend
@@ -38,6 +41,12 @@ import kotlin.math.roundToInt
 
 @Composable
 fun SettingsScreen(controller: AppController) {
+    val nnuePicker = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) controller.importFsfNnue(uri)
+    }
+
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -46,6 +55,160 @@ fun SettingsScreen(controller: AppController) {
             .padding(12.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
+        // Piece style & board appearance card
+        Column(
+            modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp)).background(CbColors.Panel).padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            Text("Фигуры на доске", color = CbColors.TextPrimary, fontWeight = FontWeight.Bold, fontSize = 15.sp)
+            for (st in PieceStyle.entries) {
+                Row(
+                    modifier = Modifier.fillMaxWidth().clickable { controller.selectPieceStyle(st) },
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    RadioButton(
+                        selected = controller.pieceStyle == st,
+                        onClick = { controller.selectPieceStyle(st) }
+                    )
+                    Text(st.label, color = CbColors.TextPrimary, fontSize = 13.sp)
+                }
+            }
+        }
+
+        // Fairy-Stockfish 14 LB + NNUE card
+        Column(
+            modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp)).background(CbColors.Panel).padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Text("Fairy-Stockfish 14 LB + NNUE", color = CbColors.TextPrimary, fontWeight = FontWeight.Bold, fontSize = 15.sp)
+            val fsfStateText = when {
+                !controller.fsfAvailable -> "Бинарник FSF не найден в сборке"
+                controller.fsfNnueInstalled -> "✓ Готов · NNUE установлена (работает в Капабланке и Готике)"
+                else -> "✓ Готов (HCE) · скачайте NNUE (97 МБ) для максимальной силы"
+            }
+            Text(
+                fsfStateText,
+                color = if (controller.fsfAvailable && controller.fsfNnueInstalled) CbColors.Good else CbColors.Warn,
+                fontSize = 12.sp
+            )
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                for (eng in ActiveEngine.entries) {
+                    Row(
+                        modifier = Modifier.weight(1f).clickable(enabled = eng == ActiveEngine.NEURAL_NET || controller.fsfAvailable) {
+                            controller.selectActiveEngine(eng)
+                        },
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        RadioButton(
+                            selected = controller.activeEngine == eng,
+                            enabled = eng == ActiveEngine.NEURAL_NET || controller.fsfAvailable,
+                            onClick = { controller.selectActiveEngine(eng) }
+                        )
+                        Text(eng.label, color = CbColors.TextPrimary, fontSize = 13.sp)
+                    }
+                }
+            }
+            if (controller.fsfDownloadStatus.isNotEmpty()) {
+                Text(controller.fsfDownloadStatus, color = CbColors.TextMuted, fontSize = 11.sp)
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                Button(
+                    enabled = !controller.fsfDownloading,
+                    onClick = { controller.downloadFsfNnue() },
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Text(
+                        if (controller.fsfNnueInstalled) "Проверить NNUE" else "Скачать NNUE (97 МБ)",
+                        fontSize = 11.sp
+                    )
+                }
+                OutlinedButton(
+                    enabled = !controller.fsfDownloading,
+                    onClick = { nnuePicker.launch(arrayOf("*/*")) },
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Text("Файл .nnue…", fontSize = 11.sp)
+                }
+            }
+            if (controller.fsfNnueInstalled) {
+                OutlinedButton(
+                    enabled = !controller.fsfDownloading,
+                    onClick = { controller.removeFsfNnue() },
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text("Удалить NNUE (перейти на HCE)", fontSize = 11.sp)
+                }
+            }
+
+            Text("Потоки Stockfish: ${controller.fsfThreads}", color = CbColors.TextPrimary, fontSize = 12.sp)
+            Slider(
+                value = controller.fsfThreads.toFloat(),
+                onValueChange = { controller.fsfThreads = it.roundToInt() },
+                onValueChangeFinished = { controller.saveFsfPrefs() },
+                valueRange = 1f..6f,
+                steps = 4
+            )
+            Text("Hash Stockfish: ${controller.fsfHashMb} МБ", color = CbColors.TextPrimary, fontSize = 12.sp)
+            Slider(
+                value = controller.fsfHashMb.toFloat(),
+                onValueChange = { controller.fsfHashMb = (it / 16f).roundToInt() * 16 },
+                onValueChangeFinished = { controller.saveFsfPrefs() },
+                valueRange = 16f..256f
+            )
+            Text("Линий анализа (MultiPV): ${controller.fsfMultiPv}", color = CbColors.TextPrimary, fontSize = 12.sp)
+            Slider(
+                value = controller.fsfMultiPv.toFloat(),
+                onValueChange = { controller.fsfMultiPv = it.roundToInt() },
+                onValueChangeFinished = { controller.saveFsfPrefs() },
+                valueRange = 1f..6f,
+                steps = 4
+            )
+            Text("Время хода в игре: ${controller.fsfMoveTimeMs} мс", color = CbColors.TextPrimary, fontSize = 12.sp)
+            Slider(
+                value = controller.fsfMoveTimeMs.toFloat(),
+                onValueChange = { controller.fsfMoveTimeMs = (it / 100f).roundToInt() * 100 },
+                onValueChangeFinished = { controller.saveFsfPrefs() },
+                valueRange = 100f..5000f
+            )
+            Text("Время на позицию при разборе партии: ${controller.fsfReviewTimeMs} мс", color = CbColors.TextPrimary, fontSize = 12.sp)
+            Slider(
+                value = controller.fsfReviewTimeMs.toFloat(),
+                onValueChange = { controller.fsfReviewTimeMs = (it / 40f).roundToInt() * 40 },
+                onValueChangeFinished = { controller.saveFsfPrefs() },
+                valueRange = 80f..1200f
+            )
+            Text("Skill Level в игре: ${controller.fsfSkillLevel}", color = CbColors.TextPrimary, fontSize = 12.sp)
+            Slider(
+                value = controller.fsfSkillLevel.toFloat(),
+                onValueChange = { controller.fsfSkillLevel = it.roundToInt() },
+                onValueChangeFinished = { controller.saveFsfPrefs() },
+                valueRange = -20f..20f
+            )
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.fillMaxWidth().clickable {
+                    controller.fsfLimitElo = !controller.fsfLimitElo
+                    controller.saveFsfPrefs()
+                }
+            ) {
+                Checkbox(
+                    checked = controller.fsfLimitElo,
+                    onCheckedChange = {
+                        controller.fsfLimitElo = it
+                        controller.saveFsfPrefs()
+                    }
+                )
+                Text("Ограничить силу по Elo (${controller.fsfElo})", color = CbColors.TextPrimary, fontSize = 12.sp)
+            }
+            if (controller.fsfLimitElo) {
+                Slider(
+                    value = controller.fsfElo.toFloat(),
+                    onValueChange = { controller.fsfElo = (it / 50f).roundToInt() * 50 },
+                    onValueChangeFinished = { controller.saveFsfPrefs() },
+                    valueRange = 500f..2850f
+                )
+            }
+        }
         // Compute backend card
         Column(
             modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp)).background(CbColors.Panel).padding(12.dp),

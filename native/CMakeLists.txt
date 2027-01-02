@@ -10,13 +10,14 @@ set(CMAKE_INSTALL_RPATH "$ORIGIN/lib")
 set(CMAKE_BUILD_WITH_INSTALL_RPATH ON)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_AUTOMOC ON)
+set(CMAKE_AUTORCC ON)
 set(CMAKE_INCLUDE_CURRENT_DIR ON)
 
 if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
   set(CMAKE_BUILD_TYPE Release CACHE STRING "" FORCE)
 endif()
 
-find_package(Qt6 REQUIRED COMPONENTS Widgets Network)
+find_package(Qt6 REQUIRED COMPONENTS Widgets Network Svg)
 find_package(Threads REQUIRED)
 
 # Directory that holds the ONNX Runtime headers and library: include/ and lib/.
@@ -53,6 +54,7 @@ add_executable(capablanca-gui
   src/mainwindow.cpp
   src/boardwidget.cpp
   src/engine.cpp
+  src/fsf_engine.cpp
   src/gamelog.cpp
   src/net.cpp
   src/search.cpp
@@ -65,6 +67,7 @@ add_executable(capablanca-gui
   src/openingtheory.cpp
   src/theorypanel.cpp
   src/trainertab.cpp
+  resources/pieces.qrc
 )
 
 target_include_directories(capablanca-gui PRIVATE include src)
@@ -95,6 +98,7 @@ endif()
 target_link_libraries(capablanca-gui PRIVATE
   Qt6::Widgets
   Qt6::Network
+  Qt6::Svg
   ${ENGINE_LIB}
   Threads::Threads
   ${CMAKE_DL_LIBS}

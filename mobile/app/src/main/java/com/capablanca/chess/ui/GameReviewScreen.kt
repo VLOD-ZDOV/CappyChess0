@@ -32,6 +32,8 @@ import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
@@ -57,6 +59,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.capablanca.chess.ActiveEngine
 import com.capablanca.chess.AppController
 import com.capablanca.chess.AppSection
 import com.capablanca.chess.engine.MoveQuality
@@ -169,18 +172,47 @@ fun GameReviewScreen(controller: AppController) {
             } else {
                 Button(
                     onClick = { controller.startFullGameReview() },
-                    enabled = controller.netReady && controller.movesInt.isNotEmpty(),
+                    enabled = controller.activeEngineReady && controller.movesInt.isNotEmpty(),
                     contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp),
                     modifier = Modifier.weight(1f).height(32.dp)
                 ) {
                     Icon(Icons.Default.Analytics, null, modifier = Modifier.size(15.dp))
-                    Text(" Разбор (${controller.reviewNodesPerPly})", fontSize = 11.sp)
+                    val lbl = if (controller.activeEngine == ActiveEngine.STOCKFISH) {
+                        " FSF (${controller.fsfReviewTimeMs}мс)"
+                    } else {
+                        " Разбор (${controller.reviewNodesPerPly})"
+                    }
+                    Text(lbl, fontSize = 11.sp)
                 }
             }
         }
 
         if (controller.reviewRunning) {
             LinearProgressIndicator(modifier = Modifier.fillMaxWidth().height(3.dp), color = CbColors.Warn)
+        }
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            for (eng in ActiveEngine.entries) {
+                val label = if (eng == ActiveEngine.STOCKFISH) {
+                    if (controller.fsfNnueInstalled) "Stockfish (NNUE)" else "Stockfish (HCE)"
+                } else {
+                    eng.label
+                }
+                FilterChip(
+                    selected = controller.activeEngine == eng,
+                    enabled = !controller.reviewRunning && (eng == ActiveEngine.NEURAL_NET || controller.fsfAvailable),
+                    onClick = { controller.selectActiveEngine(eng) },
+                    label = { Text(label, fontSize = 11.sp) },
+                    colors = FilterChipDefaults.filterChipColors(
+                        selectedContainerColor = CbColors.Good,
+                        selectedLabelColor = Color.Black
+                    )
+                )
+            }
         }
 
         // Eval bar + result badge

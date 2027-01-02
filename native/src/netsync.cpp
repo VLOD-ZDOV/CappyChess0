@@ -33,6 +33,24 @@ constexpr const char* kOrtCudaNugetUrl =
     "microsoft.ml.onnxruntime.gpu.linux.1.24.4.nupkg";
 #endif
 
+constexpr const char* kFsfReleaseBase =
+    "https://github.com/fairy-stockfish/Fairy-Stockfish/releases/download/fairy_sf_14/";
+constexpr const char* kFsfNnueFile = "capablanca-bb644ef32758.nnue";
+constexpr const char* kFsfNnueUrl =
+    "https://drive.usercontent.google.com/download?"
+    "id=1FbTMVSE8MA_0hrTTcTm5edYXTH8PItHR&export=download&confirm=t";
+
+bool cpu_supports_bmi2() {
+#ifdef Q_OS_LINUX
+    QFile f("/proc/cpuinfo");
+    if (f.open(QIODevice::ReadOnly)) {
+        const QByteArray txt = f.readAll();
+        return txt.contains(" bmi2");
+    }
+#endif
+    return false;
+}
+
 QNetworkRequest api_request(const QUrl& url) {
     QNetworkRequest req(url);
     req.setHeader(QNetworkRequest::UserAgentHeader, "CapablancaGUI/1.0");
@@ -68,6 +86,185 @@ QString NetSync::cuda_cache_dir() {
     QString base = QStandardPaths::writableLocation(QStandardPaths::AppDataLocation);
     if (base.isEmpty()) base = QDir::homePath() + "/.capablanca";
     return base + "/cuda/lib";
+}
+
+QString NetSync::fsf_cache_dir() {
+    QString base = QStandardPaths::writableLocation(QStandardPaths::AppDataLocation);
+    if (base.isEmpty()) base = QDir::homePath() + "/.capablanca";
+    return base + "/fsf";
+}
+
+void NetSync::cancel_fsf_download() {
+    if (fsf_reply_) fsf_reply_->abort();
+}
+
+bool NetSync::fsf_download_active() const {
+    return !fsf_reply_.isNull();
+}
+
+void NetSync::fetch_fsf_binary() {
+    if (fsf_reply_) return;
+    const QString dir = fsf_cache_dir();
+    QDir().mkpath(dir);
+
+#ifdef Q_OS_WIN
+    const QString name = QStringLiteral("fairy-stockfish-largeboard_x86-64-modern.exe");
+#else
+    const QString name = cpu_supports_bmi2()
+                             ? QStringLiteral("fairy-stockfish-largeboard_x86-64-bmi2")
+                             : QStringLiteral("fairy-stockfish-largeboard_x86-64-modern");
+#endif
+    const QString target = dir + "/" + name;
+    if (QFileInfo::exists(target) && QFileInfo(target).size() > 500 * 1024) {
+#ifndef Q_OS_WIN
+        QFile::setPermissions(target, QFile::permissions(target) | QFileDevice::ExeOwner |
+                                          QFileDevice::ExeGroup | QFileDevice::ExeOther);
+#endif
+        emit status("Fairy-Stockfish уже скачан: " + name);
+        emit fsf_binary_ready(target);
+        return;
+    }
+
+    const QString partial = target + ".part";
+    auto* file = new QFile(partial);
+    if (!file->open(QIODevice::WriteOnly)) {
+        delete file;
+        emit fsf_failed("Не удалось открыть файл для записи: " + partial);
+        return;
+    }
+
+    const QUrl url(QString::fromLatin1(kFsfReleaseBase) + name);
+    emit fsf_progress(0, 0, "Скачиваю Fairy-Stockfish 14 LB…");
+    emit status("Скачиваю " + name + "…");
+
+    QNetworkReply* reply = nam_->get(plain_request(url));
+    fsf_reply_ = reply;
+
+    connect(reply, &QNetworkReply::readyRead, this, [reply, file] { file->write(reply->readAll()); });
+    connect(reply, &QNetworkReply::downloadProgress, this, [this, name](qint64 got, qint64 total) {
+        const QString msg =
+            total > 0 ? QString("Скачиваю %1: %2 / %3 МБ")
+                            .arg(name)
+                            .arg(got / 1048576.0, 0, 'f', 1)
+                            .arg(total / 1048576.0, 0, 'f', 1)
+                      : QString("Скачиваю %1: %2 МБ").arg(name).arg(got / 1048576.0, 0, 'f', 1);
+        emit fsf_progress(got, total, msg);
+        emit status(msg);
+    });
+    connect(reply, &QNetworkReply::finished, this, [this, reply, file, target, partial, name] {
+        file->write(reply->readAll());
+        file->close();
+        const auto err_code = reply->error();
+        const QString err_str = reply->errorString();
+        if (fsf_reply_ == reply) fsf_reply_.clear();
+        reply->deleteLater();
+        delete file;
+
+        if (err_code != QNetworkReply::NoError) {
+            QFile::remove(partial);
+            emit fsf_failed(err_code == QNetworkReply::OperationCanceledError
+                                ? QStringLiteral("Загрузка Fairy-Stockfish отменена.")
+                                : QString("Не удалось скачать Fairy-Stockfish: %1").arg(err_str));
+            return;
+        }
+        if (QFileInfo(partial).size() < 500 * 1024) {
+            QFile::remove(partial);
+            emit fsf_failed("Скачанный файл Fairy-Stockfish слишком мал или повреждён.");
+            return;
+        }
+        QFile::remove(target);
+        if (!QFile::rename(partial, target)) {
+            QFile::remove(partial);
+            emit fsf_failed("Не удалось сохранить " + target);
+            return;
+        }
+#ifndef Q_OS_WIN
+        QFile::setPermissions(target, QFile::permissions(target) | QFileDevice::ExeOwner |
+                                          QFileDevice::ExeGroup | QFileDevice::ExeOther);
+#endif
+        emit status("Fairy-Stockfish готов: " + name);
+        emit fsf_binary_ready(target);
+    });
+}
+
+void NetSync::fetch_fsf_nnue() {
+    if (fsf_reply_) return;
+    const QString dir = fsf_cache_dir();
+    QDir().mkpath(dir);
+
+    const QString name = QString::fromLatin1(kFsfNnueFile);
+    const QString target = dir + "/" + name;
+    if (QFileInfo::exists(target) && QFileInfo(target).size() > 50 * 1024 * 1024) {
+        emit status("NNUE уже скачана: " + name);
+        emit fsf_nnue_ready(target);
+        return;
+    }
+
+    const QString partial = target + ".part";
+    auto* file = new QFile(partial);
+    if (!file->open(QIODevice::WriteOnly)) {
+        delete file;
+        emit fsf_failed("Не удалось открыть файл для записи: " + partial);
+        return;
+    }
+
+    emit fsf_progress(0, 0, "Скачиваю NNUE (capablanca-bb644ef32758.nnue, ~97 МБ)…");
+    emit status("Скачиваю NNUE для Fairy-Stockfish…");
+
+    QNetworkReply* reply = nam_->get(plain_request(QUrl(kFsfNnueUrl)));
+    fsf_reply_ = reply;
+
+    connect(reply, &QNetworkReply::readyRead, this, [reply, file] { file->write(reply->readAll()); });
+    connect(reply, &QNetworkReply::downloadProgress, this, [this](qint64 got, qint64 total) {
+        const QString msg =
+            total > 0 ? QString("Скачиваю NNUE: %1 / %2 МБ")
+                            .arg(got / 1048576.0, 0, 'f', 1)
+                            .arg(total / 1048576.0, 0, 'f', 1)
+                      : QString("Скачиваю NNUE: %1 МБ").arg(got / 1048576.0, 0, 'f', 1);
+        emit fsf_progress(got, total, msg);
+        emit status(msg);
+    });
+    connect(reply, &QNetworkReply::finished, this, [this, reply, file, target, partial, name] {
+        file->write(reply->readAll());
+        file->close();
+        const auto err_code = reply->error();
+        const QString err_str = reply->errorString();
+        if (fsf_reply_ == reply) fsf_reply_.clear();
+        reply->deleteLater();
+        delete file;
+
+        if (err_code != QNetworkReply::NoError) {
+            QFile::remove(partial);
+            emit fsf_failed(err_code == QNetworkReply::OperationCanceledError
+                                ? QStringLiteral("Загрузка NNUE отменена.")
+                                : QString("Не удалось скачать NNUE: %1").arg(err_str));
+            return;
+        }
+        // Guard against small HTML error/interstitial pages.
+        bool valid = QFileInfo(partial).size() > 50 * 1024 * 1024;
+        if (valid) {
+            QFile check(partial);
+            if (check.open(QIODevice::ReadOnly)) {
+                const QByteArray head = check.read(32).trimmed().toLower();
+                if (head.startsWith("<!doc") || head.startsWith("<html")) valid = false;
+            }
+        }
+        if (!valid) {
+            QFile::remove(partial);
+            emit fsf_failed(
+                "Не удалось получить корректный файл NNUE (возможно, Google Drive вернул страницу "
+                "подтверждения). Скачайте вручную с fairy-stockfish.github.io/nnue/");
+            return;
+        }
+        QFile::remove(target);
+        if (!QFile::rename(partial, target)) {
+            QFile::remove(partial);
+            emit fsf_failed("Не удалось сохранить " + target);
+            return;
+        }
+        emit status("NNUE готова: " + name);
+        emit fsf_nnue_ready(target);
+    });
 }
 
 QString NetSync::bundled_net() {

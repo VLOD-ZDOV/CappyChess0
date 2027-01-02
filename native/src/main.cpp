@@ -44,6 +44,12 @@ int main(int argc, char** argv) {
     const int variant = args.indexOf("--variant");
     if (variant >= 0 && variant + 1 < args.size())
         window.set_variant(args[variant + 1].toLower() == "gothic" ? 1 : 0);
+    const int eng_arg = args.indexOf("--engine");
+    if (eng_arg >= 0 && eng_arg + 1 < args.size())
+        window.set_engine_by_name(args[eng_arg + 1].toLower());
+    const int pcs_arg = args.indexOf("--pieces");
+    if (pcs_arg >= 0 && pcs_arg + 1 < args.size())
+        window.set_pieces_by_name(args[pcs_arg + 1].toLower());
     const int mode = args.indexOf("--mode");
     if (mode >= 0 && mode + 1 < args.size()) {
         const QString m = args[mode + 1].toLower();
